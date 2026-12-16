@@ -1622,8 +1622,7 @@ impl FormCoreEngine {
         self.queue.write_buffer(&self.skinning_buf, 0, bytes_of(&skin_u));
         self.queue.write_buffer(&self.post_buf, 0, bytes_of(&post_u));
 
-        let draw_gizmos = !transparent_bg
-            && gizmos.is_some_and(|(front, _)| front.gizmo_meta[0] > 0);
+        let draw_gizmos = gizmos.is_some_and(|(front, _)| front.gizmo_meta[0] > 0);
         if let Some((front_u, back_u)) = gizmos {
             if draw_gizmos {
                 self.queue.write_buffer(&self.gizmo_front_buf, 0, bytes_of(front_u));

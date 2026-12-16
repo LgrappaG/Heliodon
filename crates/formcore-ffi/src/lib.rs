@@ -134,6 +134,7 @@ struct SharedState {
     height_px: u32,
     max_texture_dim: u32,
     dpr: f32,
+    viewport_transparent: bool,
     render_requested: bool,
     snapshot_queue: Vec<SnapshotRequest>,
     worker_alive: bool,
@@ -330,6 +331,7 @@ fn render_worker_loop(mut engine: FormCoreEngine, shared: Arc<RenderShared>) {
                     guard.width_px,
                     guard.height_px,
                     guard.dpr,
+                    guard.viewport_transparent,
                 ))
             } else {
                 None
@@ -386,6 +388,7 @@ fn render_worker_loop(mut engine: FormCoreEngine, shared: Arc<RenderShared>) {
             width,
             height,
             dpr,
+            viewport_transparent,
         )) = render_job
         {
             if let Some(ref hdr) = pending_hdri {
@@ -408,7 +411,7 @@ fn render_worker_loop(mut engine: FormCoreEngine, shared: Arc<RenderShared>) {
                 width,
                 height,
                 dpr,
-                false,
+                viewport_transparent,
             ) {
                 Ok(frame) => {
                     seq = seq.saturating_add(1);
@@ -555,6 +558,7 @@ pub unsafe extern "C" fn fc_create_offscreen(
                 height_px,
                 max_texture_dim,
                 dpr,
+                viewport_transparent: false,
                 render_requested: true,
                 snapshot_queue: Vec::new(),
                 worker_alive: true,
@@ -677,6 +681,35 @@ pub unsafe extern "C" fn fc_request_render(ctx: *mut FcContext) -> FcStatus {
             .map_err(|_| (FcStatus::ErrPanicCaught, "state lock poisoned".into()))?;
         guard.render_requested = true;
         ctx_ref.shared.wake.notify_one();
+        Ok(())
+    })
+}
+
+/// Toggles transparent backdrop rendering on the live offscreen viewport (for Krita Canvas Overlay).
+///
+/// # Safety
+/// `ctx` must be a live `FcContext` pointer from `fc_create_offscreen`.
+#[no_mangle]
+pub unsafe extern "C" fn fc_set_viewport_transparent(
+    ctx: *mut FcContext,
+    transparent: bool,
+) -> FcStatus {
+    catch_status(ctx, || {
+        if ctx.is_null() {
+            return Err((FcStatus::ErrNullPtr, "ctx is null".into()));
+        }
+        // SAFETY: `ctx` verified non-null.
+        let ctx_ref = unsafe { &*ctx };
+        let mut guard = ctx_ref
+            .shared
+            .state
+            .lock()
+            .map_err(|_| (FcStatus::ErrPanicCaught, "state lock poisoned".into()))?;
+        if guard.viewport_transparent != transparent {
+            guard.viewport_transparent = transparent;
+            guard.render_requested = true;
+            ctx_ref.shared.wake.notify_one();
+        }
         Ok(())
     })
 }

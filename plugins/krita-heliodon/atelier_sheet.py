@@ -27,7 +27,6 @@ from .qt_compat import (
     NO_SCROLLBAR,
     POLICY_EXPANDING,
     SCROLLBAR_AS_NEEDED,
-    TOOLBUTTON_MENU_INSTANT,
     WA_STYLED_BG,
     QCheckBox,
     QColor,
@@ -38,14 +37,12 @@ from .qt_compat import (
     QIcon,
     QLabel,
     QLineEdit,
-    QMenu,
     QPainter,
     QPixmap,
     QPushButton,
     QScrollArea,
     QSize,
     QStackedWidget,
-    QToolButton,
     QVariantAnimation,
     QVBoxLayout,
     QWidget,
@@ -176,6 +173,8 @@ class AtelierInspectorSheet(QFrame):
     active_tab_changed = pyqtSignal(str)
 
     sample_canvas_requested = pyqtSignal()
+    paste_strip_toggled = pyqtSignal()
+    canvas_overlay_toggled = pyqtSignal()
     snapshot_requested = pyqtSignal(str)  # paste | stamp | copy | save
 
     state_patch_requested = pyqtSignal(object, bool)  # (updater_fn, record_undo)
@@ -240,26 +239,26 @@ class AtelierInspectorSheet(QFrame):
         self._btn_sample.setToolTip("Sample active Krita canvas colors (Apply/Undo preview)")
         self._btn_sample.clicked.connect(self.sample_canvas_requested.emit)
 
-        self._btn_paste = QToolButton()
+        self._btn_paste = QPushButton("Paste Ref")
         self._btn_paste.setObjectName("HeaderPrimaryBtn")
-        self._btn_paste.setText("Paste Ref")
+        self._btn_paste.setCheckable(True)
         self._btn_paste.setCursor(CURSOR_POINTING)
-        self._btn_paste.setPopupMode(TOOLBUTTON_MENU_INSTANT)
-        paste_menu = QMenu(self._btn_paste)
-        paste_menu.addAction("Paste as Reference", lambda: self.snapshot_requested.emit("paste"))
-        paste_menu.addAction("Stamp Paint Layer", lambda: self.snapshot_requested.emit("stamp"))
-        paste_menu.addSeparator()
-        paste_menu.addAction("Copy Transparent PNG", lambda: self.snapshot_requested.emit("copy"))
-        paste_menu.addAction("Save PNG...", lambda: self.snapshot_requested.emit("save"))
-        self._btn_paste.setMenu(paste_menu)
-        self._btn_paste.clicked.connect(lambda: self.snapshot_requested.emit("paste"))
+        self._btn_paste.setToolTip("Open Paste Reference opacity strip / Stamp / Save")
+        self._btn_paste.clicked.connect(self.paste_strip_toggled.emit)
+
+        self._btn_overlay = QPushButton()
+        self._btn_overlay.setObjectName("IconButton")
+        self._btn_overlay.setCheckable(True)
+        self._btn_overlay.setCursor(CURSOR_POINTING)
+        self._btn_overlay.setToolTip("Canvas Overlay Mode (Float Transparent 3D Model)")
+        self._btn_overlay.clicked.connect(self.canvas_overlay_toggled.emit)
 
         self._mode_seg = AtelierSegmented(
             (("simple", "Simple"), ("advanced", "Adv")),
             selected="simple",
             compact=True,
         )
-        self._mode_seg.setFixedWidth(92)
+        self._mode_seg.setFixedWidth(86)
         self._mode_seg.selection_changed.connect(self._on_mode_seg)
 
         self._btn_detent = QPushButton()
@@ -271,6 +270,7 @@ class AtelierInspectorSheet(QFrame):
         h_row.addWidget(self._btn_sample)
         h_row.addWidget(self._btn_paste)
         h_row.addStretch(1)
+        h_row.addWidget(self._btn_overlay)
         h_row.addWidget(self._mode_seg)
         h_row.addWidget(self._btn_detent)
         root.addWidget(header)
@@ -409,10 +409,18 @@ class AtelierInspectorSheet(QFrame):
             acc.set_theme(theme_name)
         self._rebuild_material_icons()
 
+    def set_paste_strip_open(self, open_: bool) -> None:
+        self._btn_paste.setChecked(bool(open_))
+
+    def set_overlay_active(self, active: bool) -> None:
+        self._btn_overlay.setChecked(bool(active))
+
     def _refresh_header_icons(self) -> None:
         c = get_palette(self._theme)
         self._btn_sample.setIcon(render_icon("sample", c["text_primary"], 13))
         self._btn_sample.setIconSize(QSize(13, 13))
+        self._btn_overlay.setIcon(render_icon("overlay", c["text_primary"], 14))
+        self._btn_overlay.setIconSize(QSize(14, 14))
         chev = "chevron_down" if self._detent == "expanded" else "chevron_up"
         self._btn_detent.setIcon(render_icon(chev, c["text_secondary"], 14))
         self._btn_detent.setIconSize(QSize(14, 14))

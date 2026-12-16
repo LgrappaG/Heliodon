@@ -281,7 +281,7 @@ fn fs_resolve(in: FsOut) -> @location(0) vec4<f32> {
     }
 
     let is_transparent_export = post.backdrop_color_alpha.w > 0.5;
-    if (is_transparent_export && alpha < 0.01) {
+    if (is_transparent_export && alpha < 0.01 && gizmo_sample.a <= 0.001) {
         return vec4<f32>(0.0, 0.0, 0.0, 0.0);
     }
 
@@ -340,10 +340,18 @@ fn fs_resolve(in: FsOut) -> @location(0) vec4<f32> {
         col = mix(col, post.terminator_color_squint.xyz, t_weight);
     }
 
-    // Composite Diegetic 3D Light Gizmo overlay ON TOP (never baked into transparent PNG exports).
-    if (!is_transparent_export && gizmo_sample.a > 0.001) {
+    // Composite Diegetic 3D Light Gizmo overlay ON TOP (snapshots pass gizmos=None so PNG exports stay clean).
+    var out_alpha = select(1.0, alpha, is_transparent_export);
+    if (gizmo_sample.a > 0.001) {
         let g_a = clamp(gizmo_sample.a, 0.0, 1.0);
-        col = col * (1.0 - g_a) + gizmo_sample.rgb;
+        if (is_transparent_export) {
+            let new_a = g_a + alpha * (1.0 - g_a);
+            let premul = gizmo_sample.rgb + (col * alpha) * (1.0 - g_a);
+            col = premul / max(new_a, 1e-4);
+            out_alpha = new_a;
+        } else {
+            col = col * (1.0 - g_a) + gizmo_sample.rgb;
+        }
     }
 
     // Optional #808080 calibrated outer border frame (10px).
@@ -361,6 +369,5 @@ fn fs_resolve(in: FsOut) -> @location(0) vec4<f32> {
         col = linear_to_srgb3(col);
     }
 
-    let out_alpha = select(1.0, alpha, is_transparent_export);
     return vec4<f32>(col, out_alpha);
 }

@@ -12,10 +12,12 @@ from .atelier_overlays import (
     EyedropperStrip,
     GrayCalibrationFrame,
     ModelSwitcherPopover,
+    PasteRefStrip,
     SamplePreviewStrip,
     StudioMenuPopover,
 )
 from .atelier_sheet import AtelierInspectorSheet
+from .canvas_overlay import CanvasOverlayWindow
 from .ffi_bridge import (
     FormCoreBridge,
     FormCoreError,
@@ -28,11 +30,13 @@ from .qt_compat import (
     CLICK_FOCUS,
     CURSOR_ARROW,
     CURSOR_CROSS,
+    CURSOR_POINTING,
     EVENT_KEY_PRESS,
     EVENT_KEY_RELEASE,
     EVENT_SHORTCUT_OVERRIDE,
     FONT_WEIGHT_SEMIBOLD,
     IMAGE_FORMAT_RGBA8888,
+    IODEVICE_WRITE_ONLY,
     KEY_1,
     KEY_2,
     KEY_3,
@@ -48,18 +52,23 @@ from .qt_compat import (
     NO_BRUSH,
     RIGHT_BUTTON,
     WA_STYLED_BG,
+    WA_TRANSLUCENT_BG,
     QApplication,
+    QBuffer,
     QByteArray,
     QColor,
     QFileDialog,
     QFileSystemWatcher,
+    QFrame,
     QImage,
+    QLabel,
     QMenu,
     QMimeData,
     QPainter,
     QPen,
     QPixmap,
     QPoint,
+    QPushButton,
     QRectF,
     QTimer,
     QVBoxLayout,
@@ -99,6 +108,36 @@ except ImportError:  # Headless / standalone test import
 KIND_LABELS = {0: "Key", 1: "Fill", 2: "Rim", 3: "Area", 4: "Point"}
 
 
+def apply_png_opacity(png_bytes: bytes, opacity_pct: int) -> bytes:
+    """Scales PNG alpha uniformly by `opacity_pct` (10..100%) while keeping alpha=0 background intact."""
+    pct = max(10, min(100, int(opacity_pct)))
+    if pct >= 100:
+        return png_bytes
+    img = QImage.fromData(QByteArray(png_bytes), "PNG").convertToFormat(
+        IMAGE_FORMAT_RGBA8888
+    )
+    if img.isNull():
+        return png_bytes
+    byte_len = qimage_byte_count(img)
+    if byte_len <= 0:
+        return png_bytes
+    bits = img.bits()
+    bits.setsize(byte_len)
+    rgba = bytearray(bits)
+    scale = pct / 100.0
+    for i in range(3, len(rgba), 4):
+        if rgba[i] > 0:
+            rgba[i] = max(1, min(255, int(round(rgba[i] * scale))))
+    out_img = QImage(
+        bytes(rgba), img.width(), img.height(), img.bytesPerLine(), IMAGE_FORMAT_RGBA8888
+    ).copy()
+    buf = QBuffer()
+    buf.open(IODEVICE_WRITE_ONLY)
+    out_img.save(buf, "PNG")
+    buf.close()
+    return bytes(buf.data())
+
+
 class ViewportWidget(QWidget):
     """HiDPI 3D canvas backed by `FormCoreBridge` mailbox, 100x Diegetic Gizmos, D&D & 12ms coalescer."""
 
@@ -125,12 +164,14 @@ class ViewportWidget(QWidget):
         self._pending_dy = 0.0
         self._camera_locked = False
         self._eyedropper_active = False
+        self._gizmos_enabled = True
+        self._transparent_bg = False
         self._hover_info: GizmoHoverInfo | None = None
         self._theme = "dark_studio"
         self._bg_color = "#1D1F24"
         self._drop_hover = False
 
-        self.setMinimumSize(280, 220)
+        self.setMinimumSize(180, 180)
         self.setMouseTracking(True)
         self.setFocusPolicy(CLICK_FOCUS)
         self.setAcceptDrops(True)
@@ -164,6 +205,24 @@ class ViewportWidget(QWidget):
 
     def set_camera_locked(self, locked: bool) -> None:
         self._camera_locked = locked
+
+    def set_gizmos_enabled(self, enabled: bool) -> None:
+        self._gizmos_enabled = bool(enabled)
+        if not self._gizmos_enabled:
+            self._hover_info = None
+            if self._drag_mode == "gizmo":
+                self._drag_mode = "none"
+            try:
+                self._bridge.gizmo_pointer_leave()
+            except FormCoreError:
+                pass
+            self.update()
+
+    def set_transparent_bg(self, enabled: bool) -> None:
+        self._transparent_bg = bool(enabled)
+        self.setAttribute(WA_TRANSLUCENT_BG, self._transparent_bg)
+        self.setAutoFillBackground(not self._transparent_bg)
+        self.update()
 
     def set_eyedropper_active(self, active: bool) -> None:
         self._eyedropper_active = active
@@ -248,6 +307,8 @@ class ViewportWidget(QWidget):
             pass
 
     def enterEvent(self, _ev: object) -> None:
+        if not self._gizmos_enabled:
+            return
         try:
             self._bridge.gizmo_pointer_move(
                 self.width() * 0.5,
@@ -308,6 +369,8 @@ class ViewportWidget(QWidget):
             return
 
         if btn == RIGHT_BUTTON:
+            if not self._gizmos_enabled:
+                return
             try:
                 hit = self._bridge.gizmo_pointer_down(x, y, w, h, 2, shift, alt, ctrl)
                 if hit >= 0:
@@ -325,15 +388,16 @@ class ViewportWidget(QWidget):
                     self._drag_mode = "none"
             return
 
-        try:
-            hit = self._bridge.gizmo_pointer_down(x, y, w, h, 0, shift, alt, ctrl)
-            if hit >= 0:
-                self._drag_mode = "gizmo"
-                self._refresh_hover_info()
-                self._start_fade_if_needed()
-                return
-        except FormCoreError:
-            pass
+        if self._gizmos_enabled:
+            try:
+                hit = self._bridge.gizmo_pointer_down(x, y, w, h, 0, shift, alt, ctrl)
+                if hit >= 0:
+                    self._drag_mode = "gizmo"
+                    self._refresh_hover_info()
+                    self._start_fade_if_needed()
+                    return
+            except FormCoreError:
+                pass
 
         if self._camera_locked:
             self._drag_mode = "none"
@@ -400,6 +464,8 @@ class ViewportWidget(QWidget):
             return
 
         self._last_pos = (x, y)
+        if not self._gizmos_enabled:
+            return
         try:
             changed = self._bridge.gizmo_pointer_move(x, y, w, h, shift, alt, ctrl)
             if changed or self._drag_mode == "gizmo":
@@ -428,12 +494,13 @@ class ViewportWidget(QWidget):
         w = max(1.0, float(self.width()))
         h = max(1.0, float(self.height()))
         try:
-            hit = self._bridge.gizmo_pointer_down(x, y, w, h, 0, False, False, False)
-            self._bridge.gizmo_pointer_up()
-            if hit >= 0:
-                self._bridge.gizmo_toggle_solo(hit)
-                self._on_native_changed()
-                return
+            if self._gizmos_enabled:
+                hit = self._bridge.gizmo_pointer_down(x, y, w, h, 0, False, False, False)
+                self._bridge.gizmo_pointer_up()
+                if hit >= 0:
+                    self._bridge.gizmo_toggle_solo(hit)
+                    self._on_native_changed()
+                    return
             if not self._camera_locked:
                 self._bridge.camera_reset()
                 self._on_native_changed()
@@ -443,9 +510,13 @@ class ViewportWidget(QWidget):
     def wheelEvent(self, ev: object) -> None:
         delta = wheel_delta_y(ev)
         try:
-            if self._hover_info is not None and (
-                self._hover_info.dragging_light_idx >= 0
-                or self._hover_info.hovered_light_idx >= 0
+            if (
+                self._gizmos_enabled
+                and self._hover_info is not None
+                and (
+                    self._hover_info.dragging_light_idx >= 0
+                    or self._hover_info.hovered_light_idx >= 0
+                )
             ):
                 self._bridge.gizmo_scroll_intensity(delta)
                 self._refresh_hover_info()
@@ -492,7 +563,8 @@ class ViewportWidget(QWidget):
     def paintEvent(self, _ev: object) -> None:
         c = get_palette(self._theme)
         painter = QPainter(self)
-        painter.fillRect(self.rect(), QColor(self._bg_color))
+        if not self._transparent_bg:
+            painter.fillRect(self.rect(), QColor(self._bg_color))
         if self._pixmap is not None:
             painter.drawPixmap(self.rect(), self._pixmap)
 
@@ -557,6 +629,8 @@ class HeliodonDocker(KritaDockBase):
         self._theme = self._prefs.theme
         self._mode = self._prefs.mode
         self._eyedropper_on = False
+        self._overlay_active = False
+        self._canvas_overlay: CanvasOverlayWindow | None = None
         self._pending_snap_job: tuple[int, str, float] | None = None
         self.destroyed.connect(self._shutdown_bridge)
 
@@ -585,6 +659,38 @@ class HeliodonDocker(KritaDockBase):
 
         self._stage = _OverlayStage(self._layout_overlays, self._root)
         root_layout.addWidget(self._stage, 1)
+
+        # 0. Dock placeholder card shown only while Canvas Overlay Mode is active
+        self._overlay_placeholder = QWidget(self._root)
+        self._overlay_placeholder.setObjectName("OverlayDockPlaceholder")
+        self._overlay_placeholder.setAttribute(WA_STYLED_BG, True)
+        self._overlay_placeholder.setVisible(False)
+        ph_lay = QVBoxLayout(self._overlay_placeholder)
+        ph_lay.setContentsMargins(16, 16, 16, 16)
+        ph_lay.addStretch(1)
+        ph_card = QFrame(self._overlay_placeholder)
+        ph_card.setObjectName("OverlayDockCard")
+        ph_card.setAttribute(WA_STYLED_BG, True)
+        card_lay = QVBoxLayout(ph_card)
+        card_lay.setContentsMargins(14, 14, 14, 14)
+        card_lay.setSpacing(8)
+        ph_title = QLabel("Canvas Overlay Active")
+        ph_title.setAlignment(ALIGN_CENTER)
+        ph_title.setFont(make_inter_font(13, FONT_WEIGHT_SEMIBOLD))
+        ph_sub = QLabel("3D model is floating over the Krita canvas.")
+        ph_sub.setObjectName("MutedHint")
+        ph_sub.setAlignment(ALIGN_CENTER)
+        ph_sub.setWordWrap(True)
+        self._btn_return_dock = QPushButton("Return to Dock")
+        self._btn_return_dock.setObjectName("PrimaryButton")
+        self._btn_return_dock.setCursor(CURSOR_POINTING)
+        self._btn_return_dock.clicked.connect(self._exit_canvas_overlay)
+        card_lay.addWidget(ph_title)
+        card_lay.addWidget(ph_sub)
+        card_lay.addWidget(self._btn_return_dock)
+        ph_lay.addWidget(ph_card)
+        ph_lay.addStretch(1)
+        root_layout.addWidget(self._overlay_placeholder, 1)
 
         # 1. Full-bleed 3D Viewport
         self._viewport = ViewportWidget(
@@ -617,7 +723,16 @@ class HeliodonDocker(KritaDockBase):
         self._eyedropper_strip.copy_clicked.connect(self._copy_text_to_clipboard)
         self._eyedropper_strip.clear_clicked.connect(self._on_eyedropper_closed)
 
-        # 4. Floating Value HUD (visible when sheet collapsed)
+        self._paste_ref_strip = PasteRefStrip(self._stage)
+        self._paste_ref_strip.set_opacity(self._prefs.ref_opacity_pct)
+        self._paste_ref_strip.opacity_changed.connect(self._on_ref_opacity_changed)
+        self._paste_ref_strip.paste_requested.connect(lambda: self._begin_async_snapshot("paste"))
+        self._paste_ref_strip.stamp_requested.connect(lambda: self._begin_async_snapshot("stamp"))
+        self._paste_ref_strip.copy_requested.connect(lambda: self._begin_async_snapshot("copy"))
+        self._paste_ref_strip.save_requested.connect(lambda: self._begin_async_snapshot("save"))
+        self._paste_ref_strip.dismiss_clicked.connect(self._dismiss_paste_strip)
+
+        # 4. Floating Value HUD (visible when sheet collapsed and enabled)
         self._value_hud = AtelierValueHud(self._stage)
         self._value_hud.value_mode_selected.connect(self._on_hud_value_mode)
         self._value_hud.squint_toggled.connect(self._toggle_squint)
@@ -627,11 +742,13 @@ class HeliodonDocker(KritaDockBase):
         # 5. 3-Detent Bottom Sheet
         self._sheet = AtelierInspectorSheet(self._stage)
         self._sheet.set_active_tab(self._prefs.active_tab)
-        self._sheet.geometry_tick.connect(self._layout_overlays)
+        self._sheet.geometry_tick.connect(self._relayout_active_host)
         self._sheet.detent_changed.connect(self._on_detent_changed)
         self._sheet.ui_mode_changed.connect(self._on_sheet_mode_changed)
         self._sheet.active_tab_changed.connect(self._on_sheet_tab_changed)
         self._sheet.sample_canvas_requested.connect(self._on_sample_canvas)
+        self._sheet.paste_strip_toggled.connect(self._toggle_paste_strip)
+        self._sheet.canvas_overlay_toggled.connect(self._toggle_canvas_overlay)
         self._sheet.snapshot_requested.connect(self._begin_async_snapshot)
         self._sheet.state_patch_requested.connect(self._on_state_patch)
         self._sheet.gesture_started.connect(self._on_gesture_started)
@@ -659,6 +776,7 @@ class HeliodonDocker(KritaDockBase):
         self._studio_menu.toggle_cam_lock.connect(self._toggle_cam_lock)
         self._studio_menu.toggle_gray_backdrop.connect(self._toggle_gray_backdrop)
         self._studio_menu.toggle_gray_frame.connect(self._toggle_gray_frame)
+        self._studio_menu.toggle_value_hud.connect(self._toggle_value_hud)
         self._studio_menu.toggle_theme.connect(self._toggle_theme)
         self._studio_menu.toggle_ui_mode.connect(self._toggle_ui_mode)
         self._studio_menu.reset_camera.connect(self._on_reset_camera)
@@ -677,7 +795,18 @@ class HeliodonDocker(KritaDockBase):
     # ------------------------------------------------------------------
     # Overlay Geometry Management
     # ------------------------------------------------------------------
+    def _relayout_active_host(self) -> None:
+        if self._overlay_active and self._canvas_overlay is not None:
+            self._canvas_overlay.relayout()
+        else:
+            self._layout_overlays()
+
     def _layout_overlays(self) -> None:
+        if self._overlay_active:
+            self._value_hud.setVisible(False)
+            if self._canvas_overlay is not None:
+                self._canvas_overlay.relayout()
+            return
         w = max(320, self._stage.width())
         h = max(240, self._stage.height())
 
@@ -691,13 +820,20 @@ class HeliodonDocker(KritaDockBase):
             top_y += 38
         if self._eyedropper_strip.isVisible():
             self._eyedropper_strip.setGeometry(8, top_y, w - 16, 34)
+            top_y += 38
+        if self._paste_ref_strip.isVisible():
+            self._paste_ref_strip.setGeometry(8, top_y, w - 16, 36)
 
         self._sheet.sync_stage_height(h)
         sheet_h = self._sheet.current_height()
         sheet_y = max(42, h - sheet_h)
         self._sheet.setGeometry(0, sheet_y, w, h - sheet_y)
 
-        show_hud = self._sheet.detent() == "collapsed" and sheet_h <= self._sheet.collapsed_height() + 4
+        show_hud = (
+            self._prefs.value_hud_visible
+            and self._sheet.detent() == "collapsed"
+            and sheet_h <= self._sheet.collapsed_height() + 4
+        )
         self._value_hud.setVisible(show_hud)
         if show_hud:
             self._value_hud.adjustSize()
@@ -727,7 +863,7 @@ class HeliodonDocker(KritaDockBase):
             st = self._bridge.export_state()
         except FormCoreError:
             st = {}
-        self._studio_menu.sync_state(st)
+        self._studio_menu.sync_state(st, self._prefs.value_hud_visible)
         self._studio_menu.show_popover()
 
     # ------------------------------------------------------------------
@@ -745,10 +881,13 @@ class HeliodonDocker(KritaDockBase):
         self._top_bar.set_theme(self._theme)
         self._sample_strip.set_theme(self._theme)
         self._eyedropper_strip.set_theme(self._theme)
+        self._paste_ref_strip.set_theme(self._theme)
         self._value_hud.set_theme(self._theme)
         self._sheet.set_theme(self._theme)
         self._model_popover.set_theme(self._theme)
         self._studio_menu.set_theme(self._theme)
+        if self._canvas_overlay is not None:
+            self._canvas_overlay.set_theme_and_mode(self._theme, self._mode)
 
     def _sync_ui_from_bridge(self) -> None:
         try:
@@ -774,15 +913,20 @@ class HeliodonDocker(KritaDockBase):
             self._save_prefs()
             self._apply_theme_and_mode()
 
+        gizmos_vis = bool(ui.get("gizmos_visible", True))
         gray_bg = bool(ui.get("calibrated_gray_backdrop", False)) or self._theme == "editorial_light"
         self._viewport.set_bg_hex("#808080" if gray_bg else "#1D1F24")
         self._viewport.set_camera_locked(bool(cam.get("locked", False)))
+        self._viewport.set_gizmos_enabled(gizmos_vis)
         self._gray_frame.set_active(bool(ui.get("calibrated_gray_frame", False)))
 
         self._top_bar.sync_state(state, self._eyedropper_on)
         self._value_hud.sync_state(state)
-        self._studio_menu.sync_state(state)
+        self._studio_menu.sync_state(state, self._prefs.value_hud_visible)
         self._sheet.sync_from_state(state, presets, list_user_models(self._data_dir))
+        self._sheet.set_overlay_active(self._overlay_active)
+        if self._canvas_overlay is not None:
+            self._canvas_overlay.set_gizmos_visible(gizmos_vis)
 
         if live_sync and not self._sync_timer.isActive():
             self._sync_timer.start()
@@ -814,7 +958,7 @@ class HeliodonDocker(KritaDockBase):
     def _on_detent_changed(self, detent: str) -> None:
         self._prefs.detent = detent
         self._save_prefs()
-        self._layout_overlays()
+        self._relayout_active_host()
 
     def _on_sheet_mode_changed(self, mode: str) -> None:
         self._on_state_patch(lambda s: {**s, "ui": {**s.get("ui", {}), "mode": mode}}, False)
@@ -918,6 +1062,150 @@ class HeliodonDocker(KritaDockBase):
             lambda s: {**s, "ui": {**s.get("ui", {}), "calibrated_gray_frame": not bool(s.get("ui", {}).get("calibrated_gray_frame", False))}},
             True,
         )
+
+    def _toggle_value_hud(self) -> None:
+        self._prefs.value_hud_visible = not self._prefs.value_hud_visible
+        self._save_prefs()
+        try:
+            st = self._bridge.export_state()
+        except FormCoreError:
+            st = {}
+        self._studio_menu.sync_state(st, self._prefs.value_hud_visible)
+        self._relayout_active_host()
+
+    def _toggle_paste_strip(self) -> None:
+        nxt = not self._paste_ref_strip.isVisible()
+        self._paste_ref_strip.setVisible(nxt)
+        self._sheet.set_paste_strip_open(nxt)
+        self._relayout_active_host()
+
+    def _dismiss_paste_strip(self) -> None:
+        self._paste_ref_strip.setVisible(False)
+        self._sheet.set_paste_strip_open(False)
+        self._relayout_active_host()
+
+    def _on_ref_opacity_changed(self, pct: int) -> None:
+        self._prefs.ref_opacity_pct = max(10, min(100, int(pct)))
+        self._save_prefs()
+
+    # ------------------------------------------------------------------
+    # Canvas Overlay Mode (Transparent Floating Window)
+    # ------------------------------------------------------------------
+    def _toggle_canvas_overlay(self) -> None:
+        if self._overlay_active:
+            self._exit_canvas_overlay()
+        else:
+            self._enter_canvas_overlay()
+
+    def _on_overlay_geometry_persisted(self, x: int, y: int, w: int, h: int) -> None:
+        self._prefs.overlay_x = int(x)
+        self._prefs.overlay_y = int(y)
+        self._prefs.overlay_w = max(220, min(760, int(w)))
+        self._prefs.overlay_h = max(240, min(840, int(h)))
+        self._save_prefs()
+
+    def _enter_canvas_overlay(self) -> None:
+        if self._overlay_active:
+            return
+        self._overlay_active = True
+        self._model_popover.hide_popover()
+        self._studio_menu.hide_popover()
+        if self._eyedropper_on:
+            self._on_eyedropper_closed()
+
+        if self._canvas_overlay is None:
+            krita_parent = None
+            if Krita is not None:
+                try:
+                    qwin = Krita.instance().activeWindow()
+                    krita_parent = qwin.qwindow() if qwin is not None else None
+                except Exception:
+                    krita_parent = None
+            ov = CanvasOverlayWindow(parent=krita_parent)
+            ov.gizmos_toggled.connect(self._toggle_gizmos)
+            ov.exit_requested.connect(self._exit_canvas_overlay)
+            ov.geometry_persisted.connect(self._on_overlay_geometry_persisted)
+            self._canvas_overlay = ov
+
+        ov = self._canvas_overlay
+        ov.set_theme_and_mode(self._theme, self._mode)
+        ov.set_viewport_size(self._prefs.overlay_w, self._prefs.overlay_h)
+        ov.set_drawer_open(False)
+
+        self._value_hud.setVisible(False)
+        self._stage.setVisible(False)
+        self._overlay_placeholder.setVisible(True)
+
+        self._viewport.set_transparent_bg(True)
+        try:
+            self._bridge.set_viewport_transparent(True)
+        except FormCoreError:
+            pass
+
+        ov.adopt_widgets(
+            self._viewport,
+            self._sample_strip,
+            self._paste_ref_strip,
+            self._sheet,
+        )
+        if self._prefs.overlay_x is not None and self._prefs.overlay_y is not None:
+            ov.move(self._prefs.overlay_x, self._prefs.overlay_y)
+        else:
+            anchor = self.mapToGlobal(QPoint(-self._prefs.overlay_w - 24, 48))
+            ov.move(max(24, anchor.x()), max(48, anchor.y()))
+
+        self._sheet.set_overlay_active(True)
+        try:
+            st = self._bridge.export_state()
+            ov.set_gizmos_visible(bool(st.get("ui", {}).get("gizmos_visible", True)))
+        except FormCoreError:
+            pass
+        ov.show()
+        ov.raise_()
+        ov.relayout()
+
+    def _exit_canvas_overlay(self) -> None:
+        if not self._overlay_active:
+            return
+        self._overlay_active = False
+        if self._canvas_overlay is not None:
+            pos = self._canvas_overlay.pos()
+            ov_w, ov_h = self._canvas_overlay.viewport_size()
+            self._prefs.overlay_x = int(pos.x())
+            self._prefs.overlay_y = int(pos.y())
+            self._prefs.overlay_w = ov_w
+            self._prefs.overlay_h = ov_h
+            self._save_prefs()
+            self._canvas_overlay.hide()
+            self._canvas_overlay.release_widgets(self._stage)
+
+        self._viewport.set_transparent_bg(False)
+        try:
+            self._bridge.set_viewport_transparent(False)
+        except FormCoreError:
+            pass
+
+        # Restore original z-order inside _stage
+        self._viewport.show()
+        self._sheet.show()
+        for w in (
+            self._viewport,
+            self._gray_frame,
+            self._top_bar,
+            self._sample_strip,
+            self._eyedropper_strip,
+            self._paste_ref_strip,
+            self._value_hud,
+            self._sheet,
+            self._model_popover,
+            self._studio_menu,
+        ):
+            w.raise_()
+
+        self._overlay_placeholder.setVisible(False)
+        self._stage.setVisible(True)
+        self._sheet.set_overlay_active(False)
+        self._layout_overlays()
 
     def _toggle_theme(self) -> None:
         self._on_state_patch(
@@ -1221,7 +1509,7 @@ class HeliodonDocker(KritaDockBase):
         except FormCoreError:
             return
         self._sample_strip.set_swatches(sw.key_rgba, sw.shadow_rgba, sw.estimated_kelvin)
-        self._layout_overlays()
+        self._relayout_active_host()
 
     def _on_sample_apply(self) -> None:
         try:
@@ -1240,7 +1528,7 @@ class HeliodonDocker(KritaDockBase):
 
     def _dismiss_sample_strip(self) -> None:
         self._sample_strip.setVisible(False)
-        self._layout_overlays()
+        self._relayout_active_host()
 
     def _begin_async_snapshot(self, mode: str) -> None:
         if self._pending_snap_job is not None:
@@ -1285,8 +1573,9 @@ class HeliodonDocker(KritaDockBase):
             self._finish_save_png(png_bytes)
 
     def _finish_paste_as_ref(self, png_bytes: bytes) -> None:
+        out_bytes = apply_png_opacity(png_bytes, self._prefs.ref_opacity_pct)
         mime = QMimeData()
-        mime.setData("image/png", QByteArray(png_bytes))
+        mime.setData("image/png", QByteArray(out_bytes))
         app = QApplication.instance()
         if app is not None:
             app.clipboard().setMimeData(mime)  # type: ignore[union-attr]
@@ -1363,18 +1652,23 @@ class HeliodonDocker(KritaDockBase):
         self._sync_ui_from_bridge()
 
     def hideEvent(self, ev: object) -> None:
-        self._sync_timer.stop()
-        self._snap_timer.stop()
-        self._viewport.stop_timers()
+        if not self._overlay_active:
+            self._sync_timer.stop()
+            self._snap_timer.stop()
+            self._viewport.stop_timers()
         super().hideEvent(ev)  # type: ignore[arg-type]
 
     def closeEvent(self, ev: object) -> None:
+        if self._overlay_active:
+            self._exit_canvas_overlay()
         self._sync_timer.stop()
         self._snap_timer.stop()
         self._viewport.stop_timers()
         super().closeEvent(ev)  # type: ignore[arg-type]
 
     def _shutdown_bridge(self) -> None:
+        if self._overlay_active:
+            self._exit_canvas_overlay()
         self._sync_timer.stop()
         self._snap_timer.stop()
         self._viewport.stop_timers()

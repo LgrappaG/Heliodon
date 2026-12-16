@@ -309,6 +309,12 @@ class KritaUiPrefs:
     theme: str = "dark_studio"
     detent: str = "collapsed"
     active_tab: str = "lighting"
+    value_hud_visible: bool = True
+    ref_opacity_pct: int = 100
+    overlay_w: int = 340
+    overlay_h: int = 380
+    overlay_x: int | None = None
+    overlay_y: int | None = None
 
     @classmethod
     def load(cls, data_dir: Path) -> "KritaUiPrefs":
@@ -323,11 +329,36 @@ class KritaUiPrefs:
         theme = raw.get("theme", "dark_studio")
         detent = raw.get("detent", "collapsed")
         active_tab = raw.get("active_tab", "lighting")
+        try:
+            ref_op = max(10, min(100, int(raw.get("ref_opacity_pct", 100))))
+        except (TypeError, ValueError):
+            ref_op = 100
+        try:
+            ov_w = max(220, min(760, int(raw.get("overlay_w", 340))))
+        except (TypeError, ValueError):
+            ov_w = 340
+        try:
+            ov_h = max(240, min(840, int(raw.get("overlay_h", 380))))
+        except (TypeError, ValueError):
+            ov_h = 380
+        ov_x_raw = raw.get("overlay_x", None)
+        ov_y_raw = raw.get("overlay_y", None)
+        try:
+            ov_x = int(ov_x_raw) if ov_x_raw is not None else None
+            ov_y = int(ov_y_raw) if ov_y_raw is not None else None
+        except (TypeError, ValueError):
+            ov_x, ov_y = None, None
         return cls(
             mode=mode if mode in ("simple", "advanced") else "simple",
             theme=theme if theme in ("dark_studio", "editorial_light") else "dark_studio",
             detent=detent if detent in ("collapsed", "half", "expanded") else "collapsed",
             active_tab=active_tab if active_tab in ("lighting", "assets", "material", "rig", "presets") else "lighting",
+            value_hud_visible=bool(raw.get("value_hud_visible", True)),
+            ref_opacity_pct=ref_op,
+            overlay_w=ov_w,
+            overlay_h=ov_h,
+            overlay_x=ov_x,
+            overlay_y=ov_y,
         )
 
     def save(self, data_dir: Path) -> None:
@@ -340,6 +371,12 @@ class KritaUiPrefs:
             "theme": self.theme,
             "detent": self.detent,
             "active_tab": self.active_tab,
+            "value_hud_visible": self.value_hud_visible,
+            "ref_opacity_pct": max(10, min(100, int(self.ref_opacity_pct))),
+            "overlay_w": max(220, min(760, int(self.overlay_w))),
+            "overlay_h": max(240, min(840, int(self.overlay_h))),
+            "overlay_x": self.overlay_x,
+            "overlay_y": self.overlay_y,
         }
         tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
         os.replace(tmp, path)

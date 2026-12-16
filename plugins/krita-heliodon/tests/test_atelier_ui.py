@@ -35,8 +35,15 @@ _ensure_package()
 
 from krita_heliodon.atelier_icons import render_brand_pixmap, render_icon_pixmap  # noqa: E402
 from krita_heliodon.atelier_widgets import ScrubSlider  # noqa: E402
-from krita_heliodon.docker import HeliodonDocker  # noqa: E402
-from krita_heliodon.qt_compat import QApplication  # noqa: E402
+from krita_heliodon.docker import HeliodonDocker, apply_png_opacity  # noqa: E402
+from krita_heliodon.qt_compat import (  # noqa: E402
+    IMAGE_FORMAT_RGBA8888,
+    IODEVICE_WRITE_ONLY,
+    QApplication,
+    QBuffer,
+    QByteArray,
+    QImage,
+)
 from krita_heliodon.state_sync import KritaUiPrefs  # noqa: E402
 from krita_heliodon.theme import DARK_STUDIO, EDITORIAL_LIGHT, build_krita_stylesheet  # noqa: E402
 
@@ -322,6 +329,106 @@ def test_krita_ui_bugfixes_and_imported_model_delete() -> None:
             app.processEvents()
             assert not dummy_obj.exists()
             assert not docker._sheet._s_btn_del_model.isVisible()
+        finally:
+            if docker is not None:
+                docker.close()
+                docker._shutdown_bridge()
+            if prev_appdata is None:
+                os.environ.pop("APPDATA", None)
+            else:
+                os.environ["APPDATA"] = prev_appdata
+
+
+def test_value_hud_toggle_paste_opacity_and_canvas_overlay_mode() -> None:
+    app = _app()
+    prev_appdata = os.environ.get("APPDATA")
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        os.environ["APPDATA"] = tmp_dir
+        docker: HeliodonDocker | None = None
+        try:
+            docker = HeliodonDocker()
+            docker.resize(320, 620)
+            docker.show()
+            app.processEvents()
+
+            # 1. Value HUD toggle inside Studio Menu hides/shows _value_hud and persists
+            assert docker._value_hud.isVisible()
+            docker._studio_menu.toggle_value_hud.emit()
+            app.processEvents()
+            assert not docker._value_hud.isVisible()
+            reloaded = KritaUiPrefs.load(docker._data_dir)
+            assert reloaded.value_hud_visible is False
+            docker._studio_menu.toggle_value_hud.emit()
+            app.processEvents()
+            assert docker._value_hud.isVisible()
+
+            # 2. PasteRefStrip toggles open and apply_png_opacity preserves transparent bg while scaling opaque pixels
+            assert docker._sheet._btn_overlay.x() < docker._sheet._mode_seg.x()
+            assert not docker._paste_ref_strip.isVisible()
+            docker._sheet._btn_paste.click()
+            app.processEvents()
+            assert docker._paste_ref_strip.isVisible()
+            assert docker._paste_ref_strip.height() == 36
+            docker._paste_ref_strip._btn_close.click()
+            app.processEvents()
+            assert not docker._paste_ref_strip.isVisible()
+
+            img = QImage(4, 4, IMAGE_FORMAT_RGBA8888)
+            img.fill(0)
+            img.setPixelColor(1, 1, docker._viewport.palette().text().color())
+            buf = QBuffer()
+            buf.open(IODEVICE_WRITE_ONLY)
+            img.save(buf, "PNG")
+            buf.close()
+            raw_png = bytes(buf.data())
+            half_png = apply_png_opacity(raw_png, 50)
+            out_img = QImage.fromData(QByteArray(half_png), "PNG")
+            assert out_img.pixelColor(0, 0).alpha() == 0
+            assert 120 <= out_img.pixelColor(1, 1).alpha() <= 136
+
+            # 3. Enter Canvas Overlay Mode -> transparent viewport, Value HUD gone, top 2 + bottom 2 buttons
+            docker._toggle_canvas_overlay()
+            app.processEvents()
+            assert docker._overlay_active
+            assert docker._canvas_overlay is not None
+            ov = docker._canvas_overlay
+            assert ov.isVisible()
+            assert docker._overlay_placeholder.isVisible()
+            assert not docker._value_hud.isVisible()
+            assert docker._viewport._transparent_bg
+            assert docker._viewport.parent() is ov
+
+            # Top light gizmo toggle locks/hides gizmo without disabling scene light
+            assert ov._btn_gizmo.isChecked()
+            ov._btn_gizmo.click()
+            app.processEvents()
+            assert not ov._btn_gizmo.isChecked()
+            assert not docker._viewport._gizmos_enabled
+
+            # Bottom menu button opens expandable drawer with Sample/Paste Ref/Sheet (still no Value HUD)
+            assert not ov.is_drawer_open()
+            ov._btn_drawer.click()
+            app.processEvents()
+            assert ov.is_drawer_open()
+            assert not docker._value_hud.isVisible()
+            assert ov._drawer_frame.isVisible()
+
+            # Resize grip updates overlay size & persists
+            ov.set_viewport_size(400, 440)
+            ov._emit_geometry_persisted()
+            app.processEvents()
+            assert KritaUiPrefs.load(docker._data_dir).overlay_w == 400
+            assert KritaUiPrefs.load(docker._data_dir).overlay_h == 440
+
+            # Bottom exit button returns all widgets cleanly to the dock
+            ov._btn_exit.click()
+            app.processEvents()
+            assert not docker._overlay_active
+            assert not ov.isVisible()
+            assert docker._stage.isVisible()
+            assert docker._viewport.parent() is docker._stage
+            assert not docker._viewport._transparent_bg
+            assert docker._value_hud.isVisible()
         finally:
             if docker is not None:
                 docker.close()

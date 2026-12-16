@@ -253,6 +253,7 @@ ALL_CONTRACT_SYMBOLS = (
     "fc_gizmo_toggle_solo",
     "fc_gizmo_toggle_mute",
     "fc_gizmo_set_kind",
+    "fc_set_viewport_transparent",
 )
 
 
@@ -515,6 +516,9 @@ def _bind_library(lib: ctypes.CDLL) -> None:
     lib.fc_gizmo_set_kind.argtypes = [c_void_p, c_uint32, c_uint32]
     lib.fc_gizmo_set_kind.restype = c_int
 
+    lib.fc_set_viewport_transparent.argtypes = [c_void_p, c_bool]
+    lib.fc_set_viewport_transparent.restype = c_int
+
 
 _DLL_DIR_HANDLES: list[object] = []
 _DLL_DIR_PATHS: set[str] = set()
@@ -610,6 +614,9 @@ class FormCoreBridge:
 
     def request_render(self) -> None:
         self._check(self._lib.fc_request_render(self._ctx))
+
+    def set_viewport_transparent(self, transparent: bool) -> None:
+        self._check(self._lib.fc_set_viewport_transparent(self._ctx, bool(transparent)))
 
     def poll_frame_rgba8(self) -> PolledFrame | None:
         if not self._ctx.value:

@@ -581,3 +581,55 @@ fn ground_plane_shadow_not_clipped_at_low_elevation() {
         "expected cast shadow on ground plane at low elevation (delta > 10), got {max_darkening:.2}"
     );
 }
+
+#[test]
+fn transparent_viewport_renders_floating_gizmo_outside_mesh() {
+    use formcore::gizmo_controller::{effective_orbit_radius, GizmoController};
+    use formcore::state::{spherical_to_dir, StateController};
+
+    let mut engine = FormCoreEngine::new_headless(HeadlessConfig::default()).expect("headless GPU");
+    let mut state = HeliodonState::default();
+    state.apply_classic_preset("classic_rembrandt").unwrap();
+    state.ui.gizmos_visible = true;
+
+    let gizmos = GizmoController::default();
+    let front_u = gizmos.build_gizmo_uniforms(&state, 0);
+    let back_u = gizmos.build_gizmo_uniforms(&state, 1);
+
+    let with_gizmo = engine
+        .render_full_to_rgba8(&state, None, Some((&front_u, &back_u)), 256, 256, 1.0, true)
+        .unwrap();
+    let without_gizmo = engine
+        .render_full_to_rgba8(&state, None, None, 256, 256, 1.0, true)
+        .unwrap();
+
+    // Background corner stays strictly transparent
+    assert_eq!(pixel(&with_gizmo, 0, 0)[3], 0);
+
+    // Project key light orb center to screen coords
+    let key = &state.lighting.lights[0];
+    let pos = spherical_to_dir(key.azimuth_deg, key.elevation_deg) * effective_orbit_radius(&state);
+    let ctrl = StateController::new(state);
+    let m = ctrl.build_camera_uniforms(256, 256, 1.0).view_proj;
+    let cx = m[0][0] * pos.x + m[1][0] * pos.y + m[2][0] * pos.z + m[3][0];
+    let cy = m[0][1] * pos.x + m[1][1] * pos.y + m[2][1] * pos.z + m[3][1];
+    let cw = m[0][3] * pos.x + m[1][3] * pos.y + m[2][3] * pos.z + m[3][3];
+    let gx = ((cx / cw * 0.5 + 0.5) * 256.0).round().clamp(4.0, 251.0) as u32;
+    let gy = ((0.5 - (cy / cw) * 0.5) * 256.0).round().clamp(4.0, 251.0) as u32;
+
+    let mut max_gizmo_alpha = 0_u8;
+    for y in (gy - 3)..=(gy + 3) {
+        for x in (gx - 3)..=(gx + 3) {
+            max_gizmo_alpha = max_gizmo_alpha.max(pixel(&with_gizmo, x, y)[3]);
+        }
+    }
+    assert!(
+        max_gizmo_alpha >= 120,
+        "expected visible floating light gizmo on transparent viewport near ({gx},{gy}), max alpha={max_gizmo_alpha}"
+    );
+    assert_eq!(
+        pixel(&without_gizmo, gx, gy)[3],
+        0,
+        "PNG snapshot without gizmos must stay transparent at ({gx},{gy})"
+    );
+}

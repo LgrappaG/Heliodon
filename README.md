@@ -16,22 +16,24 @@ Unlike general 3D model viewers, Heliodon keeps the workspace calibrated to dark
 - **Heads, forms & custom imports:** Study 5 built-in sculpted heads and 6 basic geometry primitives, or drop in your own `.glb`, `.gltf`, `.obj`, `.fbx`, and `.hdr` files (and delete imported ones right from the list).
 - **Materials & lenses:** Switch between `Matte Clay`, `Skin SSS`, `Metallic`, `Fresnel`, or custom roughness/metallic shaders with `24mm`–`135mm` lenses or orthographic projection.
 - **PC Compact mode:** Shrink the desktop window into a pin-on-top translucent overlay (`Opacity 100%`) beside your canvas.
-- **Krita canvas bridge:** Sample colors straight from your active Krita painting into the 3D rig's light temperature, paste the lighted bust as a reference image, or stamp it onto a paint layer while staying synced with PC Studio presets.
+- **Krita canvas bridge & Canvas Overlay:** Sample colors straight from your active Krita painting into the 3D rig's light temperature, paste the lighted bust as a reference image with adjustable opacity (`10%`–`100%`), stamp a paint layer, float the bust transparently right over Krita's canvas, or toggle the Value HUD from the Studio Menu (`⋯`).
 
 <br clear="both" />
 
 ## Download & Install
 
-Grab the files for your platform from the [v0.1.0 Release](https://github.com/LgrappaG/Heliodon/releases/tag/v0.1.0).
+Grab the files for your platform from the [v0.1.1 Release](https://github.com/LgrappaG/Heliodon/releases/tag/v0.1.1).
 
-### Windows PC Studio (`Heliodon-v0.1.0-windows-x64-portable.zip`)
+> **Windows 11 Smart App Control Note (`0xc0e90002` / `WinError 4551`):** Current Windows binaries (`heliodon-desktop.exe` and `formcore.dll`) are unsigned open-source builds. If Windows blocks loading them, first right-click the downloaded `.zip` (or extracted `.dll`/`.exe`) -> **Properties -> Unblock**. If **Windows 11 Smart App Control** is actively turned on, Microsoft's policy blocks unsigned binaries (`0xc0e90002` / `WinError 4551`) unless Smart App Control is turned off in *Windows Security -> App & browser control -> Smart App Control* (note that Windows 11 requires an OS reset to re-enable Smart App Control once disabled).
 
-1. Download `Heliodon-v0.1.0-windows-x64-portable.zip` and extract it anywhere.
+### Windows PC Studio (`Heliodon-v0.1.1-windows-x64-portable.zip`)
+
+1. Download `Heliodon-v0.1.1-windows-x64-portable.zip` and extract it anywhere.
 2. Run `heliodon-desktop.exe`.
 
 Requires Windows 10/11 x64 and Microsoft Edge WebView2 (pre-installed on Windows 11). Built-in heads are bundled inside the executable; presets and imported models are saved under `%APPDATA%\Heliodon\`.
 
-### Krita Plugin — Windows x64 (`Heliodon-v0.1.0-krita-win64.zip`)
+### Krita Plugin — Windows x64 (`Heliodon-v0.1.1-krita-win64.zip`)
 
 ![Heliodon Krita Docker](media/krita-docker.gif)
 
@@ -39,7 +41,7 @@ Supports **Krita 5** and **Krita 6** on Windows x64 (`320px` minimum docker widt
 
 **Option 1 — Import directly inside Krita (recommended for first-time install):**
 
-1. Download `Heliodon-v0.1.0-krita-win64.zip` (keep it zipped).
+1. Download `Heliodon-v0.1.1-krita-win64.zip` (keep it zipped).
 2. In Krita, open `Tools -> Scripts -> Import Python Plugin from File...` and select the `.zip`.
 3. Confirm enabling **Heliodon**, then restart Krita.
 4. Open `Settings -> Dockers -> Heliodon`.
@@ -54,17 +56,17 @@ powershell -NoProfile -ExecutionPolicy Bypass -File install_krita.ps1
 
 Or copy `krita_heliodon\` and `krita_heliodon.desktop` into `%APPDATA%\krita\pykrita\`, then enable **Heliodon** in `Settings -> Configure Krita -> Python Plugin Manager` and restart Krita.
 
-### Android (`Heliodon-v0.1.0-android.apk`)
+### Android (`Heliodon-v0.1.1-android.apk`)
 
-Requires Android 8.0+ (API 26+, `arm64-v8a` or `x86_64`). `v0.1.0` is debug-signed for sideloading.
+Requires Android 8.0+ (API 26+, `arm64-v8a` or `x86_64`). `v0.1.1` is debug-signed for sideloading.
 
-1. Download `Heliodon-v0.1.0-android.apk` on your phone or tablet.
+1. Download `Heliodon-v0.1.1-android.apk` on your phone or tablet.
 2. Tap the `.apk`, allow installing from unknown apps for your browser or file manager if asked, and finish setup.
 
 Or install from PC via ADB:
 
 ```powershell
-adb install Heliodon-v0.1.0-android.apk
+adb install Heliodon-v0.1.1-android.apk
 ```
 
 ## Contributing & Community

@@ -366,6 +366,7 @@ FC_API FcStatus fc_gizmo_get_hover_info(
 FC_API FcStatus fc_gizmo_toggle_solo(FcContext* ctx, uint32_t light_idx);
 FC_API FcStatus fc_gizmo_toggle_mute(FcContext* ctx, uint32_t light_idx);
 FC_API FcStatus fc_gizmo_set_kind(FcContext* ctx, uint32_t light_idx, uint32_t kind);
+FC_API FcStatus fc_set_viewport_transparent(FcContext* ctx, bool transparent);
 
 #ifdef __cplusplus
 }

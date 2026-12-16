@@ -16,6 +16,7 @@ except ImportError:
     IS_PYQT6 = False
 
 QByteArray = QtCore.QByteArray
+QBuffer = QtCore.QBuffer
 QEasingCurve = QtCore.QEasingCurve
 QFileSystemWatcher = QtCore.QFileSystemWatcher
 QMimeData = QtCore.QMimeData
@@ -88,6 +89,9 @@ if IS_PYQT6:
     WA_STYLED_BG = Qt.WidgetAttribute.WA_StyledBackground
     WA_TRANSPARENT_MOUSE = Qt.WidgetAttribute.WA_TransparentForMouseEvents
     WA_TRANSLUCENT_BG = Qt.WidgetAttribute.WA_TranslucentBackground
+    WIN_FRAMELESS = Qt.WindowType.FramelessWindowHint
+    WIN_TOOL = Qt.WindowType.Tool
+    IODEVICE_WRITE_ONLY = QtCore.QIODevice.OpenModeFlag.WriteOnly
     CLICK_FOCUS = Qt.FocusPolicy.ClickFocus
     STRONG_FOCUS = Qt.FocusPolicy.StrongFocus
     EVENT_SHORTCUT_OVERRIDE = QEvent.Type.ShortcutOverride
@@ -121,6 +125,7 @@ if IS_PYQT6:
     CURSOR_POINTING = Qt.CursorShape.PointingHandCursor
     CURSOR_OPEN_HAND = Qt.CursorShape.OpenHandCursor
     CURSOR_CLOSED_HAND = Qt.CursorShape.ClosedHandCursor
+    CURSOR_SIZE_FDIAG = Qt.CursorShape.SizeFDiagCursor
     ANTIALIASING = QPainter.RenderHint.Antialiasing
     PEN_CAP_ROUND = Qt.PenCapStyle.RoundCap
     PEN_JOIN_ROUND = Qt.PenJoinStyle.RoundJoin
@@ -155,6 +160,9 @@ else:
     WA_STYLED_BG = Qt.WA_StyledBackground
     WA_TRANSPARENT_MOUSE = Qt.WA_TransparentForMouseEvents
     WA_TRANSLUCENT_BG = Qt.WA_TranslucentBackground
+    WIN_FRAMELESS = Qt.FramelessWindowHint
+    WIN_TOOL = Qt.Tool
+    IODEVICE_WRITE_ONLY = QtCore.QIODevice.WriteOnly
     CLICK_FOCUS = Qt.ClickFocus
     STRONG_FOCUS = Qt.StrongFocus
     EVENT_SHORTCUT_OVERRIDE = QEvent.ShortcutOverride
@@ -188,6 +196,7 @@ else:
     CURSOR_POINTING = Qt.PointingHandCursor
     CURSOR_OPEN_HAND = Qt.OpenHandCursor
     CURSOR_CLOSED_HAND = Qt.ClosedHandCursor
+    CURSOR_SIZE_FDIAG = Qt.SizeFDiagCursor
     ANTIALIASING = QPainter.Antialiasing
     PEN_CAP_ROUND = Qt.RoundCap
     PEN_JOIN_ROUND = Qt.RoundJoin
@@ -226,6 +235,15 @@ def event_pos_f(event: object) -> tuple[float, float]:
         return float(p.x()), float(p.y())
     p = event.pos()
     return float(p.x()), float(p.y())
+
+
+def event_global_pos(event: object) -> QPoint:
+    """Returns screen-global `QPoint` safely across PyQt5 and PyQt6."""
+    if hasattr(event, "globalPosition"):
+        return event.globalPosition().toPoint()  # type: ignore[attr-defined]
+    if hasattr(event, "globalPos"):
+        return event.globalPos()  # type: ignore[attr-defined]
+    return QPoint(0, 0)
 
 
 def exec_menu(menu: QMenu, global_pos: QPoint) -> object:

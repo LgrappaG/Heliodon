@@ -295,20 +295,24 @@ def build_krita_stylesheet(theme_name: str = "dark_studio", mode: str = "simple"
     QPushButton#HeaderCompactBtn:hover {{
         border-color: {c['border_strong']};
     }}
-    QToolButton#HeaderPrimaryBtn {{
+    QPushButton#HeaderPrimaryBtn, QToolButton#HeaderPrimaryBtn {{
         background-color: {c['accent_button_bg']};
         color: {c['accent_on_button']};
         border: 1px solid {c['accent_primary']};
         border-radius: 4px;
         min-height: 28px;
         max-height: 28px;
-        padding: 0 18px 0 7px;
+        padding: 0 8px;
         font-size: 11px;
         font-weight: 600;
     }}
-    QToolButton#HeaderPrimaryBtn::menu-button {{
-        border-left: 1px solid {rgba_css(c['accent_on_button'], 0.28)};
-        width: 16px;
+    QPushButton#HeaderPrimaryBtn:hover {{
+        border-color: {c['text_primary']};
+    }}
+    QPushButton#HeaderPrimaryBtn:checked {{
+        background-color: {c['accent_soft']};
+        color: {c['text_primary']};
+        border-color: {c['accent_primary']};
     }}
     QPushButton#StripPrimaryBtn {{
         background-color: {c['accent_button_bg']};
@@ -607,5 +611,56 @@ def build_krita_stylesheet(theme_name: str = "dark_studio", mode: str = "simple"
     }}
     QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{
         background: none;
+    }}
+
+    /* Canvas Overlay Floating Controls */
+    QWidget#CanvasOverlayWindow {{
+        background: transparent;
+    }}
+    QPushButton#OverlayPillBtn {{
+        background-color: {surface_94};
+        color: {c['text_secondary']};
+        border: 1px solid {c['border_strong']};
+        border-radius: 4px;
+        min-height: 22px;
+        max-height: 24px;
+        min-width: 28px;
+        padding: 0px;
+    }}
+    QPushButton#OverlayPillBtn:hover {{
+        background-color: {c['bg_elevated']};
+        color: {c['text_primary']};
+        border-color: {c['accent_primary']};
+    }}
+    QPushButton#OverlayPillBtn:checked {{
+        background-color: {c['accent_soft']};
+        color: {c['text_primary']};
+        border-color: {c['accent_primary']};
+    }}
+    QPushButton#OverlayResizeGrip {{
+        background-color: {surface_94};
+        border: 1px solid {c['border_hairline']};
+        border-radius: 4px;
+        min-width: 18px;
+        max-width: 18px;
+        min-height: 18px;
+        max-height: 18px;
+        padding: 0px;
+    }}
+    QPushButton#OverlayResizeGrip:hover {{
+        border-color: {c['accent_primary']};
+    }}
+    QFrame#OverlayDrawer {{
+        background-color: {c['bg_surface']};
+        border: 1px solid {c['border_strong']};
+        border-radius: 8px;
+    }}
+    QWidget#OverlayDockPlaceholder {{
+        background-color: {c['bg_canvas']};
+    }}
+    QFrame#OverlayDockCard {{
+        background-color: {c['bg_surface']};
+        border: 1px solid {c['border_hairline']};
+        border-radius: 8px;
     }}
     """

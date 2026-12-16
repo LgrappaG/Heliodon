@@ -299,6 +299,33 @@ def render_icon_pixmap(name: str, color_hex: str, size: int = 16) -> QPixmap:
         p.drawRoundedRect(QRectF(9 * sc, 3 * sc, 6 * sc, 3.5 * sc), 1 * sc, 1 * sc)
         p.drawLine(pt(9, 11), pt(15, 11))
         p.drawLine(pt(9, 15), pt(13.5, 15))
+    elif name == "overlay":
+        # Floating transparent canvas overlay window icon
+        p.drawRoundedRect(QRectF(4 * sc, 5 * sc, 11.5 * sc, 11.5 * sc), 2 * sc, 2 * sc)
+        p.drawRoundedRect(QRectF(9.5 * sc, 8.5 * sc, 10.5 * sc, 10.5 * sc), 2 * sc, 2 * sc)
+    elif name == "move":
+        # 4-way drag arrows for floating overlay handle
+        p.drawLine(pt(12, 3.5), pt(12, 20.5))
+        p.drawLine(pt(3.5, 12), pt(20.5, 12))
+        p.drawLine(pt(9.5, 6), pt(12, 3.5))
+        p.drawLine(pt(14.5, 6), pt(12, 3.5))
+        p.drawLine(pt(9.5, 18), pt(12, 20.5))
+        p.drawLine(pt(14.5, 18), pt(12, 20.5))
+        p.drawLine(pt(6, 9.5), pt(3.5, 12))
+        p.drawLine(pt(6, 14.5), pt(3.5, 12))
+        p.drawLine(pt(18, 9.5), pt(20.5, 12))
+        p.drawLine(pt(18, 14.5), pt(20.5, 12))
+    elif name == "dock_return":
+        # Return floating window back into side docker panel
+        p.drawRoundedRect(QRectF(3.5 * sc, 4.5 * sc, 17 * sc, 15 * sc), 2 * sc, 2 * sc)
+        p.drawLine(pt(14.5, 4.5), pt(14.5, 19.5))
+        p.drawLine(pt(7, 12), pt(12, 12))
+        p.drawLine(pt(9.5, 9.5), pt(12, 12))
+        p.drawLine(pt(9.5, 14.5), pt(12, 12))
+    elif name == "resize_grip":
+        # Subtle bottom-right diagonal resize corner lines
+        p.drawLine(pt(10, 20), pt(20, 10))
+        p.drawLine(pt(15, 20), pt(20, 15))
 
     p.end()
     return pm

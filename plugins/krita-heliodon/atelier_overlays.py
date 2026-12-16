@@ -7,6 +7,7 @@ from typing import Any, Callable
 from .atelier_icons import render_brand_pixmap, render_icon
 from .atelier_widgets import (
     OverlayPopover,
+    ScrubSlider,
     SemanticTag,
     clear_layout,
     make_hairline,
@@ -29,12 +30,15 @@ from .qt_compat import (
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QMenu,
     QPainter,
+    QPoint,
     QPushButton,
     QRectF,
     QSize,
     QVBoxLayout,
     QWidget,
+    exec_menu,
     make_inter_font,
     pyqtSignal,
 )
@@ -266,6 +270,107 @@ class SamplePreviewStrip(QFrame):
             )
         self._kelvin_lbl.setText(f"{int(kelvin)}K")
         self.setVisible(True)
+
+
+class PasteRefStrip(QFrame):
+    """Floating Paste Reference strip with opacity slider (10-100%) + Paste/Stamp/Copy/Save."""
+
+    opacity_changed = pyqtSignal(int)
+    paste_requested = pyqtSignal()
+    stamp_requested = pyqtSignal()
+    copy_requested = pyqtSignal()
+    save_requested = pyqtSignal()
+    dismiss_clicked = pyqtSignal()
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("FloatingStrip")
+        self.setAttribute(WA_STYLED_BG, True)
+        self.setFixedHeight(36)
+        self.setVisible(False)
+        self._theme = "dark_studio"
+
+        row = QHBoxLayout(self)
+        row.setContentsMargins(6, 4, 6, 4)
+        row.setSpacing(4)
+        row.setAlignment(ALIGN_VCENTER)
+
+        self._opacity_slider = ScrubSlider(
+            "Opacity",
+            10.0,
+            100.0,
+            1.0,
+            100.0,
+            default_value=100.0,
+            unit="%",
+            decimals=0,
+            parent=self,
+        )
+        self._opacity_slider.setFixedHeight(26)
+        self._opacity_slider.setMinimumWidth(92)
+        self._opacity_slider.value_changed.connect(
+            lambda v: self.opacity_changed.emit(max(10, min(100, int(round(v)))))
+        )
+
+        self._btn_paste = QPushButton("Paste")
+        self._btn_paste.setObjectName("StripPrimaryBtn")
+        self._btn_paste.setFixedHeight(24)
+        self._btn_paste.setCursor(CURSOR_POINTING)
+        self._btn_paste.setToolTip("Paste transparent render as Krita Reference Image at chosen opacity")
+        self._btn_paste.clicked.connect(self.paste_requested.emit)
+
+        self._btn_stamp = QPushButton("Stamp")
+        self._btn_stamp.setObjectName("StripSecondaryBtn")
+        self._btn_stamp.setFixedHeight(24)
+        self._btn_stamp.setCursor(CURSOR_POINTING)
+        self._btn_stamp.setToolTip("Stamp opaque 3D reference onto a new Paint Layer")
+        self._btn_stamp.clicked.connect(self.stamp_requested.emit)
+
+        self._btn_more = QPushButton()
+        self._btn_more.setObjectName("TinyIconBtn")
+        self._btn_more.setFixedSize(24, 24)
+        self._btn_more.setCursor(CURSOR_POINTING)
+        self._btn_more.setToolTip("Copy / Save Transparent PNG")
+        self._btn_more.clicked.connect(self._open_more_menu)
+
+        self._btn_close = QPushButton()
+        self._btn_close.setObjectName("TinyIconBtn")
+        self._btn_close.setFixedSize(24, 24)
+        self._btn_close.setCursor(CURSOR_POINTING)
+        self._btn_close.clicked.connect(self.dismiss_clicked.emit)
+
+        row.addWidget(self._opacity_slider, 1)
+        row.addWidget(self._btn_paste)
+        row.addWidget(self._btn_stamp)
+        row.addWidget(self._btn_more)
+        row.addWidget(self._btn_close)
+        self.set_theme("dark_studio")
+
+    def _open_more_menu(self) -> None:
+        menu = QMenu(self)
+        act_copy = menu.addAction("Copy Transparent PNG")
+        act_save = menu.addAction("Save PNG...")
+        gpos = self._btn_more.mapToGlobal(QPoint(0, self._btn_more.height()))
+        chosen = exec_menu(menu, gpos)
+        if chosen == act_copy:
+            self.copy_requested.emit()
+        elif chosen == act_save:
+            self.save_requested.emit()
+
+    def set_opacity(self, pct: int) -> None:
+        self._opacity_slider.set_value(float(max(10, min(100, int(pct)))), emit=False)
+
+    def opacity_pct(self) -> int:
+        return max(10, min(100, int(round(self._opacity_slider.value()))))
+
+    def set_theme(self, theme_name: str) -> None:
+        self._theme = theme_name
+        c = get_palette(theme_name)
+        self._opacity_slider.set_theme(theme_name, False)
+        self._btn_more.setIcon(render_icon("more", c["text_secondary"], 12))
+        self._btn_more.setIconSize(QSize(12, 12))
+        self._btn_close.setIcon(render_icon("close", c["text_secondary"], 12))
+        self._btn_close.setIconSize(QSize(12, 12))
 
 
 class EyedropperStrip(QFrame):
@@ -619,6 +724,7 @@ class StudioMenuPopover(OverlayPopover):
     toggle_cam_lock = pyqtSignal()
     toggle_gray_backdrop = pyqtSignal()
     toggle_gray_frame = pyqtSignal()
+    toggle_value_hud = pyqtSignal()
     toggle_theme = pyqtSignal()
     toggle_ui_mode = pyqtSignal()
     reset_camera = pyqtSignal()
@@ -628,6 +734,7 @@ class StudioMenuPopover(OverlayPopover):
         super().__init__("Studio Menu", parent)
         self._theme = "dark_studio"
         self._state: dict[str, Any] = {}
+        self._value_hud_visible = True
         self._rebuild()
 
     def set_theme(self, theme_name: str) -> None:
@@ -635,8 +742,9 @@ class StudioMenuPopover(OverlayPopover):
         super().set_theme(theme_name)
         self._rebuild()
 
-    def sync_state(self, state: dict[str, Any]) -> None:
+    def sync_state(self, state: dict[str, Any], value_hud_visible: bool = True) -> None:
         self._state = state
+        self._value_hud_visible = bool(value_hud_visible)
         if self.isVisible():
             self._rebuild()
 
@@ -733,6 +841,14 @@ class StudioMenuPopover(OverlayPopover):
             gray_frame,
             "key" if gray_frame else "neutral",
             self.toggle_gray_frame.emit,
+        )
+        self._add_menu_row(
+            "Value HUD",
+            "eye" if self._value_hud_visible else "eye_off",
+            "ON" if self._value_hud_visible else "OFF",
+            self._value_hud_visible,
+            "key" if self._value_hud_visible else "neutral",
+            self.toggle_value_hud.emit,
         )
         self._add_menu_row(
             "Theme: Editorial Light" if is_light else "Theme: Dark Studio",
