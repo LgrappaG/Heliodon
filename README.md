@@ -2,12 +2,12 @@
 
 Heliodon is a 3D lighting, form, and value reference instrument for 2D illustrators, running on Windows PC, inside Krita as a narrow dockable panel, and on Android.
 
-![Heliodon Windows PC Studio](media/pc-studio.jpg)
+![Heliodon Windows PC Studio](media/pc-studio.gif)
 
 A standard 3D viewport fights painters because dark `#000000` UI chrome skews perceived value, scene tools bury key light controls behind camera gizmos, and continuous render loops burn GPU cycles while you draw. Heliodon keeps the viewport calibrated to `#1D1F24` Dark Studio or 50% neutral gray (`#808080`), isolates a shared three-stage `wgpu`/WGSL renderer (`formcore`) that drops to 0% GPU usage when idle, and exposes lighting, optical lens, and tonal breakdowns in one pass.
 
 <p align="center">
-  <img src="media/krita-docker.jpg" alt="Heliodon Krita Docker at narrow width alongside canvas" width="60%" />
+  <img src="media/krita-docker.gif" alt="Heliodon Krita Docker at narrow width alongside canvas" width="60%" />
   <img src="media/pc-compact.jpg" alt="Heliodon PC Compact Always-on-Top Overlay" width="32%" />
 </p>
 
