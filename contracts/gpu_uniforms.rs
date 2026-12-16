@@ -1,0 +1,305 @@
+//! Heliodon (ProjectY) — Locked Rust Mirror of `contracts/gpu_uniforms.wgsl`.
+//!
+//! All uniform structs are `#[repr(C)]`, strictly 16-byte `std140`/WebGPU aligned,
+//! and verified at compile time with `size_of`, `align_of`, and `offset_of!`.
+//! In `crates/formcore`, enable feature `bytemuck` (`#[cfg_attr(feature = "bytemuck", derive(bytemuck::Pod, bytemuck::Zeroable))]`).
+//! Standalone contract test: `rustc --test contracts/gpu_uniforms.rs`.
+
+use core::mem::{align_of, offset_of, size_of};
+
+pub const MAX_LIGHTS: usize = 4;
+pub const MAX_JOINTS: usize = 64;
+pub const WEBGPU_MIN_UNIFORM_SIZE_LIMIT: usize = 16_384;
+
+pub const LIGHT_KIND_KEY: u32 = 0;
+pub const LIGHT_KIND_FILL: u32 = 1;
+pub const LIGHT_KIND_RIM: u32 = 2;
+pub const LIGHT_KIND_AREA: u32 = 3;
+pub const LIGHT_KIND_POINT: u32 = 4;
+
+pub const LIGHT_FLAG_ENABLED: u32 = 1 << 0;
+pub const LIGHT_FLAG_MUTED: u32 = 1 << 1;
+pub const LIGHT_FLAG_SOLO: u32 = 1 << 2;
+pub const LIGHT_FLAG_CASTS_SHADOW: u32 = 1 << 3;
+
+pub const MATERIAL_PRESET_MATTE_CLAY: u32 = 0;
+pub const MATERIAL_PRESET_SKIN_SSS: u32 = 1;
+pub const MATERIAL_PRESET_METALLIC: u32 = 2;
+pub const MATERIAL_PRESET_FRESNEL: u32 = 3;
+pub const MATERIAL_PRESET_CUSTOM: u32 = 4;
+
+pub const MATERIAL_FLAG_PLANAR_SHADING: u32 = 1 << 0;
+pub const MATERIAL_FLAG_GROUND_PLANE: u32 = 1 << 1;
+
+pub const TONEMAP_NEUTRAL: u32 = 0;
+pub const TONEMAP_AGX: u32 = 1;
+
+pub const VALUE_MODE_OFF: u32 = 0;
+pub const VALUE_MODE_REC709: u32 = 1;
+pub const VALUE_MODE_OKLAB_L: u32 = 2;
+pub const VALUE_MODE_NOTAN_2T: u32 = 3;
+pub const VALUE_MODE_NOTAN_3T: u32 = 4;
+pub const VALUE_MODE_NOTAN_5T: u32 = 5;
+pub const VALUE_MODE_SILHOUETTE: u32 = 6;
+
+pub const POST_OVERLAY_TERMINATOR: u32 = 1 << 0;
+pub const POST_OVERLAY_CALIBRATED_GRAY_FRAME: u32 = 1 << 1;
+pub const POST_OVERLAY_CALIBRATED_GRAY_BG: u32 = 1 << 2;
+pub const POST_OVERLAY_FLIP_H: u32 = 1 << 3;
+
+pub const GIZMO_STATE_SELECTED: u32 = 1 << 0;
+pub const GIZMO_STATE_HOVERED: u32 = 1 << 1;
+pub const GIZMO_STATE_DRAGGING: u32 = 1 << 2;
+pub const GIZMO_STATE_MUTED: u32 = 1 << 3;
+pub const GIZMO_STATE_SOLO: u32 = 1 << 4;
+pub const GIZMO_STATE_SHOW_GAUGE: u32 = 1 << 5;
+
+pub const RIG_TIER_STATIC_TURNTABLE: u32 = 0;
+pub const RIG_TIER_SKINNED_64: u32 = 1;
+
+pub const IDENTITY_MAT4: [[f32; 4]; 4] = [
+    [1.0, 0.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0, 0.0],
+    [0.0, 0.0, 1.0, 0.0],
+    [0.0, 0.0, 0.0, 1.0],
+];
+
+/// Mirror of WGSL `CameraUniforms` (256 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "bytemuck", derive(bytemuck::Pod, bytemuck::Zeroable))]
+pub struct CameraUniforms {
+    pub view_proj: [[f32; 4]; 4],
+    pub inv_view_proj: [[f32; 4]; 4],
+    pub view: [[f32; 4]; 4],
+    pub camera_pos_fov: [f32; 4],
+    pub viewport_params: [f32; 4],
+    pub clip_and_proj: [f32; 4],
+    pub model_turntable: [f32; 4],
+}
+
+/// Mirror of WGSL `LightGpu` (64 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "bytemuck", derive(bytemuck::Pod, bytemuck::Zeroable))]
+pub struct LightGpu {
+    pub position_or_dir: [f32; 4],
+    pub color_intensity: [f32; 4],
+    pub area_tangent_height: [f32; 4],
+    pub flags_and_meta: [u32; 4],
+}
+
+/// Mirror of WGSL `LightRigUniforms` (448 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "bytemuck", derive(bytemuck::Pod, bytemuck::Zeroable))]
+pub struct LightRigUniforms {
+    pub key_light_view_proj: [[f32; 4]; 4],
+    pub lights: [LightGpu; MAX_LIGHTS],
+    pub hdri_params: [f32; 4],
+    pub shadow_params: [f32; 4],
+    pub rig_counts: [u32; 4],
+    pub canvas_key_tint: [f32; 4],
+    pub canvas_shadow_tint: [f32; 4],
+    pub hemi_sky_intensity: [f32; 4],
+    pub hemi_ground_enabled: [f32; 4],
+    pub blocker_params: [f32; 4],
+}
+
+/// Mirror of WGSL `MaterialUniforms` (64 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "bytemuck", derive(bytemuck::Pod, bytemuck::Zeroable))]
+pub struct MaterialUniforms {
+    pub base_color_roughness: [f32; 4],
+    pub surface_params: [f32; 4],
+    pub sss_scatter_color: [f32; 4],
+    pub material_flags: [u32; 4],
+}
+
+/// Mirror of WGSL `PostProcessUniforms` (80 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "bytemuck", derive(bytemuck::Pod, bytemuck::Zeroable))]
+pub struct PostProcessUniforms {
+    pub backdrop_color_alpha: [f32; 4],
+    pub value_notan_params: [f32; 4],
+    pub terminator_color_squint: [f32; 4],
+    pub modes_packed: [u32; 4],
+    pub resolution_info: [f32; 4],
+}
+
+/// Mirror of WGSL `SkinningUniforms` (4112 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "bytemuck", derive(bytemuck::Pod, bytemuck::Zeroable))]
+pub struct SkinningUniforms {
+    pub joint_matrices: [[[f32; 4]; 4]; MAX_JOINTS],
+    pub skin_meta: [u32; 4],
+}
+
+/// Mirror of WGSL `GizmoLightGpu` (64 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "bytemuck", derive(bytemuck::Pod, bytemuck::Zeroable))]
+pub struct GizmoLightGpu {
+    pub world_pos_radius: [f32; 4],
+    pub color_alpha: [f32; 4],
+    pub aim_dir_intensity: [f32; 4],
+    pub kind_state: [u32; 4],
+}
+
+/// Mirror of WGSL `GizmoUniforms` (272 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "bytemuck", derive(bytemuck::Pod, bytemuck::Zeroable))]
+pub struct GizmoUniforms {
+    pub gizmos: [GizmoLightGpu; MAX_LIGHTS],
+    pub gizmo_meta: [u32; 4],
+}
+
+impl Default for LightGpu {
+    fn default() -> Self {
+        Self {
+            position_or_dir: [0.0; 4],
+            color_intensity: [0.0; 4],
+            area_tangent_height: [0.0; 4],
+            flags_and_meta: [0; 4],
+        }
+    }
+}
+
+impl Default for GizmoLightGpu {
+    fn default() -> Self {
+        Self {
+            world_pos_radius: [0.0; 4],
+            color_alpha: [0.0; 4],
+            aim_dir_intensity: [0.0; 4],
+            kind_state: [0; 4],
+        }
+    }
+}
+
+impl Default for GizmoUniforms {
+    fn default() -> Self {
+        Self {
+            gizmos: [GizmoLightGpu::default(); MAX_LIGHTS],
+            gizmo_meta: [0; 4],
+        }
+    }
+}
+
+impl Default for SkinningUniforms {
+    fn default() -> Self {
+        Self {
+            joint_matrices: [IDENTITY_MAT4; MAX_JOINTS],
+            skin_meta: [0, RIG_TIER_STATIC_TURNTABLE, 0, 0],
+        }
+    }
+}
+
+// Compile-time layout assertions matching WGSL std140 rules.
+const _: () = {
+    assert!(size_of::<CameraUniforms>() == 256);
+    assert!(align_of::<CameraUniforms>() == 4);
+    assert!(size_of::<CameraUniforms>() % 16 == 0);
+    assert!(size_of::<CameraUniforms>() <= WEBGPU_MIN_UNIFORM_SIZE_LIMIT);
+    assert!(offset_of!(CameraUniforms, view_proj) == 0);
+    assert!(offset_of!(CameraUniforms, inv_view_proj) == 64);
+    assert!(offset_of!(CameraUniforms, view) == 128);
+    assert!(offset_of!(CameraUniforms, camera_pos_fov) == 192);
+    assert!(offset_of!(CameraUniforms, viewport_params) == 208);
+    assert!(offset_of!(CameraUniforms, clip_and_proj) == 224);
+    assert!(offset_of!(CameraUniforms, model_turntable) == 240);
+
+    assert!(size_of::<LightGpu>() == 64);
+    assert!(size_of::<LightGpu>() % 16 == 0);
+    assert!(offset_of!(LightGpu, position_or_dir) == 0);
+    assert!(offset_of!(LightGpu, color_intensity) == 16);
+    assert!(offset_of!(LightGpu, area_tangent_height) == 32);
+    assert!(offset_of!(LightGpu, flags_and_meta) == 48);
+
+    assert!(size_of::<LightRigUniforms>() == 448);
+    assert!(size_of::<LightRigUniforms>() % 16 == 0);
+    assert!(size_of::<LightRigUniforms>() <= WEBGPU_MIN_UNIFORM_SIZE_LIMIT);
+    assert!(offset_of!(LightRigUniforms, key_light_view_proj) == 0);
+    assert!(offset_of!(LightRigUniforms, lights) == 64);
+    assert!(offset_of!(LightRigUniforms, hdri_params) == 320);
+    assert!(offset_of!(LightRigUniforms, shadow_params) == 336);
+    assert!(offset_of!(LightRigUniforms, rig_counts) == 352);
+    assert!(offset_of!(LightRigUniforms, canvas_key_tint) == 368);
+    assert!(offset_of!(LightRigUniforms, canvas_shadow_tint) == 384);
+    assert!(offset_of!(LightRigUniforms, hemi_sky_intensity) == 400);
+    assert!(offset_of!(LightRigUniforms, hemi_ground_enabled) == 416);
+    assert!(offset_of!(LightRigUniforms, blocker_params) == 432);
+
+    assert!(size_of::<MaterialUniforms>() == 64);
+    assert!(size_of::<MaterialUniforms>() % 16 == 0);
+    assert!(size_of::<MaterialUniforms>() <= WEBGPU_MIN_UNIFORM_SIZE_LIMIT);
+    assert!(offset_of!(MaterialUniforms, base_color_roughness) == 0);
+    assert!(offset_of!(MaterialUniforms, surface_params) == 16);
+    assert!(offset_of!(MaterialUniforms, sss_scatter_color) == 32);
+    assert!(offset_of!(MaterialUniforms, material_flags) == 48);
+
+    assert!(size_of::<PostProcessUniforms>() == 80);
+    assert!(size_of::<PostProcessUniforms>() % 16 == 0);
+    assert!(size_of::<PostProcessUniforms>() <= WEBGPU_MIN_UNIFORM_SIZE_LIMIT);
+    assert!(offset_of!(PostProcessUniforms, backdrop_color_alpha) == 0);
+    assert!(offset_of!(PostProcessUniforms, value_notan_params) == 16);
+    assert!(offset_of!(PostProcessUniforms, terminator_color_squint) == 32);
+    assert!(offset_of!(PostProcessUniforms, modes_packed) == 48);
+    assert!(offset_of!(PostProcessUniforms, resolution_info) == 64);
+
+    assert!(size_of::<SkinningUniforms>() == 4112);
+    assert!(size_of::<SkinningUniforms>() % 16 == 0);
+    assert!(size_of::<SkinningUniforms>() <= WEBGPU_MIN_UNIFORM_SIZE_LIMIT);
+    assert!(offset_of!(SkinningUniforms, joint_matrices) == 0);
+    assert!(offset_of!(SkinningUniforms, skin_meta) == 4096);
+
+    assert!(size_of::<GizmoLightGpu>() == 64);
+    assert!(size_of::<GizmoLightGpu>() % 16 == 0);
+    assert!(offset_of!(GizmoLightGpu, world_pos_radius) == 0);
+    assert!(offset_of!(GizmoLightGpu, color_alpha) == 16);
+    assert!(offset_of!(GizmoLightGpu, aim_dir_intensity) == 32);
+    assert!(offset_of!(GizmoLightGpu, kind_state) == 48);
+
+    assert!(size_of::<GizmoUniforms>() == 272);
+    assert!(size_of::<GizmoUniforms>() % 16 == 0);
+    assert!(size_of::<GizmoUniforms>() <= WEBGPU_MIN_UNIFORM_SIZE_LIMIT);
+    assert!(offset_of!(GizmoUniforms, gizmos) == 0);
+    assert!(offset_of!(GizmoUniforms, gizmo_meta) == 256);
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_uniform_abi_alignment() {
+        assert_eq!(size_of::<CameraUniforms>(), 256);
+        assert_eq!(size_of::<LightGpu>(), 64);
+        assert_eq!(size_of::<LightRigUniforms>(), 448);
+        assert_eq!(size_of::<MaterialUniforms>(), 64);
+        assert_eq!(size_of::<PostProcessUniforms>(), 80);
+        assert_eq!(size_of::<SkinningUniforms>(), 4112);
+        assert_eq!(size_of::<GizmoLightGpu>(), 64);
+        assert_eq!(size_of::<GizmoUniforms>(), 272);
+
+        assert_eq!(offset_of!(LightRigUniforms, lights), 64);
+        assert_eq!(offset_of!(LightRigUniforms, hdri_params), 320);
+        assert_eq!(offset_of!(LightRigUniforms, hemi_sky_intensity), 400);
+        assert_eq!(offset_of!(LightRigUniforms, blocker_params), 432);
+        assert_eq!(offset_of!(PostProcessUniforms, resolution_info), 64);
+        assert_eq!(offset_of!(SkinningUniforms, skin_meta), 4096);
+        assert_eq!(offset_of!(GizmoUniforms, gizmo_meta), 256);
+    }
+
+    #[test]
+    fn default_skinning_has_identity_matrices() {
+        let skin = SkinningUniforms::default();
+        assert_eq!(skin.joint_matrices.len(), MAX_JOINTS);
+        assert_eq!(skin.joint_matrices[0], IDENTITY_MAT4);
+        assert_eq!(skin.joint_matrices[MAX_JOINTS - 1], IDENTITY_MAT4);
+        assert_eq!(skin.skin_meta[1], RIG_TIER_STATIC_TURNTABLE);
+    }
+}

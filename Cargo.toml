@@ -1,0 +1,35 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/formcore",
+    "crates/formcore-io",
+    "crates/formcore-ffi",
+]
+exclude = [
+    "crates/formcore-wasm",
+    "crates/formcore-jni",
+    "apps/desktop/src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+authors = ["LgrappaG"]
+repository = "https://github.com/LgrappaG/Heliodon"
+
+[workspace.dependencies]
+wgpu = "31.0.1"
+naga = { version = "31.0.1", features = ["wgsl-in"] }
+glam = "0.34.3"
+bytemuck = { version = "1.25.2", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+uuid = { version = "1.29.3", features = ["v4"] }
+png = "0.18.1"
+pollster = "1.0.3"
+gltf = "1.4.1"
+tobj = "4.0.5"
+ufbx = "0.11.7"
+mikktspace = "0.3.0"
+meshoptimizer-rs = "0.2.20"

@@ -1,0 +1,698 @@
+import type { HdriSource, HeliodonState, LightEntry, PickedPixel } from "../types/heliodon";
+import { linearChannelToSrgb } from "./colorUtils";
+
+export interface ProjectedGizmo {
+  id: string;
+  xPx: number;
+  yPx: number;
+  depth: number;
+  occluded: boolean;
+  azimuthDeg: number;
+  elevationDeg: number;
+}
+
+export interface FallbackGizmoVisual {
+  cursorInside: boolean;
+  hoveredLightIdx: number;
+  selectedLightIdx: number;
+  draggingLightIdx: number;
+  scrollGaugeActive?: boolean;
+}
+
+interface Vec3 {
+  x: number;
+  y: number;
+  z: number;
+}
+
+function degToRad(deg: number): number {
+  return (deg * Math.PI) / 180;
+}
+
+export function sphericalToDir(azDeg: number, elDeg: number): Vec3 {
+  const az = degToRad(azDeg);
+  const el = degToRad(elDeg);
+  return {
+    x: Math.cos(el) * Math.sin(az),
+    y: Math.sin(el),
+    z: Math.cos(el) * Math.cos(az),
+  };
+}
+
+export function dirToSpherical(v: Vec3, fallbackAz = 0): { azimuthDeg: number; elevationDeg: number } {
+  const n = normalize(v);
+  const el = (Math.asin(Math.max(-1, Math.min(1, n.y))) * 180) / Math.PI;
+  const horiz = n.x * n.x + n.z * n.z;
+  const az = horiz > 1e-6 ? (Math.atan2(n.x, n.z) * 180) / Math.PI : fallbackAz;
+  return {
+    azimuthDeg: Math.max(-180, Math.min(180, az)),
+    elevationDeg: Math.max(-90, Math.min(90, el)),
+  };
+}
+
+function cross(a: Vec3, b: Vec3): Vec3 {
+  return {
+    x: a.y * b.z - a.z * b.y,
+    y: a.z * b.x - a.x * b.z,
+    z: a.x * b.y - a.y * b.x,
+  };
+}
+
+function normalize(v: Vec3): Vec3 {
+  const len = Math.hypot(v.x, v.y, v.z) || 1;
+  return { x: v.x / len, y: v.y / len, z: v.z / len };
+}
+
+function dot(a: Vec3, b: Vec3): number {
+  return a.x * b.x + a.y * b.y + a.z * b.z;
+}
+
+function rotateAroundAxis(v: Vec3, axis: Vec3, angleRad: number): Vec3 {
+  const k = normalize(axis);
+  const cosA = Math.cos(angleRad);
+  const sinA = Math.sin(angleRad);
+  const kdv = dot(k, v);
+  const kxv = cross(k, v);
+  return normalize({
+    x: v.x * cosA + kxv.x * sinA + k.x * kdv * (1 - cosA),
+    y: v.y * cosA + kxv.y * sinA + k.y * kdv * (1 - cosA),
+    z: v.z * cosA + kxv.z * sinA + k.z * kdv * (1 - cosA),
+  });
+}
+
+export function getCameraBasis(yawDeg: number, pitchDeg: number): {
+  right: Vec3;
+  up: Vec3;
+  camDir: Vec3;
+} {
+  const camDir = normalize(sphericalToDir(yawDeg, pitchDeg));
+  const worldUp: Vec3 = Math.abs(camDir.y) > 0.96 ? { x: 0, y: 0, z: -1 } : { x: 0, y: 1, z: 0 };
+  const right = normalize(cross(worldUp, camDir));
+  const up = normalize(cross(camDir, right));
+  return { right, up, camDir };
+}
+
+export function arcballRotateLightDir(
+  dir: Vec3,
+  camYawDeg: number,
+  camPitchDeg: number,
+  dxNorm: number,
+  dyNorm: number,
+  flipH: boolean
+): Vec3 {
+  const { right, up } = getCameraBasis(camYawDeg, camPitchDeg);
+  const sx = flipH ? -dxNorm : dxNorm;
+  const r1 = rotateAroundAxis(dir, up, sx * Math.PI);
+  return rotateAroundAxis(r1, right, dyNorm * Math.PI);
+}
+
+/** Camera-adaptive gizmo orbit radius so orbs remain inside viewport even at 85mm-135mm focal lengths. */
+export function effectiveOrbitRadius(distance: number, focalLengthMm: number): number {
+  const focalMm = Math.max(16, Math.min(200, focalLengthMm));
+  const fovRad = 2 * Math.atan(12 / focalMm);
+  const frustumHalfH = distance * Math.tan(0.5 * fovRad);
+  return Math.max(0.64, Math.min(1.05, frustumHalfH * 0.85));
+}
+
+/** 1:1 virtual-sphere cursor mapping with smooth front/back wrap across the rim. */
+export function directSphereLightDir(
+  camYawDeg: number,
+  camPitchDeg: number,
+  xPx: number,
+  yPx: number,
+  centerX: number,
+  centerY: number,
+  orbitRadiusPx: number,
+  flipH: boolean,
+  startedBack: boolean
+): Vec3 {
+  const { right, up, camDir } = getCameraBasis(camYawDeg, camPitchDeg);
+  const rSafe = Math.max(24, orbitRadiusPx);
+  const rawNx = (xPx - centerX) / rSafe;
+  const nx = flipH ? -rawNx : rawNx;
+  const ny = -(yPx - centerY) / rSafe;
+  const rr = Math.hypot(nx, ny);
+  const [u, v] = rr > 1e-5 ? [nx / rr, ny / rr] : [1, 0];
+
+  const halfPi = Math.PI * 0.5;
+  let theta: number;
+  if (!startedBack) {
+    theta =
+      rr <= 1
+        ? Math.asin(rr)
+        : Math.min(Math.PI - 0.04, halfPi + (rr - 1) * halfPi);
+  } else {
+    theta =
+      rr <= 1
+        ? Math.PI - Math.asin(rr)
+        : Math.max(0.04, halfPi - (rr - 1) * halfPi);
+  }
+
+  const sinT = Math.sin(theta);
+  const cosT = Math.cos(theta);
+  return normalize({
+    x: (right.x * u + up.x * v) * sinT + camDir.x * cosT,
+    y: (right.y * u + up.y * v) * sinT + camDir.y * cosT,
+    z: (right.z * u + up.z * v) * sinT + camDir.z * cosT,
+  });
+}
+
+export function projectLightToGizmo(
+  light: LightEntry,
+  cameraYawDeg: number,
+  cameraPitchDeg: number,
+  centerX: number,
+  centerY: number,
+  orbitRadiusPx: number,
+  flipH = false
+): ProjectedGizmo {
+  const dir = sphericalToDir(light.azimuth_deg, light.elevation_deg);
+  const { right, up, camDir } = getCameraBasis(cameraYawDeg, cameraPitchDeg);
+  const sx = dot(dir, right) * (flipH ? -1 : 1);
+  const sy = dot(dir, up);
+  const depth = dot(dir, camDir);
+  const perpDist = Math.hypot(sx, sy);
+  const occluded = depth < -0.02 && perpDist < 0.56;
+  return {
+    id: light.id,
+    xPx: centerX + sx * orbitRadiusPx,
+    yPx: centerY - sy * orbitRadiusPx,
+    depth,
+    occluded,
+    azimuthDeg: light.azimuth_deg,
+    elevationDeg: light.elevation_deg,
+  };
+}
+
+export function kelvinToRgb01(kelvin: number): [number, number, number] {
+  const k = Math.max(1800, Math.min(12000, kelvin)) / 100;
+  let r: number;
+  let g: number;
+  let b: number;
+  if (k <= 66) {
+    r = 1;
+    g = Math.max(0, Math.min(1, (99.4708 * Math.log(k) - 161.1195) / 255));
+    b =
+      k <= 19
+        ? 0
+        : Math.max(0, Math.min(1, (138.5177 * Math.log(k - 10) - 305.0448) / 255));
+  } else {
+    r = Math.max(0, Math.min(1, (329.6987 * Math.pow(k - 60, -0.1332)) / 255));
+    g = Math.max(0, Math.min(1, (288.1221 * Math.pow(k - 60, -0.0755)) / 255));
+    b = 1;
+  }
+  return [r, g, b];
+}
+
+function hexToRgb01(hex: string): [number, number, number] {
+  const clean = hex.replace("#", "");
+  if (clean.length !== 6) {
+    return [0.76, 0.72, 0.68];
+  }
+  const n = Number.parseInt(clean, 16);
+  if (Number.isNaN(n)) {
+    return [0.76, 0.72, 0.68];
+  }
+  return [((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255];
+}
+
+function hdriAmbientColor(source: HdriSource): [number, number, number] {
+  switch (source) {
+    case "softbox_dome":
+      return [0.18, 0.2, 0.23];
+    case "north_light":
+      return [0.15, 0.19, 0.26];
+    case "warm_rim":
+      return [0.24, 0.17, 0.12];
+    case "golden_sky":
+      return [0.26, 0.2, 0.13];
+    case "custom":
+      return [0.22, 0.21, 0.2];
+  }
+}
+
+function activeLights(lights: LightEntry[]): LightEntry[] {
+  const soloLights = lights.filter((l) => l.enabled && l.solo);
+  if (soloLights.length > 0) {
+    return soloLights;
+  }
+  return lights.filter((l) => l.enabled && !l.muted);
+}
+
+function okLabLuminance(r: number, g: number, b: number): number {
+  const l = 0.41222147 * r + 0.53633253 * g + 0.05144599 * b;
+  const m = 0.21190349 * r + 0.68069954 * g + 0.10739695 * b;
+  const s = 0.08830246 * r + 0.28171883 * g + 0.6299787 * b;
+  return (
+    0.21045425 * Math.cbrt(Math.max(0, l)) +
+    0.79361778 * Math.cbrt(Math.max(0, m)) -
+    0.00407204 * Math.cbrt(Math.max(0, s))
+  );
+}
+
+function rec709Luminance(r: number, g: number, b: number): number {
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+export function pickPixelFromCanvas(
+  canvas: HTMLCanvasElement,
+  xPx: number,
+  yPx: number
+): PickedPixel | null {
+  const ctx = canvas.getContext("2d");
+  if (!ctx || canvas.width <= 0 || canvas.height <= 0) {
+    return null;
+  }
+  const ix = Math.max(0, Math.min(canvas.width - 1, Math.floor(xPx)));
+  const iy = Math.max(0, Math.min(canvas.height - 1, Math.floor(yPx)));
+  const d = ctx.getImageData(ix, iy, 1, 1).data;
+  const [r, g, b, a] = [d[0], d[1], d[2], d[3]];
+  const rf = r / 255;
+  const gf = g / 255;
+  const bf = b / 255;
+  const maxC = Math.max(rf, gf, bf);
+  const minC = Math.min(rf, gf, bf);
+  const l = 0.5 * (maxC + minC);
+  const delta = maxC - minC;
+  let hDeg = 0;
+  let sPct = 0;
+  if (delta > 1e-5) {
+    sPct = Math.min(1, delta / Math.max(1e-5, 1 - Math.abs(2 * l - 1))) * 100;
+    const hRaw =
+      maxC === rf
+        ? ((gf - bf) / delta) % 6
+        : maxC === gf
+          ? (bf - rf) / delta + 2
+          : (rf - gf) / delta + 4;
+    hDeg = ((hRaw * 60) % 360 + 360) % 360;
+  }
+  const toLinear = (c: number) =>
+    c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+  const oklabLPct = Math.max(
+    0,
+    Math.min(100, okLabLuminance(toLinear(rf), toLinear(gf), toLinear(bf)) * 100)
+  );
+  const hex = `#${[r, g, b].map((v) => v.toString(16).padStart(2, "0").toUpperCase()).join("")}`;
+  return {
+    r,
+    g,
+    b,
+    a,
+    oklabLPct,
+    hDeg,
+    sPct,
+    lPct: l * 100,
+    hex,
+    valid: true,
+  };
+}
+
+function drawDiegeticGlyphs(
+  ctx: CanvasRenderingContext2D,
+  state: HeliodonState,
+  w: number,
+  h: number,
+  gizmos?: FallbackGizmoVisual
+): void {
+  if (!state.ui.gizmos_visible) {
+    return;
+  }
+  const cx = w * 0.5;
+  const cy = h * 0.5;
+  const orbitR =
+    Math.min(w, h) * 0.32 * effectiveOrbitRadius(state.camera.distance, state.camera.focal_length_mm);
+  const vis = gizmos ?? {
+    cursorInside: true,
+    hoveredLightIdx: -1,
+    selectedLightIdx: 0,
+    draggingLightIdx: -1,
+  };
+
+  for (let i = 0; i < state.lighting.lights.length; i++) {
+    const l = state.lighting.lights[i];
+    const p = projectLightToGizmo(
+      l,
+      state.camera.yaw_deg,
+      state.camera.pitch_deg,
+      cx,
+      cy,
+      orbitR,
+      state.camera.flip_h
+    );
+
+    const isDrag = vis.draggingLightIdx === i;
+    const isHov = vis.hoveredLightIdx === i;
+    const isSel = vis.selectedLightIdx === i;
+    let opacity = isSel ? 0.94 : 0.72;
+    if (isDrag) opacity = 1.0;
+    else if (isHov) opacity = 1.0;
+    else if (vis.draggingLightIdx >= 0 || vis.hoveredLightIdx >= 0) opacity = 0.24;
+    else if (!vis.cursorInside) opacity = state.ui.gizmos_auto_hide ? 0.0 : 0.82;
+    else if (l.muted || !l.enabled) opacity = 0.18;
+
+    if (opacity <= 0.01) continue;
+    if (p.occluded) opacity *= 0.36;
+
+    let r8: number;
+    let g8: number;
+    let b8: number;
+    if (l.color_mode === "rgb") {
+      r8 = Math.round(linearChannelToSrgb(l.tint_rgb[0]) * 255);
+      g8 = Math.round(linearChannelToSrgb(l.tint_rgb[1]) * 255);
+      b8 = Math.round(linearChannelToSrgb(l.tint_rgb[2]) * 255);
+    } else {
+      const kRgb = kelvinToRgb01(l.kelvin);
+      r8 = Math.round(kRgb[0] * linearChannelToSrgb(l.tint_rgb[0]) * 255);
+      g8 = Math.round(kRgb[1] * linearChannelToSrgb(l.tint_rgb[1]) * 255);
+      b8 = Math.round(kRgb[2] * linearChannelToSrgb(l.tint_rgb[2]) * 255);
+    }
+    const radius = isHov || isDrag ? 8.5 : isSel ? 7.2 : 6.2;
+
+    // Pure solid light orb ONLY (zero outer orbit rings, spoke lines, aim ticks, or gauge arcs).
+    ctx.save();
+    ctx.translate(p.xPx, p.yPx);
+    ctx.fillStyle = `rgba(${r8}, ${g8}, ${b8}, ${opacity.toFixed(3)})`;
+    ctx.beginPath();
+    ctx.arc(0, 0, p.occluded ? radius * 0.85 : radius, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+}
+
+export function drawAnalyticalFallback(
+  canvas: HTMLCanvasElement,
+  state: HeliodonState,
+  gizmos?: FallbackGizmoVisual
+): void {
+  const ctx = canvas.getContext("2d");
+  if (!ctx) {
+    return;
+  }
+  const w = canvas.width;
+  const h = canvas.height;
+  ctx.clearRect(0, 0, w, h);
+
+  const grayBg = state.ui.calibrated_gray_backdrop || state.ui.theme === "editorial_light";
+  ctx.fillStyle = grayBg ? "#808080" : "#1D1F24";
+  ctx.fillRect(0, 0, w, h);
+
+  if (state.ui.calibrated_gray_frame) {
+    ctx.strokeStyle = "#808080";
+    ctx.lineWidth = Math.max(10, Math.round(Math.min(w, h) * 0.03));
+    ctx.strokeRect(
+      ctx.lineWidth * 0.5,
+      ctx.lineWidth * 0.5,
+      w - ctx.lineWidth,
+      h - ctx.lineWidth
+    );
+  }
+
+  const cx = Math.floor(w * 0.5);
+  const cy = Math.floor(h * 0.5);
+  const fovScale =
+    state.camera.projection === "ortho"
+      ? 1.05
+      : 0.7 + (85 / Math.max(24, state.camera.focal_length_mm)) * 0.25;
+  const distScale = Math.max(0.45, Math.min(1.6, 5.2 / Math.max(1.5, state.camera.distance)));
+  const r = Math.max(44, Math.floor((Math.min(w, h) * 0.24 * distScale) / fovScale));
+
+  if (state.asset.ground_plane_enabled) {
+    ctx.save();
+    const grad = ctx.createRadialGradient(cx, cy + r * 0.92, r * 0.2, cx, cy + r * 0.92, r * 2.1);
+    grad.addColorStop(0, "rgba(24, 26, 32, 0.52)");
+    grad.addColorStop(1, "rgba(24, 26, 32, 0)");
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.ellipse(cx, cy + r * 0.92, r * 2.0, r * 0.42, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  const left = Math.max(0, cx - r);
+  const top = Math.max(0, cy - r);
+  const size = Math.min(w - left, h - top, r * 2);
+  if (size <= 4) {
+    return;
+  }
+
+  const { right, up, camDir } = getCameraBasis(state.camera.yaw_deg, state.camera.pitch_deg);
+  const keyDir = sphericalToDir(
+    state.lighting.lights[0]?.azimuth_deg ?? 45,
+    state.lighting.lights[0]?.elevation_deg ?? 42
+  );
+  const blockerDir = sphericalToDir(
+    state.lighting.shadow_blocker.azimuth_deg,
+    state.lighting.shadow_blocker.elevation_deg
+  );
+  const blockerOcc =
+    state.lighting.shadow_blocker.enabled &&
+    dot(keyDir, blockerDir) > Math.max(0.5, 1.0 - state.lighting.shadow_blocker.size * 0.22)
+      ? 0.22
+      : 1.0;
+
+  const lights = activeLights(state.lighting.lights).map((l, idx) => {
+    const worldDir = sphericalToDir(l.azimuth_deg, l.elevation_deg);
+    const localX = dot(worldDir, right);
+    const localY = dot(worldDir, up);
+    const localZ = dot(worldDir, camDir);
+    const softness = Math.max(0.02, (l.area_size[0] + l.area_size[1]) * 0.08);
+    return {
+      lx: localX,
+      ly: localY,
+      lz: localZ,
+      intensity: l.intensity * (idx === 0 ? blockerOcc : 1),
+      color: l.color_mode === "rgb" ? ([1, 1, 1] as [number, number, number]) : kelvinToRgb01(l.kelvin),
+      tint: l.tint_rgb,
+      softness,
+    };
+  });
+
+  const baseAlbedo = hexToRgb01(state.material.albedo_srgb);
+  const sssScatter = hexToRgb01(state.material.sss_scatter_hex);
+  const skyRgb = hexToRgb01(state.lighting.hemisphere.sky_hex);
+  const gndRgb = hexToRgb01(state.lighting.hemisphere.ground_hex);
+  const ambBase = hdriAmbientColor(state.lighting.hdri.source);
+  const ambScale = state.lighting.hdri.intensity * 0.65;
+  const expScale = Math.pow(2, state.lighting.exposure_ev);
+  const vm = state.value_study.value_mode;
+  const bias = state.value_study.notan_threshold_bias;
+  const assetId = state.asset.asset_id;
+  const rough = Math.max(0.06, state.material.roughness);
+  const specPower = Math.max(4, Math.round(90 * (1 - rough) * (1 - rough)));
+  const ttYaw = degToRad(state.asset.turntable_deg.yaw);
+
+  const img = ctx.getImageData(left, top, size, size);
+  const data = img.data;
+
+  for (let py = 0; py < size; py++) {
+    for (let px = 0; px < size; px++) {
+      const rawU = (px - r + 0.5) / r;
+      const u = state.camera.flip_h ? -rawU : rawU;
+      const v = -(py - r + 0.5) / r;
+
+      let nx = u;
+      let ny = v;
+      let nz = 0;
+      let inside = false;
+
+      if (assetId === "proc_box") {
+        if (Math.abs(u) <= 0.78 && Math.abs(v) <= 0.78) {
+          inside = true;
+          const rotU = u * Math.cos(ttYaw) + 0.25 * Math.sin(ttYaw);
+          if (Math.abs(rotU) > 0.35) {
+            nx = Math.sign(rotU) * 0.85;
+            ny = 0.2;
+            nz = 0.48;
+          } else if (v > 0.32) {
+            nx = 0;
+            ny = 0.92;
+            nz = 0.38;
+          } else {
+            nx = 0;
+            ny = 0;
+            nz = 1;
+          }
+        }
+      } else if (assetId === "proc_cylinder") {
+        if (Math.abs(u) <= 0.56 && Math.abs(v) <= 0.86) {
+          inside = true;
+          if (v > 0.72) {
+            nx = 0;
+            ny = 1;
+            nz = 0.15;
+          } else {
+            nx = u / 0.56;
+            ny = 0.05;
+            nz = Math.sqrt(Math.max(0, 1 - nx * nx));
+          }
+        }
+      } else if (assetId === "proc_cone") {
+        if (v >= -0.82 && v <= 0.84) {
+          const halfW = ((0.84 - v) / 1.66) * 0.78;
+          if (Math.abs(u) <= halfW && halfW > 0.02) {
+            inside = true;
+            nx = (u / halfW) * 0.85;
+            ny = 0.42;
+            nz = Math.sqrt(Math.max(0.05, 1 - nx * nx - ny * ny));
+          }
+        }
+      } else if (assetId === "proc_torus") {
+        const dRing = Math.hypot(u, v) - 0.55;
+        if (Math.abs(dRing) <= 0.27) {
+          inside = true;
+          const rad = Math.hypot(u, v) || 1;
+          nx = (dRing / 0.27) * (u / rad);
+          ny = (dRing / 0.27) * (v / rad);
+          nz = Math.sqrt(Math.max(0.04, 1 - (dRing / 0.27) * (dRing / 0.27)));
+        }
+      } else {
+        const ovalScale =
+          assetId === "proc_planar_head" ||
+          assetId === "asaro_head" ||
+          assetId === "proc_bust_proxy"
+            ? 1.16
+            : 1.0;
+        const rx = u * ovalScale;
+        const ry = v;
+        const rr = rx * rx + ry * ry;
+        if (rr <= 1) {
+          inside = true;
+          if (
+            state.material.planar_shading ||
+            assetId === "proc_planar_head" ||
+            assetId === "asaro_head"
+          ) {
+            nx = Math.round(rx * 3) / 3;
+            ny = Math.round(ry * 3) / 3;
+            nz = Math.sqrt(Math.max(0.05, 1 - Math.min(0.95, nx * nx + ny * ny)));
+          } else {
+            nx = rx;
+            ny = ry;
+            nz = Math.sqrt(Math.max(0, 1 - rr));
+          }
+        } else if (assetId === "proc_bust_proxy" && v < -0.55 && v > -0.98 && Math.abs(u) < 0.92) {
+          inside = true;
+          nx = u * 0.7;
+          ny = 0.35;
+          nz = Math.sqrt(Math.max(0.08, 1 - nx * nx - ny * ny));
+        }
+      }
+
+      if (!inside) {
+        continue;
+      }
+
+      let lr = ambBase[0] * ambScale * baseAlbedo[0];
+      let lg = ambBase[1] * ambScale * baseAlbedo[1];
+      let lb = ambBase[2] * ambScale * baseAlbedo[2];
+
+      if (state.lighting.hemisphere.enabled) {
+        const ht = Math.max(0, Math.min(1, ny * 0.5 + 0.5));
+        const hi = state.lighting.hemisphere.intensity * 0.4;
+        lr += (gndRgb[0] * (1 - ht) + skyRgb[0] * ht) * baseAlbedo[0] * hi;
+        lg += (gndRgb[1] * (1 - ht) + skyRgb[1] * ht) * baseAlbedo[1] * hi;
+        lb += (gndRgb[2] * (1 - ht) + skyRgb[2] * ht) * baseAlbedo[2] * hi;
+      }
+
+      let keyNdotL = 0;
+      for (let li = 0; li < lights.length; li++) {
+        const l = lights[li];
+        const rawDot = nx * l.lx + ny * l.ly + nz * l.lz;
+        if (li === 0) {
+          keyNdotL = rawDot;
+        }
+        const wrapped = Math.max(0, (rawDot + l.softness) / (1 + l.softness));
+        const diffuseScale =
+          state.material.preset === "metallic" ? 0.16 : 1 - state.material.metallic * 0.85;
+        const sssWrap =
+          state.material.sss_weight > 0.05
+            ? Math.exp(-Math.pow(rawDot * 3.2, 2)) * 0.24 * state.material.sss_weight
+            : 0;
+
+        const hx = l.lx;
+        const hy = l.ly;
+        const hz = l.lz + 1;
+        const hLen = Math.hypot(hx, hy, hz) || 1;
+        const ndoth = Math.max(0, (nx * hx + ny * hy + nz * hz) / hLen);
+        const specStrength =
+          state.material.preset === "metallic" ? 0.95 : 0.18 * (1 - rough * 0.6);
+        const spec = Math.pow(ndoth, specPower) * specStrength;
+
+        const cR = l.color[0] * l.tint[0] * l.intensity * expScale * 0.34;
+        const cG = l.color[1] * l.tint[1] * l.intensity * expScale * 0.34;
+        const cB = l.color[2] * l.tint[2] * l.intensity * expScale * 0.34;
+
+        lr += (baseAlbedo[0] * diffuseScale * wrapped + spec + sssWrap * sssScatter[0]) * cR;
+        lg += (baseAlbedo[1] * diffuseScale * wrapped + spec + sssWrap * sssScatter[1]) * cG;
+        lb += (baseAlbedo[2] * diffuseScale * wrapped + spec + sssWrap * sssScatter[2]) * cB;
+      }
+
+      const rim = Math.pow(Math.max(0, 1 - nz), 3.0) * state.material.fresnel_rim_weight * 0.55;
+      lr += rim;
+      lg += rim;
+      lb += rim * 1.05;
+
+      lr = Math.max(0, Math.min(1, lr / (1 + lr * 0.45)));
+      lg = Math.max(0, Math.min(1, lg / (1 + lg * 0.45)));
+      lb = Math.max(0, Math.min(1, lb / (1 + lb * 0.45)));
+
+      let outR = lr * 255;
+      let outG = lg * 255;
+      let outB = lb * 255;
+
+      if (vm === "oklab") {
+        const g = Math.round(Math.min(1, Math.max(0, okLabLuminance(lr, lg, lb))) * 255);
+        outR = g;
+        outG = g;
+        outB = g;
+      } else if (vm === "rec709") {
+        const g = Math.round(Math.min(1, Math.max(0, rec709Luminance(lr, lg, lb))) * 255);
+        outR = g;
+        outG = g;
+        outB = g;
+      } else if (vm === "notan_2t" || vm === "notan_3t" || vm === "notan_5t") {
+        const levels = vm === "notan_2t" ? 2 : vm === "notan_3t" ? 3 : 5;
+        const shifted = Math.max(0, Math.min(0.999, okLabLuminance(lr, lg, lb) + bias));
+        const q = Math.floor(shifted * levels) / (levels - 1);
+        const g = Math.round(q * 238);
+        outR = g;
+        outG = g;
+        outB = g;
+      } else if (vm === "silhouette") {
+        outR = 230;
+        outG = 232;
+        outB = 236;
+      }
+
+      if (state.value_study.terminator_enabled && Math.abs(keyNdotL - 0.03) < 0.035) {
+        const tCol = hexToRgb01(state.value_study.terminator_color_hex);
+        outR = outR * 0.35 + tCol[0] * 255 * 0.65;
+        outG = outG * 0.35 + tCol[1] * 255 * 0.65;
+        outB = outB * 0.35 + tCol[2] * 255 * 0.65;
+      }
+
+      const idx = (py * size + px) * 4;
+      data[idx] = Math.round(outR);
+      data[idx + 1] = Math.round(outG);
+      data[idx + 2] = Math.round(outB);
+      data[idx + 3] = 255;
+    }
+  }
+  ctx.putImageData(img, left, top);
+
+  if (state.value_study.squint_enabled) {
+    ctx.save();
+    const off = document.createElement("canvas");
+    off.width = w;
+    off.height = h;
+    const octx = off.getContext("2d");
+    if (octx) {
+      octx.drawImage(canvas, 0, 0);
+      ctx.filter = `blur(${(state.value_study.squint_amount * 7).toFixed(1)}px)`;
+      ctx.drawImage(off, 0, 0);
+    }
+    ctx.restore();
+  }
+
+  drawDiegeticGlyphs(ctx, state, w, h, gizmos);
+}

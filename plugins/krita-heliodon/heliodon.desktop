@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Service
+ServiceTypes=Krita/PythonPlugin
+X-KDE-Library=krita_heliodon
+X-Python-2-Compatible=false
+X-Krita-Manual=https://github.com/LgrappaG/Heliodon#krita-docker-windows-x64
+Name=Heliodon
+Comment=3D lighting, form, Notan, and calibrated value reference docker powered by formcore.dll

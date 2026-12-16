@@ -1,0 +1,134 @@
+/* Heliodon v2 Design Tokens (UI B · Plaster Cast Atelier) — 1:1 with design/DESIGN_TOKENS.json */
+
+@font-face {
+  font-family: "Inter";
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+  src: url("./assets/fonts/inter-latin-ext.woff2") format("woff2");
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C4, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+
+@font-face {
+  font-family: "Inter";
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+  src: url("./assets/fonts/inter-latin.woff2") format("woff2");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+:root,
+[data-theme="dark_studio"] {
+  color-scheme: dark;
+  --bg-canvas: #181A1D;
+  --bg-surface: #212428;
+  --bg-elevated: #2A2E34;
+  --border-hairline: #343942;
+  --border-strong: #454C58;
+  --text-primary: #ECEEF0;
+  --text-secondary: #A6ACB6;
+  --text-muted: #828995;
+  --accent-primary: #3A748A;
+  --accent-button-bg: #3A748A;
+  --accent-on-button: #F5F7F9;
+  --accent-soft: #22363F;
+  --viewport-bg: #1D1F24;
+  --viewport-calibrated-gray: #808080;
+  --pill-key-bg: #22363F;
+  --pill-key-fg: #78B7CE;
+  --pill-rim-bg: #1C2E2B;
+  --pill-rim-fg: #6DB5A8;
+  --pill-warm-bg: #30281E;
+  --pill-warm-fg: #D9A462;
+  --pill-clip-bg: #342023;
+  --pill-clip-fg: #E07A7A;
+}
+
+[data-theme="editorial_light"] {
+  color-scheme: light;
+  --bg-canvas: #C5C8CE;
+  --bg-surface: #D2D5DA;
+  --bg-elevated: #C2C6CC;
+  --border-hairline: #9CA2AC;
+  --border-strong: #7D8490;
+  --text-primary: #181A1D;
+  --text-secondary: #3D424B;
+  --text-muted: #545A65;
+  --accent-primary: #2B5B6C;
+  --accent-button-bg: #2B5B6C;
+  --accent-on-button: #FFFFFF;
+  --accent-soft: #B5C7CE;
+  --viewport-bg: #808080;
+  --viewport-calibrated-gray: #808080;
+  --pill-key-bg: #B5C7CE;
+  --pill-key-fg: #1F4957;
+  --pill-rim-bg: #B8C9C6;
+  --pill-rim-fg: #1E524B;
+  --pill-warm-bg: #CCC3B6;
+  --pill-warm-fg: #784D18;
+  --pill-clip-bg: #CEBABA;
+  --pill-clip-fg: #8A2424;
+}
+
+:root {
+  --font-sans: "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "Cascadia Mono", "JetBrains Mono", Consolas, monospace;
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --radius-control: 4px;
+  --radius-panel: 8px;
+  --radius-tab: 7px;
+  --stroke-hairline: 1px;
+  --panel-pad: 16px;
+  --section-gap: 16px;
+  --control-height: 32px;
+  --control-font: 13px;
+  --ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
+  --dur-fast: 140ms;
+  --dur-panel: 200ms;
+}
+
+[data-mode="advanced"] {
+  --panel-pad: 14px;
+  --section-gap: 12px;
+  --control-height: 28px;
+  --control-font: 12px;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: var(--control-font);
+  -webkit-font-smoothing: antialiased;
+}
+
+.tnum {
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum" 1;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+  }
+}

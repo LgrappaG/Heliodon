@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Exact Gnomon Monolith 'H' from design/heliodon_h_icon.svg scaled 0.3125x (45dp tall) centered at (54, 54) -->
+    <group
+        android:scaleX="0.3125"
+        android:scaleY="0.3125"
+        android:translateX="14"
+        android:translateY="14">
+        <path
+            android:fillColor="#ECEEF0"
+            android:pathData="M62,56H98V200H62V56Z" />
+        <path
+            android:fillColor="#9DA3AC"
+            android:pathData="M158,56H194V200H158V56Z" />
+        <path
+            android:fillColor="#3A748A"
+            android:pathData="M98,142L158,98V122L98,166V142Z" />
+        <path
+            android:fillColor="#2B3038"
+            android:pathData="M98,166L158,122V146L98,188V166Z" />
+        <path
+            android:fillColor="#3A748A"
+            android:pathData="M198,56H204V84H198V56Z" />
+    </group>
+</vector>

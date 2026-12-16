@@ -1,0 +1,1381 @@
+"""Embedded Krita 5/6 Heliodon Docker (v2 Plaster Cast Atelier Mobile-Style Overlay + PC Parity)."""
+
+from __future__ import annotations
+
+import time
+from pathlib import Path
+from typing import Any, Callable
+
+from .atelier_overlays import (
+    AtelierTopBar,
+    AtelierValueHud,
+    EyedropperStrip,
+    GrayCalibrationFrame,
+    ModelSwitcherPopover,
+    SamplePreviewStrip,
+    StudioMenuPopover,
+)
+from .atelier_sheet import AtelierInspectorSheet
+from .ffi_bridge import (
+    FormCoreBridge,
+    FormCoreError,
+    GizmoHoverInfo,
+    PickedPixel,
+)
+from .qt_compat import (
+    ALIGN_CENTER,
+    ANTIALIASING,
+    CLICK_FOCUS,
+    CURSOR_ARROW,
+    CURSOR_CROSS,
+    EVENT_KEY_PRESS,
+    EVENT_KEY_RELEASE,
+    EVENT_SHORTCUT_OVERRIDE,
+    FONT_WEIGHT_SEMIBOLD,
+    IMAGE_FORMAT_RGBA8888,
+    KEY_1,
+    KEY_2,
+    KEY_3,
+    KEY_ALT,
+    KEY_G,
+    KEY_I,
+    KEY_M,
+    KEY_S,
+    KEY_Y,
+    KEY_Z,
+    LEFT_BUTTON,
+    MIDDLE_BUTTON,
+    NO_BRUSH,
+    RIGHT_BUTTON,
+    WA_STYLED_BG,
+    QApplication,
+    QByteArray,
+    QColor,
+    QFileDialog,
+    QFileSystemWatcher,
+    QImage,
+    QMenu,
+    QMimeData,
+    QPainter,
+    QPen,
+    QPixmap,
+    QPoint,
+    QRectF,
+    QTimer,
+    QVBoxLayout,
+    QWidget,
+    event_modifiers,
+    event_pos_f,
+    exec_menu,
+    make_inter_font,
+    mime_urls_to_paths,
+    qimage_byte_count,
+    text_width,
+    wheel_delta_y,
+)
+from .state_sync import (
+    HDRI_EXTS,
+    MESH_EXTS,
+    KritaUiPrefs,
+    StateMutator,
+    default_data_dir,
+    delete_user_model,
+    export_presets_bundle_json,
+    import_presets_bundle_json,
+    list_user_models,
+    stage_imported_model,
+)
+from .theme import build_krita_stylesheet, ensure_inter_fonts_loaded, get_palette
+
+try:
+    from krita import DockWidget as KritaDockBase
+    from krita import Krita
+except ImportError:  # Headless / standalone test import
+    KritaDockBase = QDockWidget = QWidget  # type: ignore[assignment,misc]
+    from .qt_compat import QDockWidget as KritaDockBase  # type: ignore[assignment,misc]
+
+    Krita = None  # type: ignore[assignment]
+
+KIND_LABELS = {0: "Key", 1: "Fill", 2: "Rim", 3: "Area", 4: "Point"}
+
+
+class ViewportWidget(QWidget):
+    """HiDPI 3D canvas backed by `FormCoreBridge` mailbox, 100x Diegetic Gizmos, D&D & 12ms coalescer."""
+
+    def __init__(
+        self,
+        bridge: FormCoreBridge,
+        on_pixel_picked: Callable[[PickedPixel, bool], None],
+        on_hotkey: Callable[[str, bool], None],
+        on_native_changed: Callable[[], None],
+        on_files_dropped: Callable[[list[Path]], None],
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._bridge = bridge
+        self._on_pixel_picked = on_pixel_picked
+        self._on_hotkey = on_hotkey
+        self._on_native_changed = on_native_changed
+        self._on_files_dropped = on_files_dropped
+
+        self._pixmap: QPixmap | None = None
+        self._last_pos: tuple[float, float] | None = None
+        self._drag_mode = "none"
+        self._pending_dx = 0.0
+        self._pending_dy = 0.0
+        self._camera_locked = False
+        self._eyedropper_active = False
+        self._hover_info: GizmoHoverInfo | None = None
+        self._theme = "dark_studio"
+        self._bg_color = "#1D1F24"
+        self._drop_hover = False
+
+        self.setMinimumSize(280, 220)
+        self.setMouseTracking(True)
+        self.setFocusPolicy(CLICK_FOCUS)
+        self.setAcceptDrops(True)
+
+        self._coalesce_timer = QTimer(self)
+        self._coalesce_timer.setSingleShot(True)
+        self._coalesce_timer.setInterval(12)
+        self._coalesce_timer.timeout.connect(self._flush_drag)
+
+        self._fade_timer = QTimer(self)
+        self._fade_timer.setInterval(16)
+        self._fade_timer.timeout.connect(self._tick_fade)
+
+        self._poll_timer = QTimer(self)
+        self._poll_timer.setInterval(16)
+        self._poll_timer.timeout.connect(self._poll_frame)
+        self._poll_timer.start()
+
+    def start_timers(self) -> None:
+        if not self._poll_timer.isActive():
+            self._poll_timer.start()
+
+    def stop_timers(self) -> None:
+        self._poll_timer.stop()
+        self._coalesce_timer.stop()
+        self._fade_timer.stop()
+
+    def set_theme(self, theme_name: str) -> None:
+        self._theme = theme_name
+        self.update()
+
+    def set_camera_locked(self, locked: bool) -> None:
+        self._camera_locked = locked
+
+    def set_eyedropper_active(self, active: bool) -> None:
+        self._eyedropper_active = active
+        self.setCursor(CURSOR_CROSS if active else CURSOR_ARROW)
+
+    def set_bg_hex(self, hex_str: str) -> None:
+        self._bg_color = hex_str
+        self.update()
+
+    def _dpr(self) -> float:
+        try:
+            return max(1.0, float(self.devicePixelRatioF()))
+        except Exception:
+            return 1.0
+
+    def dragEnterEvent(self, ev: object) -> None:
+        paths = mime_urls_to_paths(ev.mimeData() if hasattr(ev, "mimeData") else None)
+        if any(p.suffix.lower() in (MESH_EXTS | HDRI_EXTS) for p in paths):
+            self._drop_hover = True
+            self.update()
+            if hasattr(ev, "acceptProposedAction"):
+                ev.acceptProposedAction()  # type: ignore[attr-defined]
+
+    def dragLeaveEvent(self, _ev: object) -> None:
+        self._drop_hover = False
+        self.update()
+
+    def dropEvent(self, ev: object) -> None:
+        self._drop_hover = False
+        self.update()
+        paths = [
+            p
+            for p in mime_urls_to_paths(ev.mimeData() if hasattr(ev, "mimeData") else None)
+            if p.suffix.lower() in (MESH_EXTS | HDRI_EXTS)
+        ]
+        if paths:
+            if hasattr(ev, "acceptProposedAction"):
+                ev.acceptProposedAction()  # type: ignore[attr-defined]
+            self._on_files_dropped(paths)
+
+    def event(self, ev: object) -> bool:
+        etype = ev.type() if hasattr(ev, "type") else None
+        if etype in (EVENT_SHORTCUT_OVERRIDE, EVENT_KEY_PRESS, EVENT_KEY_RELEASE):
+            if hasattr(ev, "key") and ev.key() == KEY_ALT:
+                # Suppress Windows/Qt Alt-menu focus steal during Alt+Drag Key orbit.
+                ev.accept()  # type: ignore[attr-defined]
+                return True
+        return super().event(ev)  # type: ignore[arg-type]
+
+    def keyPressEvent(self, ev: object) -> None:
+        key = ev.key() if hasattr(ev, "key") else None
+        shift, _alt, ctrl = event_modifiers(ev)
+        if key == KEY_G:
+            self._on_hotkey("g", shift)
+        elif key == KEY_M:
+            self._on_hotkey("m", shift)
+        elif key == KEY_I:
+            self._on_hotkey("i", shift)
+        elif key == KEY_S:
+            self._on_hotkey("s", shift)
+        elif ctrl and key == KEY_Z:
+            self._on_hotkey("undo", shift)
+        elif ctrl and key == KEY_Y:
+            self._on_hotkey("redo", shift)
+        elif key == KEY_1:
+            self._on_hotkey("slot0", shift)
+        elif key == KEY_2:
+            self._on_hotkey("slot1", shift)
+        elif key == KEY_3:
+            self._on_hotkey("slot2", shift)
+        else:
+            super().keyPressEvent(ev)  # type: ignore[arg-type]
+
+    def resizeEvent(self, ev: object) -> None:
+        super().resizeEvent(ev)  # type: ignore[arg-type]
+        dpr = self._dpr()
+        w = max(64, int(round(self.width() * dpr)))
+        h = max(64, int(round(self.height() * dpr)))
+        try:
+            self._bridge.resize(w, h, dpr)
+        except FormCoreError:
+            pass
+
+    def enterEvent(self, _ev: object) -> None:
+        try:
+            self._bridge.gizmo_pointer_move(
+                self.width() * 0.5,
+                self.height() * 0.5,
+                max(1.0, float(self.width())),
+                max(1.0, float(self.height())),
+            )
+            self._start_fade_if_needed()
+        except FormCoreError:
+            pass
+
+    def leaveEvent(self, _ev: object) -> None:
+        self._hover_info = None
+        try:
+            self._bridge.gizmo_pointer_leave()
+            self._start_fade_if_needed()
+        except FormCoreError:
+            pass
+        self.update()
+
+    def _start_fade_if_needed(self) -> None:
+        if not self._fade_timer.isActive():
+            self._fade_timer.start()
+
+    def _tick_fade(self) -> None:
+        try:
+            animating = self._bridge.gizmo_tick_fade(16.0)
+            if not animating:
+                self._fade_timer.stop()
+        except FormCoreError:
+            self._fade_timer.stop()
+
+    def _refresh_hover_info(self) -> None:
+        try:
+            self._hover_info = self._bridge.gizmo_get_hover_info(
+                max(1.0, float(self.width())), max(1.0, float(self.height()))
+            )
+        except FormCoreError:
+            self._hover_info = None
+        self.update()
+
+    def mousePressEvent(self, ev: object) -> None:
+        x, y = event_pos_f(ev)
+        self._last_pos = (x, y)
+        w = max(1.0, float(self.width()))
+        h = max(1.0, float(self.height()))
+        btn = ev.button() if hasattr(ev, "button") else LEFT_BUTTON
+        shift, alt, ctrl = event_modifiers(ev)
+
+        if self._eyedropper_active and btn == LEFT_BUTTON:
+            dpr = self._dpr()
+            try:
+                px = self._bridge.pick_pixel(int(x * dpr), int(y * dpr))
+                if px.valid:
+                    self._on_pixel_picked(px, True)
+            except FormCoreError:
+                pass
+            return
+
+        if btn == RIGHT_BUTTON:
+            try:
+                hit = self._bridge.gizmo_pointer_down(x, y, w, h, 2, shift, alt, ctrl)
+                if hit >= 0:
+                    self._open_gizmo_context_menu(ev, hit)
+            except FormCoreError:
+                pass
+            return
+
+        if btn == MIDDLE_BUTTON:
+            self._drag_mode = "none" if self._camera_locked else "pan"
+            if self._drag_mode == "pan":
+                try:
+                    self._bridge.begin_gesture()
+                except FormCoreError:
+                    self._drag_mode = "none"
+            return
+
+        try:
+            hit = self._bridge.gizmo_pointer_down(x, y, w, h, 0, shift, alt, ctrl)
+            if hit >= 0:
+                self._drag_mode = "gizmo"
+                self._refresh_hover_info()
+                self._start_fade_if_needed()
+                return
+        except FormCoreError:
+            pass
+
+        if self._camera_locked:
+            self._drag_mode = "none"
+            return
+        self._drag_mode = "orbit"
+        try:
+            self._bridge.begin_gesture()
+        except FormCoreError:
+            pass
+
+    def _open_gizmo_context_menu(self, ev: object, light_idx: int) -> None:
+        menu = QMenu(self)
+        act_solo = menu.addAction("Toggle Solo (S)")
+        act_mute = menu.addAction("Toggle Mute")
+        menu.addSeparator()
+        kind_actions = {
+            menu.addAction(f"Type: {label}"): code for code, label in KIND_LABELS.items()
+        }
+        if hasattr(ev, "globalPosition"):
+            gpos = ev.globalPosition().toPoint()  # type: ignore[attr-defined]
+        elif hasattr(ev, "globalPos"):
+            gpos = ev.globalPos()  # type: ignore[attr-defined]
+        else:
+            gx, gy = event_pos_f(ev)
+            gpos = self.mapToGlobal(QPoint(int(round(gx)), int(round(gy))))
+        chosen = exec_menu(menu, gpos)
+        try:
+            if chosen == act_solo:
+                self._bridge.gizmo_toggle_solo(light_idx)
+                self._on_native_changed()
+            elif chosen == act_mute:
+                self._bridge.gizmo_toggle_mute(light_idx)
+                self._on_native_changed()
+            elif chosen in kind_actions:
+                self._bridge.gizmo_set_kind(light_idx, kind_actions[chosen])
+                self._on_native_changed()
+        except FormCoreError:
+            pass
+
+    def mouseMoveEvent(self, ev: object) -> None:
+        x, y = event_pos_f(ev)
+        w = max(1.0, float(self.width()))
+        h = max(1.0, float(self.height()))
+        shift, alt, ctrl = event_modifiers(ev)
+
+        if self._eyedropper_active and self._drag_mode == "none":
+            dpr = self._dpr()
+            try:
+                px = self._bridge.pick_pixel(int(x * dpr), int(y * dpr))
+                if px.valid:
+                    self._on_pixel_picked(px, False)
+            except FormCoreError:
+                pass
+            return
+
+        if self._drag_mode in ("orbit", "pan") and self._last_pos is not None:
+            dx = x - self._last_pos[0]
+            dy = y - self._last_pos[1]
+            self._last_pos = (x, y)
+            self._pending_dx += dx
+            self._pending_dy += dy
+            if not self._coalesce_timer.isActive():
+                self._coalesce_timer.start()
+            return
+
+        self._last_pos = (x, y)
+        try:
+            changed = self._bridge.gizmo_pointer_move(x, y, w, h, shift, alt, ctrl)
+            if changed or self._drag_mode == "gizmo":
+                self._refresh_hover_info()
+                self._start_fade_if_needed()
+        except FormCoreError:
+            pass
+
+    def mouseReleaseEvent(self, _ev: object) -> None:
+        self._flush_drag()
+        try:
+            if self._drag_mode == "gizmo":
+                self._bridge.gizmo_pointer_up()
+                self._refresh_hover_info()
+                self._start_fade_if_needed()
+                self._on_native_changed()
+            elif self._drag_mode in ("orbit", "pan"):
+                self._bridge.commit_gesture()
+        except FormCoreError:
+            pass
+        self._drag_mode = "none"
+        self._last_pos = None
+
+    def mouseDoubleClickEvent(self, ev: object) -> None:
+        x, y = event_pos_f(ev)
+        w = max(1.0, float(self.width()))
+        h = max(1.0, float(self.height()))
+        try:
+            hit = self._bridge.gizmo_pointer_down(x, y, w, h, 0, False, False, False)
+            self._bridge.gizmo_pointer_up()
+            if hit >= 0:
+                self._bridge.gizmo_toggle_solo(hit)
+                self._on_native_changed()
+                return
+            if not self._camera_locked:
+                self._bridge.camera_reset()
+                self._on_native_changed()
+        except FormCoreError:
+            pass
+
+    def wheelEvent(self, ev: object) -> None:
+        delta = wheel_delta_y(ev)
+        try:
+            if self._hover_info is not None and (
+                self._hover_info.dragging_light_idx >= 0
+                or self._hover_info.hovered_light_idx >= 0
+            ):
+                self._bridge.gizmo_scroll_intensity(delta)
+                self._refresh_hover_info()
+                self._on_native_changed()
+                return
+            if not self._camera_locked:
+                self._bridge.camera_zoom(delta * 0.35)
+        except FormCoreError:
+            pass
+
+    def _flush_drag(self) -> None:
+        if abs(self._pending_dx) < 1e-4 and abs(self._pending_dy) < 1e-4:
+            return
+        dx = self._pending_dx
+        dy = self._pending_dy
+        self._pending_dx = 0.0
+        self._pending_dy = 0.0
+        try:
+            if self._drag_mode == "pan":
+                self._bridge.camera_pan(-dx * 0.004, dy * 0.004)
+            elif self._drag_mode == "orbit":
+                self._bridge.camera_orbit(dx * 0.01, dy * 0.01)
+        except FormCoreError:
+            pass
+
+    def _poll_frame(self) -> None:
+        try:
+            frame = self._bridge.poll_frame_rgba8()
+        except FormCoreError:
+            return
+        if frame is None:
+            return
+        img = QImage(
+            frame.rgba8,
+            frame.width,
+            frame.height,
+            frame.stride_bytes,
+            IMAGE_FORMAT_RGBA8888,
+        ).copy()
+        img.setDevicePixelRatio(self._dpr())
+        self._pixmap = QPixmap.fromImage(img)
+        self.update()
+
+    def paintEvent(self, _ev: object) -> None:
+        c = get_palette(self._theme)
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor(self._bg_color))
+        if self._pixmap is not None:
+            painter.drawPixmap(self.rect(), self._pixmap)
+
+        if self._drop_hover:
+            painter.setPen(QPen(QColor(c["accent_primary"]), 2.0))
+            painter.setBrush(NO_BRUSH)
+            painter.drawRoundedRect(QRectF(2.0, 2.0, max(4.0, self.width() - 4.0), max(4.0, self.height() - 4.0)), 6.0, 6.0)
+
+        info = self._hover_info
+        if info is not None and info.visible:
+            txt = ""
+            if info.dragging_light_idx >= 0:
+                txt = f"{info.intensity_pct}%"
+            elif info.hovered_light_idx >= 0:
+                kind_name = KIND_LABELS.get(info.kind, "Light")
+                occ = " · Back" if info.occluded else ""
+                txt = f"{kind_name} · {info.kelvin}K · {info.intensity_pct}%{occ}"
+            if txt:
+                painter.setRenderHint(ANTIALIASING, True)
+                painter.setFont(make_inter_font(11, FONT_WEIGHT_SEMIBOLD, tabular=True))
+                fm = painter.fontMetrics()
+                tw = text_width(fm, txt) + 14
+                th = 22
+                rx = max(4, min(self.width() - tw - 4, int(info.screen_x - tw * 0.5)))
+                ry = max(42, int(info.screen_y - 28))
+                painter.setPen(QColor(c["border_strong"]))
+                painter.setBrush(QColor(c["bg_surface"]))
+                painter.drawRoundedRect(rx, ry, tw, th, 4, 4)
+                painter.setPen(QColor(c["text_primary"]))
+                painter.drawText(rx, ry, tw, th, ALIGN_CENTER, txt)
+
+
+class _OverlayStage(QWidget):
+    """Resize-aware overlay container keeping ViewportWidget full-bleed underneath floating UI."""
+
+    def __init__(self, on_layout: Callable[[], None], parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("OverlayStage")
+        self.setAttribute(WA_STYLED_BG, True)
+        self._on_layout = on_layout
+
+    def resizeEvent(self, ev: object) -> None:
+        super().resizeEvent(ev)  # type: ignore[arg-type]
+        self._on_layout()
+
+
+class HeliodonDocker(KritaDockBase):
+    """Embedded Krita docker (`320px` min, mobile overlay + full 5-tab PC parity)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setWindowTitle("Heliodon")
+        self.setMinimumWidth(320)
+        ensure_inter_fonts_loaded()
+
+        self._data_dir = default_data_dir()
+        self._data_dir.mkdir(parents=True, exist_ok=True)
+        self._presets_dir = self._data_dir / "presets"
+        self._presets_dir.mkdir(parents=True, exist_ok=True)
+
+        self._prefs = KritaUiPrefs.load(self._data_dir)
+        self._theme = self._prefs.theme
+        self._mode = self._prefs.mode
+        self._eyedropper_on = False
+        self._pending_snap_job: tuple[int, str, float] | None = None
+        self.destroyed.connect(self._shutdown_bridge)
+
+        self._bridge = FormCoreBridge(
+            width_px=320, height_px=480, dpr=1.0, data_dir=self._data_dir
+        )
+        self._mutator = StateMutator(self._bridge)
+
+        # Seed persisted mode/theme into FormCore initial state
+        try:
+            init_st = self._bridge.export_state()
+            init_st.setdefault("ui", {})["mode"] = self._mode
+            init_st["ui"]["theme"] = self._theme
+            self._bridge.apply_state(init_st)
+        except FormCoreError:
+            pass
+
+        self._root = QWidget()
+        self._root.setObjectName("HeliodonRoot")
+        self._root.setAttribute(WA_STYLED_BG, True)
+        self.setWidget(self._root)
+
+        root_layout = QVBoxLayout(self._root)
+        root_layout.setContentsMargins(0, 0, 0, 0)
+        root_layout.setSpacing(0)
+
+        self._stage = _OverlayStage(self._layout_overlays, self._root)
+        root_layout.addWidget(self._stage, 1)
+
+        # 1. Full-bleed 3D Viewport
+        self._viewport = ViewportWidget(
+            self._bridge,
+            self._on_pixel_picked,
+            self._on_viewport_hotkey,
+            self._sync_ui_from_bridge,
+            self._on_files_dropped,
+            parent=self._stage,
+        )
+
+        # 2. Optional 12px #808080 Calibration Frame
+        self._gray_frame = GrayCalibrationFrame(self._stage)
+
+        # 3. Floating Top Bar & Strips
+        self._top_bar = AtelierTopBar(self._stage)
+        self._top_bar.open_model_switcher.connect(self._open_model_popover)
+        self._top_bar.undo_clicked.connect(self._on_undo)
+        self._top_bar.redo_clicked.connect(self._on_redo)
+        self._top_bar.gizmos_toggled.connect(self._toggle_gizmos)
+        self._top_bar.eyedropper_toggled.connect(self._toggle_eyedropper)
+        self._top_bar.open_studio_menu.connect(self._open_studio_menu)
+
+        self._sample_strip = SamplePreviewStrip(self._stage)
+        self._sample_strip.apply_clicked.connect(self._on_sample_apply)
+        self._sample_strip.undo_clicked.connect(self._on_sample_undo)
+        self._sample_strip.dismiss_clicked.connect(self._dismiss_sample_strip)
+
+        self._eyedropper_strip = EyedropperStrip(self._stage)
+        self._eyedropper_strip.copy_clicked.connect(self._copy_text_to_clipboard)
+        self._eyedropper_strip.clear_clicked.connect(self._on_eyedropper_closed)
+
+        # 4. Floating Value HUD (visible when sheet collapsed)
+        self._value_hud = AtelierValueHud(self._stage)
+        self._value_hud.value_mode_selected.connect(self._on_hud_value_mode)
+        self._value_hud.squint_toggled.connect(self._toggle_squint)
+        self._value_hud.terminator_toggled.connect(self._toggle_terminator)
+        self._value_hud.gray_backdrop_toggled.connect(self._toggle_gray_backdrop)
+
+        # 5. 3-Detent Bottom Sheet
+        self._sheet = AtelierInspectorSheet(self._stage)
+        self._sheet.set_active_tab(self._prefs.active_tab)
+        self._sheet.geometry_tick.connect(self._layout_overlays)
+        self._sheet.detent_changed.connect(self._on_detent_changed)
+        self._sheet.ui_mode_changed.connect(self._on_sheet_mode_changed)
+        self._sheet.active_tab_changed.connect(self._on_sheet_tab_changed)
+        self._sheet.sample_canvas_requested.connect(self._on_sample_canvas)
+        self._sheet.snapshot_requested.connect(self._begin_async_snapshot)
+        self._sheet.state_patch_requested.connect(self._on_state_patch)
+        self._sheet.gesture_started.connect(self._on_gesture_started)
+        self._sheet.gesture_finished.connect(self._on_gesture_finished)
+        self._sheet.asset_selected.connect(self._on_select_asset)
+        self._sheet.import_mesh_requested.connect(self._on_import_mesh_dialog)
+        self._sheet.import_hdri_requested.connect(self._on_import_hdri_dialog)
+        self._sheet.delete_user_model_requested.connect(self._on_delete_user_model)
+        self._sheet.camera_slot_save_requested.connect(self._on_save_camera_slot)
+        self._sheet.camera_slot_recall_requested.connect(self._on_recall_camera_slot)
+        self._sheet.preset_save_requested.connect(self._on_save_preset)
+        self._sheet.preset_load_requested.connect(self._on_load_preset)
+        self._sheet.preset_delete_requested.connect(self._on_delete_preset)
+        self._sheet.preset_export_json_requested.connect(self._on_export_presets_json)
+        self._sheet.preset_import_json_requested.connect(self._on_import_presets_json)
+
+        # 6. In-Docker Popovers
+        self._model_popover = ModelSwitcherPopover(self._stage)
+        self._model_popover.asset_selected.connect(self._on_select_asset)
+        self._model_popover.delete_user_model_requested.connect(self._on_delete_user_model)
+        self._model_popover.import_requested.connect(self._on_import_mesh_dialog)
+
+        self._studio_menu = StudioMenuPopover(self._stage)
+        self._studio_menu.toggle_flip_h.connect(self._toggle_flip_h)
+        self._studio_menu.toggle_cam_lock.connect(self._toggle_cam_lock)
+        self._studio_menu.toggle_gray_backdrop.connect(self._toggle_gray_backdrop)
+        self._studio_menu.toggle_gray_frame.connect(self._toggle_gray_frame)
+        self._studio_menu.toggle_theme.connect(self._toggle_theme)
+        self._studio_menu.toggle_ui_mode.connect(self._toggle_ui_mode)
+        self._studio_menu.reset_camera.connect(self._on_reset_camera)
+        self._studio_menu.reset_scene.connect(self._on_reset_scene)
+
+        self._snap_timer = QTimer(self)
+        self._snap_timer.setInterval(15)
+        self._snap_timer.timeout.connect(self._poll_async_snapshot)
+
+        self._setup_watchers()
+        self._apply_theme_and_mode()
+        self._sheet.set_detent(self._prefs.detent, max(480, self.height()), animate=False)
+        self._sync_ui_from_bridge()
+        self._layout_overlays()
+
+    # ------------------------------------------------------------------
+    # Overlay Geometry Management
+    # ------------------------------------------------------------------
+    def _layout_overlays(self) -> None:
+        w = max(320, self._stage.width())
+        h = max(240, self._stage.height())
+
+        self._viewport.setGeometry(0, 0, w, h)
+        self._gray_frame.setGeometry(0, 0, w, h)
+        self._top_bar.setGeometry(0, 4, w, 38)
+
+        top_y = 44
+        if self._sample_strip.isVisible():
+            self._sample_strip.setGeometry(8, top_y, w - 16, 34)
+            top_y += 38
+        if self._eyedropper_strip.isVisible():
+            self._eyedropper_strip.setGeometry(8, top_y, w - 16, 34)
+
+        self._sheet.sync_stage_height(h)
+        sheet_h = self._sheet.current_height()
+        sheet_y = max(42, h - sheet_h)
+        self._sheet.setGeometry(0, sheet_y, w, h - sheet_y)
+
+        show_hud = self._sheet.detent() == "collapsed" and sheet_h <= self._sheet.collapsed_height() + 4
+        self._value_hud.setVisible(show_hud)
+        if show_hud:
+            self._value_hud.adjustSize()
+            hint = self._value_hud.sizeHint()
+            hud_w = min(w - 12, max(180, hint.width()))
+            hud_h = max(34, hint.height())
+            hud_x = max(6, (w - hud_w) // 2)
+            hud_y = max(46, sheet_y - hud_h - 8)
+            self._value_hud.setGeometry(hud_x, hud_y, hud_w, hud_h)
+
+        self._model_popover.setGeometry(0, 0, w, h)
+        self._studio_menu.setGeometry(0, 0, w, h)
+
+    def _open_model_popover(self) -> None:
+        self._studio_menu.hide_popover()
+        try:
+            st = self._bridge.export_state()
+            asset_id = str(st.get("asset", {}).get("asset_id", "proc_sphere"))
+        except FormCoreError:
+            asset_id = "proc_sphere"
+        self._model_popover.update_data(asset_id, list_user_models(self._data_dir))
+        self._model_popover.show_popover()
+
+    def _open_studio_menu(self) -> None:
+        self._model_popover.hide_popover()
+        try:
+            st = self._bridge.export_state()
+        except FormCoreError:
+            st = {}
+        self._studio_menu.sync_state(st)
+        self._studio_menu.show_popover()
+
+    # ------------------------------------------------------------------
+    # State Sync & Persistence
+    # ------------------------------------------------------------------
+    def _save_prefs(self) -> None:
+        try:
+            self._prefs.save(self._data_dir)
+        except OSError:
+            pass
+
+    def _apply_theme_and_mode(self) -> None:
+        self._root.setStyleSheet(build_krita_stylesheet(self._theme, self._mode))
+        self._viewport.set_theme(self._theme)
+        self._top_bar.set_theme(self._theme)
+        self._sample_strip.set_theme(self._theme)
+        self._eyedropper_strip.set_theme(self._theme)
+        self._value_hud.set_theme(self._theme)
+        self._sheet.set_theme(self._theme)
+        self._model_popover.set_theme(self._theme)
+        self._studio_menu.set_theme(self._theme)
+
+    def _sync_ui_from_bridge(self) -> None:
+        try:
+            state = self._bridge.export_state()
+        except FormCoreError:
+            return
+        try:
+            presets = self._bridge.list_presets()
+        except FormCoreError:
+            presets = []
+
+        ui = state.get("ui", {})
+        cam = state.get("camera", {})
+        live_sync = bool(state.get("sync_meta", {}).get("live_sync_enabled", False))
+
+        new_theme = str(ui.get("theme", self._theme))
+        new_mode = str(ui.get("mode", self._mode))
+        if new_theme != self._theme or new_mode != self._mode:
+            self._theme = new_theme
+            self._mode = new_mode
+            self._prefs.theme = new_theme
+            self._prefs.mode = new_mode
+            self._save_prefs()
+            self._apply_theme_and_mode()
+
+        gray_bg = bool(ui.get("calibrated_gray_backdrop", False)) or self._theme == "editorial_light"
+        self._viewport.set_bg_hex("#808080" if gray_bg else "#1D1F24")
+        self._viewport.set_camera_locked(bool(cam.get("locked", False)))
+        self._gray_frame.set_active(bool(ui.get("calibrated_gray_frame", False)))
+
+        self._top_bar.sync_state(state, self._eyedropper_on)
+        self._value_hud.sync_state(state)
+        self._studio_menu.sync_state(state)
+        self._sheet.sync_from_state(state, presets, list_user_models(self._data_dir))
+
+        if live_sync and not self._sync_timer.isActive():
+            self._sync_timer.start()
+        elif not live_sync and self._sync_timer.isActive():
+            self._sync_timer.stop()
+
+        self._layout_overlays()
+
+    def _on_state_patch(self, updater: object, record_undo: bool) -> None:
+        try:
+            self._mutator.mutate(updater, record_undo=bool(record_undo))  # type: ignore[arg-type]
+        except FormCoreError:
+            return
+        self._sync_ui_from_bridge()
+
+    def _on_gesture_started(self) -> None:
+        try:
+            self._bridge.begin_gesture()
+        except FormCoreError:
+            pass
+
+    def _on_gesture_finished(self) -> None:
+        try:
+            self._bridge.commit_gesture()
+        except FormCoreError:
+            pass
+        self._sync_ui_from_bridge()
+
+    def _on_detent_changed(self, detent: str) -> None:
+        self._prefs.detent = detent
+        self._save_prefs()
+        self._layout_overlays()
+
+    def _on_sheet_mode_changed(self, mode: str) -> None:
+        self._on_state_patch(lambda s: {**s, "ui": {**s.get("ui", {}), "mode": mode}}, False)
+
+    def _on_sheet_tab_changed(self, tab_key: str) -> None:
+        self._prefs.active_tab = tab_key
+        self._save_prefs()
+
+    # ------------------------------------------------------------------
+    # Quick Toggle & Action Handlers
+    # ------------------------------------------------------------------
+    def _on_undo(self) -> None:
+        try:
+            if self._bridge.undo():
+                self._sync_ui_from_bridge()
+        except FormCoreError:
+            pass
+
+    def _on_redo(self) -> None:
+        try:
+            if self._bridge.redo():
+                self._sync_ui_from_bridge()
+        except FormCoreError:
+            pass
+
+    def _toggle_gizmos(self) -> None:
+        self._on_state_patch(
+            lambda s: {**s, "ui": {**s.get("ui", {}), "gizmos_visible": not bool(s.get("ui", {}).get("gizmos_visible", True))}},
+            True,
+        )
+
+    def _toggle_eyedropper(self) -> None:
+        self._eyedropper_on = not self._eyedropper_on
+        self._viewport.set_eyedropper_active(self._eyedropper_on)
+        if not self._eyedropper_on:
+            self._eyedropper_strip.setVisible(False)
+        self._sync_ui_from_bridge()
+
+    def _on_pixel_picked(self, px: PickedPixel, committed: bool = False) -> None:
+        if committed:
+            self._copy_text_to_clipboard(px.hex)
+        self._eyedropper_strip.set_pixel(
+            px.hex,
+            px.oklab_l_pct,
+            px.h_deg,
+            px.s_pct,
+            auto_copied=committed,
+        )
+        self._layout_overlays()
+
+    def _on_eyedropper_closed(self) -> None:
+        self._eyedropper_on = False
+        self._viewport.set_eyedropper_active(False)
+        self._eyedropper_strip.setVisible(False)
+        self._sync_ui_from_bridge()
+
+    @staticmethod
+    def _copy_text_to_clipboard(text: str) -> None:
+        app = QApplication.instance()
+        if app is not None and text:
+            app.clipboard().setText(text)  # type: ignore[union-attr]
+
+    def _on_hud_value_mode(self, mode_id: str) -> None:
+        self._on_state_patch(
+            lambda s: {**s, "value_study": {**s.get("value_study", {}), "value_mode": mode_id}},
+            True,
+        )
+
+    def _toggle_squint(self) -> None:
+        self._on_state_patch(
+            lambda s: {**s, "value_study": {**s.get("value_study", {}), "squint_enabled": not bool(s.get("value_study", {}).get("squint_enabled", False))}},
+            True,
+        )
+
+    def _toggle_terminator(self) -> None:
+        self._on_state_patch(
+            lambda s: {**s, "value_study": {**s.get("value_study", {}), "terminator_enabled": not bool(s.get("value_study", {}).get("terminator_enabled", False))}},
+            True,
+        )
+
+    def _toggle_flip_h(self) -> None:
+        self._on_state_patch(
+            lambda s: {**s, "camera": {**s.get("camera", {}), "flip_h": not bool(s.get("camera", {}).get("flip_h", False))}},
+            True,
+        )
+
+    def _toggle_cam_lock(self) -> None:
+        self._on_state_patch(
+            lambda s: {**s, "camera": {**s.get("camera", {}), "locked": not bool(s.get("camera", {}).get("locked", False))}},
+            True,
+        )
+
+    def _toggle_gray_backdrop(self) -> None:
+        self._on_state_patch(
+            lambda s: {**s, "ui": {**s.get("ui", {}), "calibrated_gray_backdrop": not bool(s.get("ui", {}).get("calibrated_gray_backdrop", False))}},
+            True,
+        )
+
+    def _toggle_gray_frame(self) -> None:
+        self._on_state_patch(
+            lambda s: {**s, "ui": {**s.get("ui", {}), "calibrated_gray_frame": not bool(s.get("ui", {}).get("calibrated_gray_frame", False))}},
+            True,
+        )
+
+    def _toggle_theme(self) -> None:
+        self._on_state_patch(
+            lambda s: {
+                **s,
+                "ui": {
+                    **s.get("ui", {}),
+                    "theme": "editorial_light" if s.get("ui", {}).get("theme") == "dark_studio" else "dark_studio",
+                },
+            },
+            False,
+        )
+
+    def _toggle_ui_mode(self) -> None:
+        self._on_state_patch(
+            lambda s: {
+                **s,
+                "ui": {
+                    **s.get("ui", {}),
+                    "mode": "advanced" if s.get("ui", {}).get("mode", "simple") == "simple" else "simple",
+                },
+            },
+            False,
+        )
+
+    def _on_reset_camera(self) -> None:
+        try:
+            self._bridge.begin_gesture()
+            self._bridge.camera_reset()
+            self._bridge.commit_gesture()
+        except FormCoreError:
+            pass
+        self._sync_ui_from_bridge()
+
+    def _on_reset_scene(self) -> None:
+        def _reset(s: dict[str, Any]) -> dict[str, Any]:
+            theme = s.get("ui", {}).get("theme", self._theme)
+            mode = s.get("ui", {}).get("mode", self._mode)
+            return {
+                "schema_version": 1,
+                "sync_meta": {**s.get("sync_meta", {}), "source_app": "krita_docker"},
+                "ui": {
+                    "mode": mode,
+                    "theme": theme,
+                    "calibrated_gray_backdrop": False,
+                    "calibrated_gray_frame": False,
+                    "gizmos_visible": True,
+                    "gizmos_auto_hide": False,
+                },
+                "asset": {
+                    "asset_id": "proc_sphere",
+                    "turntable_deg": {"yaw": 0.0, "pitch": 0.0, "roll": 0.0},
+                    "rig_pose_deg": {
+                        "head": {"yaw": 0.0, "pitch": 0.0, "roll": 0.0},
+                        "neck": {"yaw": 0.0, "pitch": 0.0, "roll": 0.0},
+                        "eye_l": {"yaw": 0.0, "pitch": 0.0, "roll": 0.0},
+                        "eye_r": {"yaw": 0.0, "pitch": 0.0, "roll": 0.0},
+                        "shoulder_l": {"yaw": 0.0, "pitch": 0.0, "roll": 0.0},
+                        "shoulder_r": {"yaw": 0.0, "pitch": 0.0, "roll": 0.0},
+                    },
+                    "ground_plane_enabled": False,
+                },
+                "camera": {
+                    "yaw_deg": 24.0,
+                    "pitch_deg": 12.0,
+                    "distance": 3.2,
+                    "target": [0.0, 0.0, 0.0],
+                    "projection": "perspective",
+                    "focal_length_mm": 85,
+                    "locked": False,
+                    "flip_h": False,
+                    "slots": [None, None, None],
+                },
+                "lighting": {
+                    "exposure_ev": 0.0,
+                    "active_preset_id": "classic_rembrandt",
+                    "hdri": {"source": "softbox_dome", "custom_path": None, "rotation_deg": 0.0, "intensity": 0.45},
+                    "lights": [
+                        {
+                            "id": "key_1",
+                            "kind": "key",
+                            "azimuth_deg": 45.0,
+                            "elevation_deg": 42.0,
+                            "distance": 2.5,
+                            "intensity": 2.8,
+                            "kelvin": 5200,
+                            "color_mode": "kelvin",
+                            "tint_rgb": [1.0, 1.0, 1.0],
+                            "area_size": [1.2, 1.2],
+                            "enabled": True,
+                            "muted": False,
+                            "solo": False,
+                            "casts_shadow": True,
+                        }
+                    ],
+                    "hemisphere": {"enabled": False, "sky_hex": "#BFD7FF", "ground_hex": "#4A3F35", "intensity": 0.35},
+                    "shadow_blocker": {"enabled": False, "azimuth_deg": -35.0, "elevation_deg": 25.0, "size": 0.55},
+                },
+                "material": {
+                    "preset": "matte_clay",
+                    "albedo_srgb": "#C4B9AD",
+                    "roughness": 0.88,
+                    "metallic": 0.0,
+                    "sss_weight": 0.0,
+                    "fresnel_rim_weight": 0.0,
+                    "planar_shading": False,
+                    "sss_scatter_hex": "#E03D24",
+                },
+                "value_study": {
+                    "tonemap": "agx",
+                    "value_mode": "off",
+                    "notan_threshold_bias": 0.0,
+                    "terminator_enabled": False,
+                    "terminator_color_hex": "#3A748A",
+                    "squint_enabled": False,
+                    "squint_amount": 0.65,
+                },
+                "canvas_sample": {
+                    "active": False,
+                    "auto_apply": True,
+                    "key_hex": "#FFF4E8",
+                    "mid_hex": "#A89E94",
+                    "shadow_hex": "#2B3242",
+                    "estimated_kelvin": 5500,
+                },
+            }
+
+        self._on_state_patch(_reset, True)
+
+    def _on_viewport_hotkey(self, cmd: str, shift: bool) -> None:
+        if cmd == "g":
+            self._toggle_gizmos()
+        elif cmd == "m":
+            self._toggle_flip_h()
+        elif cmd == "i":
+            self._toggle_eyedropper()
+        elif cmd == "s":
+            try:
+                self._bridge.gizmo_toggle_solo(0)
+                self._sync_ui_from_bridge()
+            except FormCoreError:
+                pass
+        elif cmd == "undo":
+            self._on_undo()
+        elif cmd == "redo":
+            self._on_redo()
+        elif cmd.startswith("slot"):
+            idx = int(cmd[-1])
+            if shift:
+                self._on_save_camera_slot(idx)
+            else:
+                self._on_recall_camera_slot(idx)
+
+    # ------------------------------------------------------------------
+    # Assets, Drag & Drop, Camera Slots & Presets
+    # ------------------------------------------------------------------
+    def _on_select_asset(self, asset_id: str) -> None:
+        try:
+            self._bridge.begin_gesture()
+            self._bridge.load_asset_by_id(asset_id)
+            self._bridge.commit_gesture()
+        except FormCoreError:
+            pass
+        self._sync_ui_from_bridge()
+
+    def _import_path(self, path: Path) -> None:
+        ext = path.suffix.lower()
+        try:
+            self._bridge.begin_gesture()
+            if ext in MESH_EXTS:
+                staged = stage_imported_model(path, self._data_dir)
+                self._bridge.import_asset_file(staged)
+            elif ext in HDRI_EXTS:
+                self._bridge.import_asset_file(path)
+            self._bridge.commit_gesture()
+        except (FormCoreError, OSError):
+            pass
+        self._sync_ui_from_bridge()
+
+    def _on_files_dropped(self, paths: list[Path]) -> None:
+        for p in paths:
+            self._import_path(p)
+
+    def _on_import_mesh_dialog(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Import 3D Model", "", "3D Models (*.glb *.gltf *.obj *.fbx)"
+        )
+        if path:
+            self._import_path(Path(path))
+
+    def _on_import_hdri_dialog(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Import Studio HDRI", "", "Radiance HDRI (*.hdr)"
+        )
+        if path:
+            self._import_path(Path(path))
+
+    def _on_delete_user_model(self, asset_id: str) -> None:
+        if delete_user_model(asset_id, self._data_dir):
+            next_asset_id = "proc_sphere"
+            try:
+                st = self._bridge.export_state()
+                cur_id = str(st.get("asset", {}).get("asset_id", "proc_sphere"))
+                if cur_id == asset_id:
+                    self._bridge.load_asset_by_id("proc_sphere")
+                else:
+                    next_asset_id = cur_id
+            except FormCoreError:
+                pass
+            if self._model_popover.isVisible():
+                self._model_popover.update_data(next_asset_id, list_user_models(self._data_dir))
+            self._sync_ui_from_bridge()
+
+    def _on_save_camera_slot(self, idx: int) -> None:
+        try:
+            self._bridge.camera_slot_save(idx)
+        except FormCoreError:
+            pass
+        self._sync_ui_from_bridge()
+
+    def _on_recall_camera_slot(self, idx: int) -> None:
+        try:
+            self._bridge.begin_gesture()
+            self._bridge.camera_slot_recall(idx)
+            self._bridge.commit_gesture()
+        except FormCoreError:
+            pass
+        self._sync_ui_from_bridge()
+
+    def _on_save_preset(self, name: str) -> None:
+        try:
+            self._bridge.save_preset_atomic(name, "custom")
+        except FormCoreError:
+            pass
+        self._sync_ui_from_bridge()
+
+    def _on_load_preset(self, pid: str) -> None:
+        try:
+            self._bridge.begin_gesture()
+            self._bridge.load_preset(pid)
+            self._bridge.commit_gesture()
+        except FormCoreError:
+            pass
+        self._sync_ui_from_bridge()
+
+    def _on_delete_preset(self, pid: str) -> None:
+        try:
+            self._bridge.delete_preset(pid)
+        except FormCoreError:
+            pass
+        self._sync_ui_from_bridge()
+
+    def _on_export_presets_json(self) -> None:
+        try:
+            presets = self._bridge.list_presets()
+        except FormCoreError:
+            return
+        if not presets:
+            return
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Export Presets Bundle", "heliodon_presets.json", "JSON (*.json)"
+        )
+        if path:
+            try:
+                export_presets_bundle_json(presets, Path(path))
+            except OSError:
+                pass
+
+    def _on_import_presets_json(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Import Presets JSON", "", "JSON (*.json)"
+        )
+        if path:
+            try:
+                import_presets_bundle_json(Path(path), self._presets_dir)
+            except (OSError, ValueError):
+                pass
+            self._sync_ui_from_bridge()
+
+    # ------------------------------------------------------------------
+    # Krita Native Bridges (Sample Canvas & Paste Ref / Stamp / Copy / Save)
+    # ------------------------------------------------------------------
+    def _on_sample_canvas(self) -> None:
+        if Krita is None:
+            return
+        doc = Krita.instance().activeDocument()
+        if doc is None:
+            return
+        thumb = doc.thumbnail(64, 64)
+        if thumb is None or thumb.isNull():
+            return
+        rgba_img = thumb.convertToFormat(IMAGE_FORMAT_RGBA8888)
+        byte_len = qimage_byte_count(rgba_img)
+        if byte_len <= 0:
+            return
+        ptr = rgba_img.constBits()
+        ptr.setsize(byte_len)
+        raw = bytes(ptr)
+        try:
+            sw = self._bridge.sample_canvas_preview(raw, rgba_img.width(), rgba_img.height())
+        except FormCoreError:
+            return
+        self._sample_strip.set_swatches(sw.key_rgba, sw.shadow_rgba, sw.estimated_kelvin)
+        self._layout_overlays()
+
+    def _on_sample_apply(self) -> None:
+        try:
+            self._bridge.sample_canvas_apply()
+        except FormCoreError:
+            pass
+        self._sync_ui_from_bridge()
+
+    def _on_sample_undo(self) -> None:
+        try:
+            self._bridge.sample_canvas_undo()
+        except FormCoreError:
+            pass
+        self._dismiss_sample_strip()
+        self._sync_ui_from_bridge()
+
+    def _dismiss_sample_strip(self) -> None:
+        self._sample_strip.setVisible(False)
+        self._layout_overlays()
+
+    def _begin_async_snapshot(self, mode: str) -> None:
+        if self._pending_snap_job is not None:
+            _jid, _pmode, started_at = self._pending_snap_job
+            if (time.monotonic() - started_at) < 15.0:
+                return
+            self._pending_snap_job = None
+        try:
+            job_id = self._bridge.snapshot_png_begin(768, 768, transparent_bg=True)
+            self._pending_snap_job = (job_id, mode, time.monotonic())
+            if not self._snap_timer.isActive():
+                self._snap_timer.start()
+        except FormCoreError:
+            pass
+
+    def _poll_async_snapshot(self) -> None:
+        if self._pending_snap_job is None:
+            self._snap_timer.stop()
+            return
+        job_id, mode, started_at = self._pending_snap_job
+        if (time.monotonic() - started_at) > 15.0:
+            self._pending_snap_job = None
+            self._snap_timer.stop()
+            return
+        try:
+            png_bytes = self._bridge.snapshot_png_poll(job_id)
+        except FormCoreError:
+            self._pending_snap_job = None
+            self._snap_timer.stop()
+            return
+        if png_bytes is None:
+            return
+        self._pending_snap_job = None
+        self._snap_timer.stop()
+        if mode == "paste":
+            self._finish_paste_as_ref(png_bytes)
+        elif mode == "stamp":
+            self._finish_stamp_paint_layer(png_bytes)
+        elif mode == "copy":
+            self._finish_copy_png(png_bytes)
+        elif mode == "save":
+            self._finish_save_png(png_bytes)
+
+    def _finish_paste_as_ref(self, png_bytes: bytes) -> None:
+        mime = QMimeData()
+        mime.setData("image/png", QByteArray(png_bytes))
+        app = QApplication.instance()
+        if app is not None:
+            app.clipboard().setMimeData(mime)  # type: ignore[union-attr]
+        if Krita is not None:
+            action = Krita.instance().action("paste_as_reference")
+            if action is not None:
+                action.trigger()
+
+    def _finish_copy_png(self, png_bytes: bytes) -> None:
+        mime = QMimeData()
+        mime.setData("image/png", QByteArray(png_bytes))
+        app = QApplication.instance()
+        if app is not None:
+            app.clipboard().setMimeData(mime)  # type: ignore[union-attr]
+
+    def _finish_save_png(self, png_bytes: bytes) -> None:
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save Transparent PNG", "heliodon_ref.png", "PNG Image (*.png)"
+        )
+        if path:
+            try:
+                Path(path).write_bytes(png_bytes)
+            except OSError:
+                pass
+
+    def _finish_stamp_paint_layer(self, png_bytes: bytes) -> None:
+        if Krita is None:
+            return
+        doc = Krita.instance().activeDocument()
+        if doc is None:
+            return
+        img = QImage.fromData(QByteArray(png_bytes), "PNG").convertToFormat(
+            IMAGE_FORMAT_RGBA8888
+        )
+        if img.isNull():
+            return
+        byte_len = qimage_byte_count(img)
+        if byte_len <= 0:
+            return
+        bits = img.bits()
+        bits.setsize(byte_len)
+        rgba = bytearray(bits)
+        for i in range(0, len(rgba), 4):
+            rgba[i], rgba[i + 2] = rgba[i + 2], rgba[i]
+        node = doc.createNode("Heliodon Ref", "paintlayer")
+        node.setPixelData(QByteArray(bytes(rgba)), 0, 0, img.width(), img.height())
+        doc.rootNode().addChildNode(node, None)
+        doc.refreshProjection()
+
+    # ------------------------------------------------------------------
+    # Watchers & Lifecycle
+    # ------------------------------------------------------------------
+    def _setup_watchers(self) -> None:
+        self._watcher = QFileSystemWatcher([str(self._presets_dir)], self)
+        self._watcher.directoryChanged.connect(lambda _p: self._sync_ui_from_bridge())
+
+        self._sync_timer = QTimer(self)
+        self._sync_timer.setInterval(750)
+        self._sync_timer.timeout.connect(self._poll_session_sync)
+
+    def _poll_session_sync(self) -> None:
+        try:
+            if self._bridge.session_sync_read():
+                self._sync_ui_from_bridge()
+        except FormCoreError:
+            pass
+
+    def canvasChanged(self, _canvas: object) -> None:
+        pass
+
+    def showEvent(self, ev: object) -> None:
+        super().showEvent(ev)  # type: ignore[arg-type]
+        self._viewport.start_timers()
+        self._sync_ui_from_bridge()
+
+    def hideEvent(self, ev: object) -> None:
+        self._sync_timer.stop()
+        self._snap_timer.stop()
+        self._viewport.stop_timers()
+        super().hideEvent(ev)  # type: ignore[arg-type]
+
+    def closeEvent(self, ev: object) -> None:
+        self._sync_timer.stop()
+        self._snap_timer.stop()
+        self._viewport.stop_timers()
+        super().closeEvent(ev)  # type: ignore[arg-type]
+
+    def _shutdown_bridge(self) -> None:
+        self._sync_timer.stop()
+        self._snap_timer.stop()
+        self._viewport.stop_timers()
+        self._bridge.close()

@@ -1,0 +1,19 @@
+[workspace]
+
+[package]
+name = "formcore-wasm"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "WASM/WebGPU bindings driving <canvas> inside Heliodon Windows PC Studio (Option A)."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+formcore = { path = "../formcore", default-features = false, features = ["wasm"] }
+wgpu = "31.0.1"
+bytemuck = "1.25.2"
+wasm-bindgen = "0.2.130"
+wasm-bindgen-futures = "0.4.80"
+web-sys = { version = "0.3.107", features = ["HtmlCanvasElement"] }

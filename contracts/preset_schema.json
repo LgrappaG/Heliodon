@@ -1,0 +1,63 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://heliodon.app/contracts/preset_schema.json",
+  "title": "HeliodonPresetOrBundle",
+  "description": "Locked schema for single atomic preset files (%APPDATA%\\Heliodon\\presets\\<uuid>.json) and Android SAF preset bundles.",
+  "oneOf": [
+    { "$ref": "#/$defs/presetFile" },
+    { "$ref": "#/$defs/presetBundle" }
+  ],
+  "$defs": {
+    "presetFile": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "schema_version",
+        "id",
+        "name",
+        "category",
+        "builtin",
+        "created_at_ms",
+        "updated_at_ms",
+        "source_app",
+        "asset_id",
+        "lighting",
+        "material"
+      ],
+      "properties": {
+        "schema_version": { "type": "integer", "const": 1 },
+        "id": { "type": "string", "format": "uuid" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "category": { "type": "string", "enum": ["classic", "portrait", "dramatic", "custom"] },
+        "builtin": { "type": "boolean" },
+        "created_at_ms": { "type": "integer", "minimum": 0 },
+        "updated_at_ms": { "type": "integer", "minimum": 0 },
+        "source_app": { "type": "string", "enum": ["desktop_pc", "krita_docker", "android", "builtin"] },
+        "asset_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Logical asset_id from assets/manifest.json (NEVER a raw OS path). Falls back to proc_sphere if absent."
+        },
+        "lighting": { "$ref": "./state_schema.json#/properties/lighting" },
+        "material": { "$ref": "./state_schema.json#/properties/material" },
+        "camera": { "$ref": "./state_schema.json#/properties/camera" },
+        "value_study": { "$ref": "./state_schema.json#/properties/value_study" }
+      }
+    },
+    "presetBundle": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "bundle_type", "exported_at_ms", "presets"],
+      "properties": {
+        "schema_version": { "type": "integer", "const": 1 },
+        "bundle_type": { "type": "string", "const": "heliodon_preset_bundle" },
+        "exported_at_ms": { "type": "integer", "minimum": 0 },
+        "presets": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/presetFile" }
+        }
+      }
+    }
+  }
+}

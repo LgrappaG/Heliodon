@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Single-color Gnomon Monolith 'H' silhouette for Android 13+ themed icons -->
+    <group
+        android:scaleX="0.3125"
+        android:scaleY="0.3125"
+        android:translateX="14"
+        android:translateY="14">
+        <path
+            android:fillColor="#FFFFFF"
+            android:pathData="M62,56H98V200H62V56Z" />
+        <path
+            android:fillColor="#FFFFFF"
+            android:pathData="M158,56H194V200H158V56Z" />
+        <path
+            android:fillColor="#FFFFFF"
+            android:pathData="M98,142L158,98V122L98,166V142Z" />
+        <path
+            android:fillColor="#FFFFFF"
+            android:pathData="M198,56H204V84H198V56Z" />
+    </group>
+</vector>

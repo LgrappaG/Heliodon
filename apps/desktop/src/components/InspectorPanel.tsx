@@ -1,0 +1,1747 @@
+import React, { useRef, useState } from "react";
+import {
+  hexToLinearRgb,
+  kelvinToSrgbHex,
+  linearRgbToHex,
+} from "../lib/colorUtils";
+import type {
+  Euler3,
+  HdriSource,
+  HeliodonState,
+  LightEntry,
+  LightKind,
+  MaterialPreset,
+  MeshOptimizationReport,
+  PresetFile,
+  UserModelInfo,
+  ValueMode,
+} from "../types/heliodon";
+import { ColorSwatchInput } from "./ColorSwatchInput";
+import {
+  IconChevronDown,
+  IconChevronRight,
+  IconCopy,
+  IconDownload,
+  IconEye,
+  IconEyeOff,
+  IconHdri,
+  IconPlus,
+  IconTrash,
+  IconUpload,
+} from "./Icons";
+import { ScrubSlider } from "./ScrubSlider";
+
+export type InspectorTab = "lighting" | "assets" | "material" | "rig" | "presets";
+
+export const BUILTIN_HEAD_MODELS = [
+  { id: "model1", label: "Model 01 · Sculpted Head" },
+  { id: "model2", label: "Model 02 · Planar Bust Detail" },
+  { id: "model3", label: "Model 03 · Planar Bust Basic" },
+  { id: "model4", label: "Model 04 · Portrait Bust" },
+  { id: "model5", label: "Model 05 · Sculpted Head B" },
+] as const;
+
+export const PRIMITIVE_MODELS = [
+  { id: "proc_sphere", label: "Sphere" },
+  { id: "proc_box", label: "Cube" },
+  { id: "proc_cylinder", label: "Cylinder" },
+  { id: "proc_cone", label: "Cone" },
+  { id: "proc_torus", label: "Torus" },
+  { id: "proc_cluster", label: "Study Cluster" },
+] as const;
+
+export const CLASSIC_PRESETS = [
+  { id: "classic_rembrandt", label: "Rembrandt", short: "Rem" },
+  { id: "classic_loop", label: "Loop", short: "Loop" },
+  { id: "classic_split", label: "Split", short: "Split" },
+  { id: "classic_butterfly", label: "Butterfly", short: "Butt" },
+  { id: "classic_rim_drama", label: "Rim Drama", short: "Rim" },
+] as const;
+
+const MATERIALS: ReadonlyArray<{
+  id: MaterialPreset;
+  label: string;
+  swatch: string;
+}> = [
+  { id: "matte_clay", label: "Matte Clay", swatch: "#9CA3AF" },
+  { id: "skin_sss", label: "Skin SSS", swatch: "#D69E7E" },
+  { id: "metallic", label: "Metallic", swatch: "#B8C2CE" },
+  { id: "fresnel", label: "Fresnel", swatch: "#3A748A" },
+  { id: "custom", label: "Custom", swatch: "#7C9885" },
+];
+
+const HDRIS: ReadonlyArray<{ id: HdriSource; label: string }> = [
+  { id: "softbox_dome", label: "Softbox Dome" },
+  { id: "north_light", label: "North Light" },
+  { id: "warm_rim", label: "Warm Rim" },
+  { id: "golden_sky", label: "Golden Sky" },
+];
+
+const SIMPLE_VALUE_MODES: ReadonlyArray<{ id: ValueMode; label: string }> = [
+  { id: "off", label: "Color" },
+  { id: "oklab", label: "OKLab" },
+  { id: "notan_2t", label: "2-Tone" },
+  { id: "notan_3t", label: "3-Tone" },
+];
+
+const CLAY_SWATCHES = ["#C4B9AD", "#D8C5B4", "#9FA3AB", "#B88B72", "#DFDFDA"] as const;
+const LENSES: ReadonlyArray<24 | 35 | 50 | 85 | 135> = [24, 35, 50, 85, 135];
+const LIGHT_KINDS: ReadonlyArray<LightKind> = ["key", "fill", "rim", "area", "point"];
+
+const FOLDER_TABS: ReadonlyArray<{ id: InspectorTab; label: string }> = [
+  { id: "lighting", label: "Light" },
+  { id: "assets", label: "Models" },
+  { id: "material", label: "Clay" },
+  { id: "rig", label: "Rig" },
+  { id: "presets", label: "Presets" },
+];
+
+interface InspectorPanelProps {
+  activeTab: InspectorTab;
+  state: HeliodonState;
+  selectedLightId: string;
+  presets: PresetFile[];
+  userModels: UserModelInfo[];
+  importingMesh: boolean;
+  lastMeshReport: MeshOptimizationReport | null;
+  customHdriName: string | null;
+  onTabChange: (tab: InspectorTab) => void;
+  onSelectLight: (lightId: string) => void;
+  onApplyClassic: (presetId: string) => void;
+  onUpdateLight: (lightId: string, patch: Partial<LightEntry>) => void;
+  onRemoveLight: (lightId: string) => void;
+  onSelectMaterial: (preset: MaterialPreset) => void;
+  onUpdateState: (updater: (prev: HeliodonState) => HeliodonState) => void;
+  onSelectAsset: (assetId: string) => void;
+  onDeleteUserModel: (assetId: string) => void;
+  onImportMeshFile: (file: File) => void;
+  onImportHdriFile: (file: File) => void;
+  onSavePreset: (name: string) => void;
+  onLoadPreset: (presetId: string) => void;
+  onDeletePreset: (presetId: string) => void;
+  onExportPresetsJson: () => void;
+  onImportPresetsFile: (file: File) => void;
+  onCopyPngClipboard: () => void;
+  onExportPng: () => void;
+  onSaveCameraSlot: (slotIdx: number) => void;
+  onRecallCameraSlot: (slotIdx: number) => void;
+}
+
+function friendlyLightName(light: LightEntry, index: number): string {
+  switch (light.kind) {
+    case "key":
+      return "Key Light";
+    case "fill":
+      return "Fill Bounce";
+    case "rim":
+      return "Rim Edge";
+    case "area":
+      return "Strip Area";
+    default:
+      return `Point ${index + 1}`;
+  }
+}
+
+export function resolveLightDisplayHex(light: LightEntry): string {
+  if (light.color_mode === "rgb") {
+    return linearRgbToHex(light.tint_rgb);
+  }
+  return kelvinToSrgbHex(light.kelvin);
+}
+
+export const InspectorPanel: React.FC<InspectorPanelProps> = ({
+  activeTab,
+  state,
+  selectedLightId,
+  presets,
+  userModels,
+  importingMesh,
+  lastMeshReport,
+  customHdriName,
+  onTabChange,
+  onSelectLight,
+  onApplyClassic,
+  onUpdateLight,
+  onRemoveLight,
+  onSelectMaterial,
+  onUpdateState,
+  onSelectAsset,
+  onDeleteUserModel,
+  onImportMeshFile,
+  onImportHdriFile,
+  onSavePreset,
+  onLoadPreset,
+  onDeletePreset,
+  onExportPresetsJson,
+  onImportPresetsFile,
+  onCopyPngClipboard,
+  onExportPng,
+  onSaveCameraSlot,
+  onRecallCameraSlot,
+}) => {
+  const [presetName, setPresetName] = useState("Portrait Study");
+  const [materialAccordionOpen, setMaterialAccordionOpen] = useState(false);
+  const [rigAccordionOpen, setRigAccordionOpen] = useState(false);
+
+  const meshInputRef = useRef<HTMLInputElement | null>(null);
+  const hdriInputRef = useRef<HTMLInputElement | null>(null);
+  const presetInputRef = useRef<HTMLInputElement | null>(null);
+
+  const isSimple = state.ui.mode === "simple";
+  const keyLight = state.lighting.lights[0];
+  const selectedLight =
+    state.lighting.lights.find((l) => l.id === selectedLightId) ?? keyLight;
+  const atCap = state.lighting.lights.length >= 4;
+
+  const updateHeadPose = (patch: Partial<Euler3>) =>
+    onUpdateState((s) => ({
+      ...s,
+      asset: {
+        ...s.asset,
+        rig_pose_deg: {
+          ...s.asset.rig_pose_deg,
+          head: { ...s.asset.rig_pose_deg.head, ...patch },
+        },
+      },
+    }));
+
+  const updateTurntable = (patch: Partial<Euler3>) =>
+    onUpdateState((s) => ({
+      ...s,
+      asset: {
+        ...s.asset,
+        turntable_deg: { ...s.asset.turntable_deg, ...patch },
+      },
+    }));
+
+  const switchLightColorMode = (light: LightEntry, mode: "kelvin" | "rgb") => {
+    if (mode === "rgb") {
+      const isNeutralTint =
+        Math.abs(light.tint_rgb[0] - 1) < 1e-3 &&
+        Math.abs(light.tint_rgb[1] - 1) < 1e-3 &&
+        Math.abs(light.tint_rgb[2] - 1) < 1e-3;
+      const seeded = isNeutralTint
+        ? hexToLinearRgb(kelvinToSrgbHex(light.kelvin))
+        : light.tint_rgb;
+      onUpdateLight(light.id, { color_mode: "rgb", tint_rgb: seeded });
+    } else {
+      onUpdateLight(light.id, { color_mode: "kelvin", tint_rgb: [1, 1, 1] });
+    }
+  };
+
+  const renderLightColorControls = (light: LightEntry) => {
+    const colorMode = light.color_mode ?? "kelvin";
+    const swatchHex = resolveLightDisplayHex(light);
+    return (
+      <div className="light-color-block">
+        <div className="section-row-between">
+          <span className="control-label">Light Color</span>
+          <div className="seg-group" role="group" aria-label="Light Color Mode">
+            <button
+              type="button"
+              className={`seg-btn ${colorMode === "kelvin" ? "is-active" : ""}`}
+              onClick={() => switchLightColorMode(light, "kelvin")}
+            >
+              Kelvin
+            </button>
+            <button
+              type="button"
+              className={`seg-btn ${colorMode === "rgb" ? "is-active" : ""}`}
+              onClick={() => switchLightColorMode(light, "rgb")}
+            >
+              RGB
+            </button>
+          </div>
+        </div>
+
+        <div className="row-inline">
+          <ColorSwatchInput
+            value={swatchHex}
+            ariaLabel="Light Color Swatch"
+            onChange={(hex) =>
+              onUpdateLight(light.id, {
+                color_mode: "rgb",
+                tint_rgb: hexToLinearRgb(hex),
+              })
+            }
+          />
+          {colorMode === "kelvin" ? (
+            <span className="helper-tag tnum">{Math.round(light.kelvin)}K</span>
+          ) : (
+            <button
+              type="button"
+              className="btn-secondary btn-xs"
+              onClick={() => switchLightColorMode(light, "kelvin")}
+            >
+              Use Kelvin
+            </button>
+          )}
+        </div>
+
+        {colorMode === "kelvin" && (
+          <ScrubSlider
+            label="Temperature"
+            value={light.kelvin}
+            min={1800}
+            max={12000}
+            step={50}
+            unit="K"
+            highlight
+            onChange={(v) =>
+              onUpdateLight(light.id, {
+                color_mode: "kelvin",
+                kelvin: Math.round(v),
+                tint_rgb: [1, 1, 1],
+              })
+            }
+          />
+        )}
+      </div>
+    );
+  };
+
+  return (
+    <aside className="inspector-panel" aria-label="Studio Inspector">
+      <input
+        ref={meshInputRef}
+        type="file"
+        accept=".glb,.gltf,.obj,.fbx"
+        className="sr-only"
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          if (f) onImportMeshFile(f);
+          e.target.value = "";
+        }}
+      />
+      <input
+        ref={hdriInputRef}
+        type="file"
+        accept=".hdr"
+        className="sr-only"
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          if (f) onImportHdriFile(f);
+          e.target.value = "";
+        }}
+      />
+      <input
+        ref={presetInputRef}
+        type="file"
+        accept=".json"
+        className="sr-only"
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          if (f) onImportPresetsFile(f);
+          e.target.value = "";
+        }}
+      />
+
+      {isSimple ? (
+        <>
+          <div className="inspector-simple-head">
+            <h1 className="inspector-heading">Studio</h1>
+            <button
+              type="button"
+              className="btn-secondary btn-xs"
+              onClick={() =>
+                onUpdateState((s) => ({ ...s, ui: { ...s.ui, mode: "advanced" } }))
+              }
+            >
+              Advanced
+            </button>
+          </div>
+
+          <div className="inspector-scroll">
+            <section className="inspector-section">
+              <div className="section-row-between">
+                <h2 className="section-label">Subject</h2>
+                <button
+                  type="button"
+                  className="btn-secondary btn-xs"
+                  disabled={importingMesh}
+                  onClick={() => meshInputRef.current?.click()}
+                >
+                  <IconUpload size={12} />
+                  <span>{importingMesh ? "Optimizing..." : "Import"}</span>
+                </button>
+              </div>
+              <div className="row-inline">
+                <select
+                  aria-label="Study Model"
+                  className="studio-select"
+                  style={{ flex: 1, minWidth: 0 }}
+                  value={state.asset.asset_id}
+                  onChange={(e) => onSelectAsset(e.target.value)}
+                >
+                  <optgroup label="Study Heads &amp; Busts">
+                    {BUILTIN_HEAD_MODELS.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.label}
+                      </option>
+                    ))}
+                  </optgroup>
+                  <optgroup label="Geometric Primitives">
+                    {PRIMITIVE_MODELS.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.label}
+                      </option>
+                    ))}
+                  </optgroup>
+                  {userModels.length > 0 && (
+                    <optgroup label="Imported Models">
+                      {userModels.map((m) => (
+                        <option key={m.assetId} value={m.assetId}>
+                          {m.filename}
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
+                </select>
+                {userModels.some((m) => m.assetId === state.asset.asset_id) && (
+                  <button
+                    type="button"
+                    className="mini-toggle"
+                    title="Delete imported model"
+                    aria-label="Delete imported model"
+                    onClick={() => onDeleteUserModel(state.asset.asset_id)}
+                  >
+                    <IconTrash size={12} />
+                  </button>
+                )}
+              </div>
+              {lastMeshReport && (
+                <div className="mesh-report-line tnum">
+                  {lastMeshReport.was_decimated
+                    ? `Optimized ${lastMeshReport.original_tris.toLocaleString()} -> ${lastMeshReport.final_tris.toLocaleString()} tris`
+                    : `Loaded ${lastMeshReport.final_tris.toLocaleString()} tris`}
+                </div>
+              )}
+            </section>
+
+            <section className="inspector-section">
+              <h2 className="section-label">Lighting Presets</h2>
+              <div className="option-grid">
+                {CLASSIC_PRESETS.map((p) => (
+                  <button
+                    key={p.id}
+                    type="button"
+                    className={`option-btn ${
+                      state.lighting.active_preset_id === p.id ? "is-active" : ""
+                    }`}
+                    onClick={() => onApplyClassic(p.id)}
+                  >
+                    {p.label}
+                  </button>
+                ))}
+              </div>
+            </section>
+
+            <section className="inspector-section">
+              <h2 className="section-label">Key Light</h2>
+              {renderLightColorControls(keyLight)}
+              <ScrubSlider
+                label="Intensity"
+                value={Math.round(keyLight.intensity * 50)}
+                min={0}
+                max={300}
+                step={5}
+                unit="%"
+                onChange={(pct) =>
+                  onUpdateLight(keyLight.id, { intensity: pct / 50 })
+                }
+              />
+              <ScrubSlider
+                label="Azimuth"
+                value={keyLight.azimuth_deg}
+                min={-180}
+                max={180}
+                step={1}
+                unit="°"
+                highlight
+                onChange={(v) => onUpdateLight(keyLight.id, { azimuth_deg: v })}
+              />
+              <ScrubSlider
+                label="Elevation"
+                value={keyLight.elevation_deg}
+                min={-90}
+                max={90}
+                step={1}
+                unit="°"
+                onChange={(v) => onUpdateLight(keyLight.id, { elevation_deg: v })}
+              />
+              <label className="checkbox-row">
+                <input
+                  type="checkbox"
+                  checked={!state.ui.gizmos_auto_hide}
+                  onChange={(e) =>
+                    onUpdateState((s) => ({
+                      ...s,
+                      ui: { ...s.ui, gizmos_auto_hide: !e.target.checked },
+                    }))
+                  }
+                />
+                <span>Keep Gizmos Always Visible</span>
+              </label>
+            </section>
+
+            <section className="inspector-section">
+              <div className="section-row-between">
+                <h2 className="section-label">Clay &amp; Value</h2>
+                <button
+                  type="button"
+                  className={`mini-toggle ${state.material.planar_shading ? "is-active" : ""}`}
+                  aria-pressed={state.material.planar_shading}
+                  onClick={() =>
+                    onUpdateState((s) => ({
+                      ...s,
+                      material: { ...s.material, planar_shading: !s.material.planar_shading },
+                    }))
+                  }
+                >
+                  Planar
+                </button>
+              </div>
+              <div className="option-grid">
+                {MATERIALS.map((m) => (
+                  <button
+                    key={m.id}
+                    type="button"
+                    className={`option-btn has-swatch ${
+                      state.material.preset === m.id ? "is-active" : ""
+                    }`}
+                    onClick={() => onSelectMaterial(m.id)}
+                  >
+                    <span
+                      className="option-swatch"
+                      style={{ backgroundColor: m.swatch }}
+                      aria-hidden="true"
+                    />
+                    <span>{m.label}</span>
+                  </button>
+                ))}
+              </div>
+              <div className="row-inline">
+                <ColorSwatchInput
+                  value={state.material.albedo_srgb}
+                  ariaLabel="Material Albedo Color"
+                  onChange={(hex) =>
+                    onUpdateState((s) => ({
+                      ...s,
+                      material: { ...s.material, preset: "custom", albedo_srgb: hex },
+                    }))
+                  }
+                />
+                {CLAY_SWATCHES.map((hex) => (
+                  <button
+                    key={hex}
+                    type="button"
+                    className={`swatch-btn ${
+                      state.material.albedo_srgb.toUpperCase() === hex ? "is-active" : ""
+                    }`}
+                    style={{ backgroundColor: hex }}
+                    aria-label={`Use swatch ${hex}`}
+                    onClick={() =>
+                      onUpdateState((s) => ({
+                        ...s,
+                        material: { ...s.material, albedo_srgb: hex },
+                      }))
+                    }
+                  />
+                ))}
+              </div>
+              <div className="seg-group full-width" role="group" aria-label="Quick Value Study">
+                {SIMPLE_VALUE_MODES.map((vm) => (
+                  <button
+                    key={vm.id}
+                    type="button"
+                    className={`seg-btn ${
+                      state.value_study.value_mode === vm.id ? "is-active" : ""
+                    }`}
+                    onClick={() =>
+                      onUpdateState((s) => ({
+                        ...s,
+                        value_study: { ...s.value_study, value_mode: vm.id },
+                      }))
+                    }
+                  >
+                    {vm.label}
+                  </button>
+                ))}
+              </div>
+            </section>
+          </div>
+        </>
+      ) : (
+        <div className="folder-deck inspector-deck">
+          <div className="folder-tablist inspector-tablist" role="tablist" aria-label="Studio Sections">
+            {FOLDER_TABS.map((t) => (
+              <button
+                key={t.id}
+                type="button"
+                role="tab"
+                aria-selected={activeTab === t.id}
+                className="folder-tab"
+                onClick={() => onTabChange(t.id)}
+              >
+                {t.label}
+              </button>
+            ))}
+          </div>
+
+          <div className="folder-body inspector-scroll">
+            {activeTab === "lighting" && (
+              <>
+                <section className="inspector-section">
+                  <div className="option-grid">
+                    {CLASSIC_PRESETS.map((p) => (
+                      <button
+                        key={p.id}
+                        type="button"
+                        className={`option-btn ${
+                          state.lighting.active_preset_id === p.id ? "is-active" : ""
+                        }`}
+                        onClick={() => onApplyClassic(p.id)}
+                      >
+                        {p.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="light-list" role="listbox" aria-label="Multi-Light Rig">
+                    {state.lighting.lights.map((light, idx) => {
+                      const selected = light.id === selectedLight.id;
+                      const pct = Math.round(light.intensity * 50);
+                      const orbColor = resolveLightDisplayHex(light);
+                      return (
+                        <div
+                          key={light.id}
+                          role="option"
+                          aria-selected={selected}
+                          tabIndex={0}
+                          className={`light-row ${selected ? "is-selected" : ""} ${
+                            light.muted ? "is-muted-row" : ""
+                          }`}
+                          onClick={() => onSelectLight(light.id)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" || e.key === " ") {
+                              e.preventDefault();
+                              onSelectLight(light.id);
+                            }
+                          }}
+                        >
+                          <span
+                            className="light-color-chip"
+                            style={{ backgroundColor: orbColor }}
+                            aria-hidden="true"
+                          />
+                          <span className="light-kind-tag">{light.kind.toUpperCase()}</span>
+                          <span className="light-name">{friendlyLightName(light, idx)}</span>
+                          <span className="light-pct tnum">{pct}%</span>
+                          <div className="light-actions" onClick={(e) => e.stopPropagation()}>
+                            <button
+                              type="button"
+                              className={`mini-toggle ${light.solo ? "is-active" : ""}`}
+                              title="Solo this light"
+                              onClick={() => onUpdateLight(light.id, { solo: !light.solo })}
+                            >
+                              S
+                            </button>
+                            <button
+                              type="button"
+                              className={`mini-toggle ${light.muted ? "is-muted" : ""}`}
+                              title={light.muted ? "Unmute light" : "Mute light"}
+                              aria-label={light.muted ? "Unmute light" : "Mute light"}
+                              onClick={() => onUpdateLight(light.id, { muted: !light.muted })}
+                            >
+                              {light.muted ? <IconEyeOff size={12} /> : <IconEye size={12} />}
+                            </button>
+                            {idx > 0 && (
+                              <button
+                                type="button"
+                                className="mini-toggle"
+                                title="Remove light"
+                                aria-label="Remove light"
+                                onClick={() => onRemoveLight(light.id)}
+                              >
+                                <IconTrash size={11} />
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  {!atCap && (
+                    <button
+                      type="button"
+                      className="secondary-btn full-width"
+                      onClick={() =>
+                        onUpdateState((s) => {
+                          const nextIdx = s.lighting.lights.length;
+                          const kind: LightKind =
+                            nextIdx === 1 ? "fill" : nextIdx === 2 ? "rim" : "area";
+                          const newId = `${kind}_${Date.now() % 10000}`;
+                          const nextLight: LightEntry = {
+                            id: newId,
+                            kind,
+                            azimuth_deg: kind === "rim" ? -140 : kind === "fill" ? -55 : 110,
+                            elevation_deg: kind === "rim" ? 28 : 18,
+                            distance: 2.5,
+                            intensity: kind === "rim" ? 1.7 : 0.7,
+                            color_mode: "kelvin",
+                            kelvin: kind === "rim" ? 6500 : 5600,
+                            tint_rgb: [1, 1, 1],
+                            area_size: [1.2, 1.2],
+                            enabled: true,
+                            muted: false,
+                            solo: false,
+                            casts_shadow: false,
+                          };
+                          onSelectLight(newId);
+                          return {
+                            ...s,
+                            lighting: {
+                              ...s.lighting,
+                              lights: [...s.lighting.lights, nextLight],
+                            },
+                          };
+                        })
+                      }
+                    >
+                      <IconPlus size={13} />
+                      <span>Add Light ({state.lighting.lights.length}/4)</span>
+                    </button>
+                  )}
+                </section>
+
+                <section className="inspector-section">
+                  <div className="section-row-between">
+                    <h2 className="section-label">Selected Light</h2>
+                    <select
+                      aria-label="Selected Light Type"
+                      className="compact-select"
+                      value={selectedLight.kind}
+                      onChange={(e) =>
+                        onUpdateLight(selectedLight.id, { kind: e.target.value as LightKind })
+                      }
+                    >
+                      {LIGHT_KINDS.map((k) => (
+                        <option key={k} value={k}>
+                          {k.toUpperCase()}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  {renderLightColorControls(selectedLight)}
+                  <ScrubSlider
+                    label="Intensity"
+                    value={Math.round(selectedLight.intensity * 50)}
+                    min={0}
+                    max={300}
+                    step={5}
+                    unit="%"
+                    onChange={(pct) =>
+                      onUpdateLight(selectedLight.id, { intensity: pct / 50 })
+                    }
+                  />
+                  <ScrubSlider
+                    label="Softness"
+                    value={Math.round((selectedLight.area_size[0] / 3) * 100)}
+                    min={5}
+                    max={100}
+                    step={1}
+                    unit="%"
+                    onChange={(pct) => {
+                      const sz = (pct / 100) * 3;
+                      onUpdateLight(selectedLight.id, { area_size: [sz, sz] });
+                    }}
+                  />
+                  <ScrubSlider
+                    label="Azimuth"
+                    value={selectedLight.azimuth_deg}
+                    min={-180}
+                    max={180}
+                    step={1}
+                    unit="°"
+                    onChange={(v) =>
+                      onUpdateLight(selectedLight.id, { azimuth_deg: v })
+                    }
+                  />
+                  <ScrubSlider
+                    label="Elevation"
+                    value={selectedLight.elevation_deg}
+                    min={-90}
+                    max={90}
+                    step={1}
+                    unit="°"
+                    onChange={(v) =>
+                      onUpdateLight(selectedLight.id, { elevation_deg: v })
+                    }
+                  />
+                  <label className="checkbox-row">
+                    <input
+                      type="checkbox"
+                      checked={!state.ui.gizmos_auto_hide}
+                      onChange={(e) =>
+                        onUpdateState((s) => ({
+                          ...s,
+                          ui: { ...s.ui, gizmos_auto_hide: !e.target.checked },
+                        }))
+                      }
+                    />
+                    <span>Keep Light Gizmos Always Visible</span>
+                  </label>
+                  <label className="checkbox-row">
+                    <input
+                      type="checkbox"
+                      checked={state.ui.gizmos_visible}
+                      onChange={(e) =>
+                        onUpdateState((s) => ({
+                          ...s,
+                          ui: { ...s.ui, gizmos_visible: e.target.checked },
+                        }))
+                      }
+                    />
+                    <span>Show Light Gizmos on Viewport</span>
+                  </label>
+                </section>
+
+                <section className="inspector-section">
+                  <div className="section-row-between">
+                    <h2 className="section-label">Hemisphere Bounce</h2>
+                    <button
+                      type="button"
+                      className={`mini-toggle ${
+                        state.lighting.hemisphere.enabled ? "is-active" : ""
+                      }`}
+                      aria-pressed={state.lighting.hemisphere.enabled}
+                      onClick={() =>
+                        onUpdateState((s) => ({
+                          ...s,
+                          lighting: {
+                            ...s.lighting,
+                            hemisphere: {
+                              ...s.lighting.hemisphere,
+                              enabled: !s.lighting.hemisphere.enabled,
+                            },
+                          },
+                        }))
+                      }
+                    >
+                      {state.lighting.hemisphere.enabled ? "On" : "Off"}
+                    </button>
+                  </div>
+                  <div className="hemisphere-grid">
+                    <div className="color-field">
+                      <span className="control-label">Sky</span>
+                      <ColorSwatchInput
+                        value={state.lighting.hemisphere.sky_hex}
+                        ariaLabel="Hemisphere Sky Bounce Color"
+                        onChange={(hex) =>
+                          onUpdateState((s) => ({
+                            ...s,
+                            lighting: {
+                              ...s.lighting,
+                              hemisphere: { ...s.lighting.hemisphere, sky_hex: hex },
+                            },
+                          }))
+                        }
+                      />
+                    </div>
+                    <div className="color-field">
+                      <span className="control-label">Ground</span>
+                      <ColorSwatchInput
+                        value={state.lighting.hemisphere.ground_hex}
+                        ariaLabel="Hemisphere Ground Bounce Color"
+                        onChange={(hex) =>
+                          onUpdateState((s) => ({
+                            ...s,
+                            lighting: {
+                              ...s.lighting,
+                              hemisphere: { ...s.lighting.hemisphere, ground_hex: hex },
+                            },
+                          }))
+                        }
+                      />
+                    </div>
+                  </div>
+                  <ScrubSlider
+                    label="Bounce Intensity"
+                    value={state.lighting.hemisphere.intensity}
+                    min={0}
+                    max={3}
+                    step={0.05}
+                    decimals={2}
+                    onChange={(v) =>
+                      onUpdateState((s) => ({
+                        ...s,
+                        lighting: {
+                          ...s.lighting,
+                          hemisphere: { ...s.lighting.hemisphere, intensity: v },
+                        },
+                      }))
+                    }
+                  />
+                </section>
+
+                <section className="inspector-section">
+                  <div className="section-row-between">
+                    <h2 className="section-label">Shadow Blocker &amp; Study</h2>
+                    <button
+                      type="button"
+                      className={`mini-toggle ${
+                        state.lighting.shadow_blocker.enabled ? "is-active" : ""
+                      }`}
+                      aria-pressed={state.lighting.shadow_blocker.enabled}
+                      onClick={() =>
+                        onUpdateState((s) => ({
+                          ...s,
+                          lighting: {
+                            ...s.lighting,
+                            shadow_blocker: {
+                              ...s.lighting.shadow_blocker,
+                              enabled: !s.lighting.shadow_blocker.enabled,
+                            },
+                          },
+                        }))
+                      }
+                    >
+                      {state.lighting.shadow_blocker.enabled ? "On" : "Off"}
+                    </button>
+                  </div>
+                  {state.lighting.shadow_blocker.enabled && (
+                    <>
+                      <ScrubSlider
+                        label="Blocker Azimuth"
+                        value={state.lighting.shadow_blocker.azimuth_deg}
+                        min={-180}
+                        max={180}
+                        step={1}
+                        unit="°"
+                        onChange={(v) =>
+                          onUpdateState((s) => ({
+                            ...s,
+                            lighting: {
+                              ...s.lighting,
+                              shadow_blocker: { ...s.lighting.shadow_blocker, azimuth_deg: v },
+                            },
+                          }))
+                        }
+                      />
+                      <ScrubSlider
+                        label="Blocker Elevation"
+                        value={state.lighting.shadow_blocker.elevation_deg}
+                        min={-90}
+                        max={90}
+                        step={1}
+                        unit="°"
+                        onChange={(v) =>
+                          onUpdateState((s) => ({
+                            ...s,
+                            lighting: {
+                              ...s.lighting,
+                              shadow_blocker: { ...s.lighting.shadow_blocker, elevation_deg: v },
+                            },
+                          }))
+                        }
+                      />
+                      <ScrubSlider
+                        label="Blocker Size"
+                        value={state.lighting.shadow_blocker.size}
+                        min={0.1}
+                        max={3}
+                        step={0.05}
+                        decimals={2}
+                        onChange={(v) =>
+                          onUpdateState((s) => ({
+                            ...s,
+                            lighting: {
+                              ...s.lighting,
+                              shadow_blocker: { ...s.lighting.shadow_blocker, size: v },
+                            },
+                          }))
+                        }
+                      />
+                    </>
+                  )}
+                  <ScrubSlider
+                    label="HDRI Rotation"
+                    value={state.lighting.hdri.rotation_deg}
+                    min={0}
+                    max={360}
+                    step={1}
+                    unit="°"
+                    onChange={(v) =>
+                      onUpdateState((s) => ({
+                        ...s,
+                        lighting: {
+                          ...s.lighting,
+                          hdri: { ...s.lighting.hdri, rotation_deg: v },
+                        },
+                      }))
+                    }
+                  />
+                  <ScrubSlider
+                    label="Notan Threshold Bias"
+                    value={state.value_study.notan_threshold_bias}
+                    min={-0.5}
+                    max={0.5}
+                    step={0.01}
+                    decimals={2}
+                    onChange={(v) =>
+                      onUpdateState((s) => ({
+                        ...s,
+                        value_study: { ...s.value_study, notan_threshold_bias: v },
+                      }))
+                    }
+                  />
+                  <div className="color-field">
+                    <span className="control-label">Terminator Line</span>
+                    <ColorSwatchInput
+                      value={state.value_study.terminator_color_hex}
+                      ariaLabel="Terminator Overlay Color"
+                      onChange={(hex) =>
+                        onUpdateState((s) => ({
+                          ...s,
+                          value_study: { ...s.value_study, terminator_color_hex: hex },
+                        }))
+                      }
+                    />
+                  </div>
+                </section>
+
+                <section className="inspector-section">
+                  <h2 className="section-label">Studio HDRIs</h2>
+                  <div className="option-grid">
+                    {HDRIS.map((h) => (
+                      <button
+                        key={h.id}
+                        type="button"
+                        className={`option-btn ${
+                          state.lighting.hdri.source === h.id ? "is-active" : ""
+                        }`}
+                        onClick={() =>
+                          onUpdateState((s) => ({
+                            ...s,
+                            lighting: {
+                              ...s.lighting,
+                              hdri: { ...s.lighting.hdri, source: h.id },
+                            },
+                          }))
+                        }
+                      >
+                        <IconHdri size={12} />
+                        <span>{h.label}</span>
+                      </button>
+                    ))}
+                    <button
+                      type="button"
+                      className={`option-btn ${
+                        state.lighting.hdri.source === "custom" ? "is-active" : ""
+                      }`}
+                      onClick={() => hdriInputRef.current?.click()}
+                    >
+                      <IconUpload size={12} />
+                      <span>{customHdriName ?? "Import .hdr"}</span>
+                    </button>
+                  </div>
+                </section>
+
+                <div className="accordion-group">
+                  <button
+                    type="button"
+                    className="accordion-trigger"
+                    aria-expanded={materialAccordionOpen}
+                    onClick={() => setMaterialAccordionOpen((v) => !v)}
+                  >
+                    <span className="accordion-left">
+                      {materialAccordionOpen ? (
+                        <IconChevronDown size={13} />
+                      ) : (
+                        <IconChevronRight size={13} />
+                      )}
+                      <span>Quick Clay &amp; Planar</span>
+                    </span>
+                    <span className="accordion-meta">
+                      {MATERIALS.find((m) => m.id === state.material.preset)?.label}
+                    </span>
+                  </button>
+                  {materialAccordionOpen && (
+                    <div className="accordion-body">
+                      <label className="checkbox-row">
+                        <input
+                          type="checkbox"
+                          checked={state.material.planar_shading}
+                          onChange={(e) =>
+                            onUpdateState((s) => ({
+                              ...s,
+                              material: { ...s.material, planar_shading: e.target.checked },
+                            }))
+                          }
+                        />
+                        <span>Instant Planar Shading</span>
+                      </label>
+                      <ScrubSlider
+                        label="Roughness"
+                        value={state.material.roughness}
+                        min={0.04}
+                        max={1}
+                        step={0.02}
+                        decimals={2}
+                        onChange={(v) =>
+                          onUpdateState((s) => ({
+                            ...s,
+                            material: { ...s.material, roughness: v },
+                          }))
+                        }
+                      />
+                    </div>
+                  )}
+
+                  <button
+                    type="button"
+                    className="accordion-trigger"
+                    aria-expanded={rigAccordionOpen}
+                    onClick={() => setRigAccordionOpen((v) => !v)}
+                  >
+                    <span className="accordion-left">
+                      {rigAccordionOpen ? (
+                        <IconChevronDown size={13} />
+                      ) : (
+                        <IconChevronRight size={13} />
+                      )}
+                      <span>Head Rig Quick Trim</span>
+                    </span>
+                    <span className="accordion-meta tnum">{state.camera.focal_length_mm}mm</span>
+                  </button>
+                  {rigAccordionOpen && (
+                    <div className="accordion-body">
+                      <ScrubSlider
+                        label="Head Yaw"
+                        value={state.asset.rig_pose_deg.head.yaw}
+                        min={-65}
+                        max={65}
+                        step={1}
+                        unit="°"
+                        onChange={(v) => updateHeadPose({ yaw: v })}
+                      />
+                      <ScrubSlider
+                        label="Head Pitch"
+                        value={state.asset.rig_pose_deg.head.pitch}
+                        min={-45}
+                        max={45}
+                        step={1}
+                        unit="°"
+                        onChange={(v) => updateHeadPose({ pitch: v })}
+                      />
+                    </div>
+                  )}
+                </div>
+              </>
+            )}
+
+            {activeTab === "assets" && (
+              <>
+                <section className="inspector-section">
+                  <div className="section-row-between">
+                    <h2 className="section-label">Heads &amp; Busts (5)</h2>
+                    <button
+                      type="button"
+                      className={`mini-toggle ${
+                        state.asset.ground_plane_enabled ? "is-active" : ""
+                      }`}
+                      aria-pressed={state.asset.ground_plane_enabled}
+                      onClick={() =>
+                        onUpdateState((s) => ({
+                          ...s,
+                          asset: {
+                            ...s.asset,
+                            ground_plane_enabled: !s.asset.ground_plane_enabled,
+                          },
+                        }))
+                      }
+                    >
+                      Ground
+                    </button>
+                  </div>
+                  <div className="model-stack">
+                    {BUILTIN_HEAD_MODELS.map((m) => (
+                      <button
+                        key={m.id}
+                        type="button"
+                        className={`model-row-btn ${
+                          state.asset.asset_id === m.id ? "is-active" : ""
+                        }`}
+                        onClick={() => onSelectAsset(m.id)}
+                      >
+                        <span>{m.label}</span>
+                      </button>
+                    ))}
+                  </div>
+                </section>
+
+                <section className="inspector-section">
+                  <h2 className="section-label">Primitives (6)</h2>
+                  <div className="option-grid">
+                    {PRIMITIVE_MODELS.map((a) => (
+                      <button
+                        key={a.id}
+                        type="button"
+                        className={`option-btn ${
+                          state.asset.asset_id === a.id ? "is-active" : ""
+                        }`}
+                        onClick={() => onSelectAsset(a.id)}
+                      >
+                        {a.label}
+                      </button>
+                    ))}
+                  </div>
+                </section>
+
+                <section className="inspector-section">
+                  <h2 className="section-label">Import &amp; Auto-Optimize</h2>
+                  <button
+                    type="button"
+                    className="primary-btn full-width"
+                    disabled={importingMesh}
+                    onClick={() => meshInputRef.current?.click()}
+                  >
+                    <IconUpload size={14} />
+                    <span>
+                      {importingMesh
+                        ? "Optimizing & Building Tangents..."
+                        : "Import .glb / .obj / .fbx"}
+                    </span>
+                  </button>
+                  {lastMeshReport && (
+                    <div className="mesh-report-box tnum">
+                      {lastMeshReport.was_decimated
+                        ? `Auto-optimized: ${lastMeshReport.original_tris.toLocaleString()} -> ${lastMeshReport.final_tris.toLocaleString()} tris`
+                        : `Mesh ready: ${lastMeshReport.final_tris.toLocaleString()} tris`}
+                    </div>
+                  )}
+                  <p className="helper-copy">
+                    Drop any .glb, .obj, or .fbx onto the canvas. High-poly scans are welded and simplified automatically in Settings → Models.
+                  </p>
+
+                  {userModels.length > 0 && (
+                    <div className="user-models-list">
+                      {userModels.map((model) => (
+                        <div
+                          key={model.assetId}
+                          className={`user-model-row ${
+                            state.asset.asset_id === model.assetId ? "is-active" : ""
+                          }`}
+                        >
+                          <button
+                            type="button"
+                            className="link-btn"
+                            onClick={() => onSelectAsset(model.assetId)}
+                          >
+                            {model.filename}
+                          </button>
+                          <button
+                            type="button"
+                            className="mini-toggle"
+                            title="Delete imported model"
+                            aria-label={`Delete ${model.filename}`}
+                            onClick={() => onDeleteUserModel(model.assetId)}
+                          >
+                            <IconTrash size={12} />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </section>
+
+                <section className="inspector-section">
+                  <h2 className="section-label">Model Turntable</h2>
+                  <ScrubSlider
+                    label="Turntable Yaw"
+                    value={state.asset.turntable_deg.yaw}
+                    min={-180}
+                    max={180}
+                    step={1}
+                    unit="°"
+                    onChange={(v) => updateTurntable({ yaw: v })}
+                  />
+                  <ScrubSlider
+                    label="Turntable Pitch"
+                    value={state.asset.turntable_deg.pitch}
+                    min={-90}
+                    max={90}
+                    step={1}
+                    unit="°"
+                    onChange={(v) => updateTurntable({ pitch: v })}
+                  />
+                  <ScrubSlider
+                    label="Turntable Roll"
+                    value={state.asset.turntable_deg.roll}
+                    min={-180}
+                    max={180}
+                    step={1}
+                    unit="°"
+                    onChange={(v) => updateTurntable({ roll: v })}
+                  />
+                </section>
+              </>
+            )}
+
+            {activeTab === "material" && (
+              <>
+                <section className="inspector-section">
+                  <div className="section-row-between">
+                    <h2 className="section-label">Surface Shader</h2>
+                    <button
+                      type="button"
+                      className={`mini-toggle ${state.material.planar_shading ? "is-active" : ""}`}
+                      aria-pressed={state.material.planar_shading}
+                      onClick={() =>
+                        onUpdateState((s) => ({
+                          ...s,
+                          material: { ...s.material, planar_shading: !s.material.planar_shading },
+                        }))
+                      }
+                    >
+                      Planar
+                    </button>
+                  </div>
+                  <div className="option-grid">
+                    {MATERIALS.map((m) => (
+                      <button
+                        key={m.id}
+                        type="button"
+                        className={`option-btn has-swatch ${
+                          state.material.preset === m.id ? "is-active" : ""
+                        }`}
+                        onClick={() => onSelectMaterial(m.id)}
+                      >
+                        <span
+                          className="option-swatch"
+                          style={{ backgroundColor: m.swatch }}
+                          aria-hidden="true"
+                        />
+                        <span>{m.label}</span>
+                      </button>
+                    ))}
+                  </div>
+                </section>
+
+                <section className="inspector-section">
+                  <h2 className="section-label">Albedo &amp; Subsurface</h2>
+                  <div className="row-inline">
+                    <ColorSwatchInput
+                      value={state.material.albedo_srgb}
+                      ariaLabel="Material Albedo Color"
+                      onChange={(hex) =>
+                        onUpdateState((s) => ({
+                          ...s,
+                          material: { ...s.material, albedo_srgb: hex },
+                        }))
+                      }
+                    />
+                    {CLAY_SWATCHES.map((hex) => (
+                      <button
+                        key={hex}
+                        type="button"
+                        className={`swatch-btn ${
+                          state.material.albedo_srgb.toUpperCase() === hex ? "is-active" : ""
+                        }`}
+                        style={{ backgroundColor: hex }}
+                        aria-label={`Use swatch ${hex}`}
+                        onClick={() =>
+                          onUpdateState((s) => ({
+                            ...s,
+                            material: { ...s.material, albedo_srgb: hex },
+                          }))
+                        }
+                      />
+                    ))}
+                  </div>
+                  <div className="color-field">
+                    <span className="control-label">SSS Scatter Tint</span>
+                    <ColorSwatchInput
+                      value={state.material.sss_scatter_hex}
+                      ariaLabel="Skin SSS Scatter Tint"
+                      onChange={(hex) =>
+                        onUpdateState((s) => ({
+                          ...s,
+                          material: { ...s.material, sss_scatter_hex: hex },
+                        }))
+                      }
+                    />
+                  </div>
+                </section>
+
+                <section className="inspector-section">
+                  <h2 className="section-label">PBR &amp; Skin Parameters</h2>
+                  <ScrubSlider
+                    label="Roughness"
+                    value={state.material.roughness}
+                    min={0.04}
+                    max={1}
+                    step={0.02}
+                    decimals={2}
+                    onChange={(v) =>
+                      onUpdateState((s) => ({
+                        ...s,
+                        material: { ...s.material, roughness: v },
+                      }))
+                    }
+                  />
+                  <ScrubSlider
+                    label="Metallic"
+                    value={state.material.metallic}
+                    min={0}
+                    max={1}
+                    step={0.02}
+                    decimals={2}
+                    onChange={(v) =>
+                      onUpdateState((s) => ({
+                        ...s,
+                        material: { ...s.material, metallic: v },
+                      }))
+                    }
+                  />
+                  <ScrubSlider
+                    label="Skin SSS Weight"
+                    value={state.material.sss_weight}
+                    min={0}
+                    max={1}
+                    step={0.02}
+                    decimals={2}
+                    onChange={(v) =>
+                      onUpdateState((s) => ({
+                        ...s,
+                        material: { ...s.material, sss_weight: v },
+                      }))
+                    }
+                  />
+                  <ScrubSlider
+                    label="Fresnel Rim"
+                    value={state.material.fresnel_rim_weight}
+                    min={0}
+                    max={1}
+                    step={0.02}
+                    decimals={2}
+                    onChange={(v) =>
+                      onUpdateState((s) => ({
+                        ...s,
+                        material: { ...s.material, fresnel_rim_weight: v },
+                      }))
+                    }
+                  />
+                </section>
+              </>
+            )}
+
+            {activeTab === "rig" && (
+              <>
+                <section className="inspector-section">
+                  <div className="section-row-between">
+                    <h2 className="section-label">Camera Slots (1–3)</h2>
+                    <div className="row-inline">
+                      <button
+                        type="button"
+                        className={`mini-toggle ${state.camera.flip_h ? "is-active" : ""}`}
+                        onClick={() =>
+                          onUpdateState((s) => ({
+                            ...s,
+                            camera: { ...s.camera, flip_h: !s.camera.flip_h },
+                          }))
+                        }
+                      >
+                        Flip H
+                      </button>
+                      <button
+                        type="button"
+                        className={`mini-toggle ${state.camera.locked ? "is-active" : ""}`}
+                        onClick={() =>
+                          onUpdateState((s) => ({
+                            ...s,
+                            camera: { ...s.camera, locked: !s.camera.locked },
+                          }))
+                        }
+                      >
+                        {state.camera.locked ? "Locked" : "Lock"}
+                      </button>
+                    </div>
+                  </div>
+                  <div className="cam-slots-grid">
+                    {[0, 1, 2].map((idx) => {
+                      const slot = state.camera.slots[idx];
+                      const hasSaved = slot !== null;
+                      return (
+                        <div
+                          key={idx}
+                          className={`cam-slot-card ${hasSaved ? "has-saved" : ""}`}
+                        >
+                          <button
+                            type="button"
+                            className={`cam-slot-load tnum ${hasSaved ? "has-saved" : ""}`}
+                            title={
+                              slot
+                                ? `Load Slot ${idx + 1} (${slot.focal_length_mm}mm)`
+                                : `Slot ${idx + 1} empty`
+                            }
+                            onClick={() => onRecallCameraSlot(idx)}
+                            disabled={!hasSaved}
+                          >
+                            Cam {idx + 1}
+                          </button>
+                          <button
+                            type="button"
+                            className="cam-slot-save"
+                            title={`Save current view to Slot ${idx + 1}`}
+                            onClick={() => onSaveCameraSlot(idx)}
+                          >
+                            Save
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </section>
+
+                <section className="inspector-section">
+                  <h2 className="section-label">Portrait Lens &amp; Projection</h2>
+                  <div className="seg-group full-width">
+                    <button
+                      type="button"
+                      className={`seg-btn ${
+                        state.camera.projection === "perspective" ? "is-active" : ""
+                      }`}
+                      onClick={() =>
+                        onUpdateState((s) => ({
+                          ...s,
+                          camera: { ...s.camera, projection: "perspective" },
+                        }))
+                      }
+                    >
+                      Perspective
+                    </button>
+                    <button
+                      type="button"
+                      className={`seg-btn ${
+                        state.camera.projection === "ortho" ? "is-active" : ""
+                      }`}
+                      onClick={() =>
+                        onUpdateState((s) => ({
+                          ...s,
+                          camera: { ...s.camera, projection: "ortho" },
+                        }))
+                      }
+                    >
+                      Orthographic
+                    </button>
+                  </div>
+                  <div className="option-grid">
+                    {LENSES.map((mm) => (
+                      <button
+                        key={mm}
+                        type="button"
+                        className={`option-btn tnum ${
+                          state.camera.focal_length_mm === mm ? "is-active" : ""
+                        }`}
+                        onClick={() =>
+                          onUpdateState((s) => ({
+                            ...s,
+                            camera: { ...s.camera, focal_length_mm: mm },
+                          }))
+                        }
+                      >
+                        {mm}mm
+                      </button>
+                    ))}
+                  </div>
+                  <ScrubSlider
+                    label="Exposure EV"
+                    value={state.lighting.exposure_ev}
+                    min={-3}
+                    max={3}
+                    step={0.1}
+                    decimals={1}
+                    unit=" EV"
+                    onChange={(v) =>
+                      onUpdateState((s) => ({
+                        ...s,
+                        lighting: { ...s.lighting, exposure_ev: v },
+                      }))
+                    }
+                  />
+                  <ScrubSlider
+                    label="Camera Distance"
+                    value={state.camera.distance}
+                    min={1.5}
+                    max={14}
+                    step={0.1}
+                    decimals={1}
+                    unit="m"
+                    onChange={(v) =>
+                      onUpdateState((s) => ({
+                        ...s,
+                        camera: { ...s.camera, distance: v },
+                      }))
+                    }
+                  />
+                </section>
+
+                <section className="inspector-section">
+                  <h2 className="section-label">Head Rig Pose</h2>
+                  <ScrubSlider
+                    label="Head Yaw"
+                    value={state.asset.rig_pose_deg.head.yaw}
+                    min={-75}
+                    max={75}
+                    step={1}
+                    unit="°"
+                    onChange={(v) => updateHeadPose({ yaw: v })}
+                  />
+                  <ScrubSlider
+                    label="Head Pitch"
+                    value={state.asset.rig_pose_deg.head.pitch}
+                    min={-50}
+                    max={50}
+                    step={1}
+                    unit="°"
+                    onChange={(v) => updateHeadPose({ pitch: v })}
+                  />
+                  <ScrubSlider
+                    label="Head Roll"
+                    value={state.asset.rig_pose_deg.head.roll}
+                    min={-45}
+                    max={45}
+                    step={1}
+                    unit="°"
+                    onChange={(v) => updateHeadPose({ roll: v })}
+                  />
+                  <button
+                    type="button"
+                    className="secondary-btn full-width"
+                    onClick={() => updateHeadPose({ yaw: 0, pitch: 0, roll: 0 })}
+                  >
+                    Reset Head Pose
+                  </button>
+                </section>
+              </>
+            )}
+
+            {activeTab === "presets" && (
+              <>
+                <section className="inspector-section">
+                  <h2 className="section-label">PNG Reference Bridge</h2>
+                  <div className="row-inline">
+                    <button
+                      type="button"
+                      className="primary-btn"
+                      style={{ flex: 1 }}
+                      onClick={onCopyPngClipboard}
+                    >
+                      <IconCopy size={13} />
+                      <span>Copy PNG</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="secondary-btn"
+                      style={{ flex: 1 }}
+                      onClick={onExportPng}
+                    >
+                      <IconDownload size={13} />
+                      <span>Save PNG</span>
+                    </button>
+                  </div>
+                </section>
+
+                <section className="inspector-section">
+                  <h2 className="section-label">Shared Preset Library</h2>
+                  <div className="row-inline">
+                    <input
+                      type="text"
+                      className="text-input"
+                      aria-label="Preset Name"
+                      placeholder="Preset name"
+                      value={presetName}
+                      onChange={(e) => setPresetName(e.target.value)}
+                    />
+                    <button
+                      type="button"
+                      className="primary-btn"
+                      onClick={() => presetName.trim() && onSavePreset(presetName.trim())}
+                    >
+                      Save
+                    </button>
+                  </div>
+                  <div className="row-inline">
+                    <button
+                      type="button"
+                      className="secondary-btn"
+                      style={{ flex: 1 }}
+                      onClick={() => presetInputRef.current?.click()}
+                    >
+                      Import .json
+                    </button>
+                    <button
+                      type="button"
+                      className="secondary-btn"
+                      style={{ flex: 1 }}
+                      onClick={onExportPresetsJson}
+                    >
+                      Export .json
+                    </button>
+                  </div>
+                  <label className="checkbox-row">
+                    <input
+                      type="checkbox"
+                      checked={state.sync_meta.live_sync_enabled}
+                      onChange={(e) =>
+                        onUpdateState((s) => ({
+                          ...s,
+                          sync_meta: {
+                            ...s.sync_meta,
+                            live_sync_enabled: e.target.checked,
+                          },
+                        }))
+                      }
+                    />
+                    <span>Live Krita Sync (session.json)</span>
+                  </label>
+                </section>
+
+                <section className="inspector-section">
+                  <h2 className="section-label">Saved Presets ({presets.length})</h2>
+                  {presets.length === 0 ? (
+                    <p className="helper-copy">
+                      No saved presets yet. Save a lighting setup to share it with Krita and Android.
+                    </p>
+                  ) : (
+                    presets.map((p) => (
+                      <div key={p.id} className="preset-row">
+                        <button
+                          type="button"
+                          className="link-btn"
+                          onClick={() => onLoadPreset(p.id)}
+                        >
+                          {p.name}
+                        </button>
+                        <button
+                          type="button"
+                          className="mini-toggle"
+                          aria-label={`Delete ${p.name}`}
+                          onClick={() => onDeletePreset(p.id)}
+                        >
+                          <IconTrash size={12} />
+                        </button>
+                      </div>
+                    ))
+                  )}
+                </section>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+    </aside>
+  );
+};

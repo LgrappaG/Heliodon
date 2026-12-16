@@ -1,0 +1,252 @@
+import fs from "node:fs";
+import path from "node:path";
+import { describe, expect, it } from "vitest";
+import {
+  arcballRotateLightDir,
+  projectLightToGizmo,
+  sphericalToDir,
+} from "../lib/fallbackRenderer";
+import {
+  hexToRgb255,
+  hsvToRgb255,
+  rgb255ToHex,
+  rgbToHsv,
+} from "../lib/colorUtils";
+import {
+  createDefaultSettings,
+  findShortcutConflict,
+  matchesShortcut,
+  normalizeSettings,
+} from "../lib/settings";
+import {
+  deletePreset,
+  listPresets,
+  loadPreset,
+  savePresetAtomic,
+} from "../lib/tauriBridge";
+import {
+  createDefaultState,
+  normalizeLegacyState,
+  orbitLightById,
+  updateLightById,
+} from "../types/heliodon";
+
+interface ColorTokenEntry {
+  value: string;
+  cssVar: string;
+}
+
+interface TokenDocument {
+  themes: {
+    darkStudio: {
+      colors: Record<string, ColorTokenEntry>;
+    };
+    editorialLight: {
+      colors: Record<string, ColorTokenEntry>;
+    };
+  };
+}
+
+const repoRoot = path.resolve(__dirname, "../../../..");
+
+function extractBlock(css: string, selector: string): string {
+  const start = css.indexOf(selector);
+  expect(start).toBeGreaterThanOrEqual(0);
+  const braceStart = css.indexOf("{", start);
+  const braceEnd = css.indexOf("}", braceStart);
+  return css.slice(braceStart, braceEnd + 1);
+}
+
+describe("Heliodon Desktop Design Tokens, Gizmos & Interactive State", () => {
+  it("matches design/DESIGN_TOKENS.json 1:1 for Dark Studio & Editorial Light", () => {
+    const jsonPath = path.join(repoRoot, "design", "DESIGN_TOKENS.json");
+    const tokensCssPath = path.join(repoRoot, "apps", "desktop", "src", "tokens.css");
+    const stylesCssPath = path.join(repoRoot, "apps", "desktop", "src", "styles.css");
+
+    const tokens = JSON.parse(fs.readFileSync(jsonPath, "utf8")) as TokenDocument;
+    const tokensCss = fs.readFileSync(tokensCssPath, "utf8");
+    const stylesCss = fs.readFileSync(stylesCssPath, "utf8");
+
+    const darkBlock = extractBlock(tokensCss, '[data-theme="dark_studio"]');
+    const lightBlock = extractBlock(tokensCss, '[data-theme="editorial_light"]');
+
+    for (const entry of Object.values(tokens.themes.darkStudio.colors)) {
+      const cssDecl = `${entry.cssVar}: ${entry.value};`;
+      expect(darkBlock.toLowerCase()).toContain(cssDecl.toLowerCase());
+    }
+
+    for (const entry of Object.values(tokens.themes.editorialLight.colors)) {
+      const cssDecl = `${entry.cssVar}: ${entry.value};`;
+      expect(lightBlock.toLowerCase()).toContain(cssDecl.toLowerCase());
+    }
+
+    expect(tokensCss.toLowerCase()).not.toContain("#000000");
+    expect(stylesCss.toLowerCase()).not.toContain("#000000");
+    expect(stylesCss).not.toContain("stroke-dasharray");
+    expect(stylesCss).not.toContain(".gizmo-orbit-ring");
+    expect(stylesCss).not.toContain(".gizmo-pill");
+    expect(stylesCss).toContain("radial-gradient(");
+    expect(stylesCss).toContain(".folder-deck:has(");
+    expect(stylesCss).toContain("scrollbar-width: none");
+    expect(stylesCss).not.toContain(".munsell-ruler");
+    expect(tokensCss).toContain('@font-face');
+    expect(tokensCss).toContain('font-family: "Inter"');
+  });
+
+  it("defaults to Simple mode, Dark Studio, always-visible gizmos, proc_sphere, and kelvin color_mode", () => {
+    const state = createDefaultState();
+    expect(state.schema_version).toBe(1);
+    expect(state.ui.mode).toBe("simple");
+    expect(state.ui.theme).toBe("dark_studio");
+    expect(state.ui.gizmos_auto_hide).toBe(false);
+    expect(state.asset.asset_id).toBe("proc_sphere");
+    expect(state.lighting.lights.length).toBeGreaterThanOrEqual(1);
+    expect(state.lighting.lights[0].color_mode).toBe("kelvin");
+  });
+
+  it("preserves RGB light mode across state normalization and validates settings & shortcut conflicts", () => {
+    const base = createDefaultState();
+    const rgbModified = {
+      ...base,
+      lighting: {
+        ...base.lighting,
+        lights: [
+          {
+            ...base.lighting.lights[0],
+            color_mode: "rgb" as const,
+            tint_rgb: [0.2, 0.5, 0.9] as [number, number, number],
+          },
+        ],
+      },
+    };
+    const norm = normalizeLegacyState(rgbModified);
+    expect(norm.lighting.lights[0].color_mode).toBe("rgb");
+    expect(norm.lighting.lights[0].tint_rgb).toEqual([0.2, 0.5, 0.9]);
+
+    const defSettings = createDefaultSettings();
+    expect(defSettings.gizmosAlwaysVisible).toBe(true);
+    expect(defSettings.maxModelTris).toBe(45000);
+    expect(defSettings.renderResolutionCap).toBe(1920);
+    expect(defSettings.lowMemoryMode).toBe(false);
+    const clamped = normalizeSettings({
+      compactOpacity: 0.1,
+      theme: "editorial_light",
+      renderResolutionCap: 1600,
+      lowMemoryMode: true,
+    });
+    expect(clamped.compactOpacity).toBe(0.25);
+    expect(clamped.theme).toBe("editorial_light");
+    expect(clamped.renderResolutionCap).toBe(1600);
+    expect(clamped.lowMemoryMode).toBe(true);
+    const fallbackCap = normalizeSettings({
+      renderResolutionCap: 9999 as unknown as 1920,
+    });
+    expect(fallbackCap.renderResolutionCap).toBe(1920);
+
+    const syntheticCtrlZ = {
+      key: "z",
+      ctrlKey: true,
+      metaKey: false,
+      shiftKey: false,
+      altKey: false,
+    } as KeyboardEvent;
+    expect(matchesShortcut(syntheticCtrlZ, "Ctrl+Z")).toBe(true);
+    expect(matchesShortcut(syntheticCtrlZ, "Ctrl+Y")).toBe(false);
+
+    const conflict = findShortcutConflict(defSettings.shortcuts, "undo", "G");
+    expect(conflict).toBe("toggleGizmos");
+
+    const [r, g, b] = hexToRgb255("#3A748A");
+    const [h, s, v] = rgbToHsv(r, g, b);
+    const [rr, gg, bb] = hsvToRgb255(h, s, v);
+    expect(rgb255ToHex(rr, gg, bb)).toBe("#3A748A");
+  });
+
+  it("projects spherical lights cleanly and orbits selected non-key lights without clobbering key", () => {
+    const base = createDefaultState();
+    const withRim = {
+      ...base,
+      lighting: {
+        ...base.lighting,
+        lights: [
+          ...base.lighting.lights,
+          {
+            ...base.lighting.lights[0],
+            id: "rim_2",
+            kind: "rim" as const,
+            azimuth_deg: -135,
+            elevation_deg: 25,
+            intensity: 1.7,
+          },
+        ],
+      },
+    };
+
+    const moved = orbitLightById(withRim, "rim_2", 30, 15);
+    expect(moved.lighting.lights[0].azimuth_deg).toBe(45);
+    expect(moved.lighting.lights[1].azimuth_deg).toBe(-105);
+    expect(moved.lighting.lights[1].elevation_deg).toBe(40);
+
+    const updated = updateLightById(moved, "rim_2", { intensity: 2.5, muted: true });
+    expect(updated.lighting.lights[1].intensity).toBe(2.5);
+    expect(updated.lighting.lights[1].muted).toBe(true);
+    expect(updated.lighting.lights[0].muted).toBe(false);
+
+    const gizmo = projectLightToGizmo(
+      updated.lighting.lights[0],
+      0,
+      0,
+      500,
+      400,
+      200
+    );
+    expect(Number.isFinite(gizmo.xPx)).toBe(true);
+    expect(Number.isFinite(gizmo.yPx)).toBe(true);
+    expect(gizmo.xPx).toBeGreaterThan(500);
+    expect(gizmo.yPx).toBeLessThan(400);
+
+    const flipped = projectLightToGizmo(
+      updated.lighting.lights[0],
+      0,
+      0,
+      500,
+      400,
+      200,
+      true
+    );
+    expect(flipped.xPx).toBeLessThan(500);
+
+    const poleDir = sphericalToDir(0, 82);
+    const swept = arcballRotateLightDir(poleDir, 0, 0, 0, -0.1, false);
+    expect(swept.z).toBeLessThan(0.2);
+
+    const legacy = { ...createDefaultState() };
+    // Verify legacy presets without Wave 1 fields normalize cleanly.
+    delete (legacy.camera as { slots?: unknown }).slots;
+    const norm = normalizeLegacyState(legacy);
+    expect(norm.camera.slots.length).toBe(3);
+  });
+
+  it("persists presets cleanly in browser fallback storage", async () => {
+    const store = new Map<string, string>();
+    Object.defineProperty(globalThis, "localStorage", {
+      value: {
+        getItem: (k: string) => store.get(k) ?? null,
+        setItem: (k: string, v: string) => store.set(k, v),
+      },
+      configurable: true,
+    });
+
+    const state = createDefaultState();
+    const id = await savePresetAtomic("Figma Studio", "custom", state);
+    const items = await listPresets();
+    expect(items.length).toBe(1);
+    expect(items[0].name).toBe("Figma Studio");
+
+    const loaded = await loadPreset(id);
+    expect(loaded?.id).toBe(id);
+
+    await deletePreset(id);
+    expect((await listPresets()).length).toBe(0);
+  });
+});

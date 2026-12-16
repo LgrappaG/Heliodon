@@ -1,0 +1,1664 @@
+"""3-detent animated bottom sheet (`Collapsed / Half / Expanded`) with Simple & 5-tab PC parity."""
+
+from __future__ import annotations
+
+from typing import Any, Callable
+
+from .atelier_icons import render_icon
+from .atelier_widgets import (
+    AtelierAccordion,
+    AtelierSegmented,
+    ColorSwatchButton,
+    FolderTabStrip,
+    ScrubSlider,
+    SemanticTag,
+    clear_layout,
+    make_hairline,
+    make_label,
+    make_section_title,
+)
+from .qt_compat import (
+    ALIGN_VCENTER,
+    CURSOR_POINTING,
+    EASING_OUT_CUBIC,
+    FONT_WEIGHT_SEMIBOLD,
+    LEFT_BUTTON,
+    NO_FRAME,
+    NO_SCROLLBAR,
+    POLICY_EXPANDING,
+    SCROLLBAR_AS_NEEDED,
+    TOOLBUTTON_MENU_INSTANT,
+    WA_STYLED_BG,
+    QCheckBox,
+    QColor,
+    QComboBox,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QIcon,
+    QLabel,
+    QLineEdit,
+    QMenu,
+    QPainter,
+    QPixmap,
+    QPushButton,
+    QScrollArea,
+    QSize,
+    QStackedWidget,
+    QToolButton,
+    QVariantAnimation,
+    QVBoxLayout,
+    QWidget,
+    event_pos_f,
+    make_inter_font,
+    pyqtSignal,
+    refresh_widget_style,
+)
+from .state_sync import (
+    BUILTIN_HEAD_MODELS,
+    CLASSIC_PRESETS,
+    CLAY_SWATCHES,
+    HDRIS,
+    LENSES,
+    LIGHT_KINDS,
+    MATERIALS,
+    PRIMITIVE_MODELS,
+    VALUE_MODES_SIMPLE,
+    UserModelInfo,
+    friendly_light_name,
+    hex_to_linear_rgb,
+    kelvin_to_srgb_hex,
+    resolve_light_display_hex,
+)
+from .theme import get_palette
+
+DETENT_ORDER = ("collapsed", "half", "expanded")
+FOLDER_TABS: tuple[tuple[str, str], ...] = (
+    ("lighting", "Light"),
+    ("assets", "Models"),
+    ("material", "Clay"),
+    ("rig", "Rig"),
+    ("presets", "Presets"),
+)
+
+
+def _swatch_icon(hex_color: str, border_hex: str, size: int = 10) -> QIcon:
+    pm = QPixmap(size, size)
+    pm.fill(QColor(0, 0, 0, 0))
+    p = QPainter(pm)
+    p.setPen(QColor(border_hex))
+    p.setBrush(QColor(hex_color))
+    p.drawRoundedRect(0, 0, size - 1, size - 1, 2, 2)
+    p.end()
+    return QIcon(pm)
+
+
+def _light_tone(kind: str) -> str:
+    k = kind.lower()
+    if k == "key":
+        return "key"
+    if k == "rim":
+        return "rim"
+    if k == "area":
+        return "warm"
+    if k == "point":
+        return "clip"
+    return "neutral"
+
+
+def _make_scroll_page() -> tuple[QScrollArea, QVBoxLayout]:
+    area = QScrollArea()
+    area.setFrameShape(NO_FRAME)
+    area.setWidgetResizable(True)
+    area.setHorizontalScrollBarPolicy(NO_SCROLLBAR)
+    area.setVerticalScrollBarPolicy(SCROLLBAR_AS_NEEDED)
+    area.setSizePolicy(POLICY_EXPANDING, POLICY_EXPANDING)
+
+    host = QWidget()
+    host.setObjectName("SheetScrollHost")
+    layout = QVBoxLayout(host)
+    layout.setContentsMargins(12, 10, 12, 14)
+    layout.setSpacing(10)
+    area.setWidget(host)
+    return area, layout
+
+
+class _SheetGrabber(QWidget):
+    """Grabber bar supporting vertical drag-to-detent and tap-to-cycle."""
+
+    cycle_requested = pyqtSignal()
+    step_requested = pyqtSignal(int)  # -1 = expand upward, +1 = collapse downward
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setFixedHeight(14)
+        self.setCursor(CURSOR_POINTING)
+        self._start_y = 0.0
+        self._dragging = False
+
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 5, 0, 4)
+        layout.addStretch(1)
+        pill = QFrame()
+        pill.setObjectName("GrabberPill")
+        pill.setFixedSize(36, 4)
+        layout.addWidget(pill)
+        layout.addStretch(1)
+
+    def mousePressEvent(self, ev: object) -> None:
+        btn = ev.button() if hasattr(ev, "button") else LEFT_BUTTON
+        if btn != LEFT_BUTTON:
+            return
+        _x, y = event_pos_f(ev)
+        self._start_y = y
+        self._dragging = True
+
+    def mouseReleaseEvent(self, ev: object) -> None:
+        if not self._dragging:
+            return
+        self._dragging = False
+        _x, y = event_pos_f(ev)
+        dy = y - self._start_y
+        if dy <= -20.0:
+            self.step_requested.emit(1)  # drag up -> taller detent
+        elif dy >= 20.0:
+            self.step_requested.emit(-1)  # drag down -> shorter detent
+        else:
+            self.cycle_requested.emit()
+
+
+class AtelierInspectorSheet(QFrame):
+    """3-detent bottom sheet (`Collapsed / Half / Expanded`) with pinned Krita bridge + 5 PC tabs."""
+
+    detent_changed = pyqtSignal(str)
+    geometry_tick = pyqtSignal()
+    ui_mode_changed = pyqtSignal(str)
+    active_tab_changed = pyqtSignal(str)
+
+    sample_canvas_requested = pyqtSignal()
+    snapshot_requested = pyqtSignal(str)  # paste | stamp | copy | save
+
+    state_patch_requested = pyqtSignal(object, bool)  # (updater_fn, record_undo)
+    gesture_started = pyqtSignal()
+    gesture_finished = pyqtSignal()
+
+    asset_selected = pyqtSignal(str)
+    import_mesh_requested = pyqtSignal()
+    import_hdri_requested = pyqtSignal()
+    delete_user_model_requested = pyqtSignal(str)
+
+    camera_slot_save_requested = pyqtSignal(int)
+    camera_slot_recall_requested = pyqtSignal(int)
+
+    preset_save_requested = pyqtSignal(str)
+    preset_load_requested = pyqtSignal(str)
+    preset_delete_requested = pyqtSignal(str)
+    preset_export_json_requested = pyqtSignal()
+    preset_import_json_requested = pyqtSignal()
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("InspectorSheet")
+        self.setAttribute(WA_STYLED_BG, True)
+
+        self._theme = "dark_studio"
+        self._mode = "simple"
+        self._detent = "collapsed"
+        self._active_tab = "lighting"
+        self._selected_light_id = "key_1"
+        self._syncing = False
+        self._state: dict[str, Any] = {}
+        self._presets: list[dict[str, Any]] = []
+        self._user_models: list[UserModelInfo] = []
+        self._stage_h = 680
+        self._current_height = self.collapsed_height()
+
+        self._anim = QVariantAnimation(self)
+        self._anim.setDuration(160)
+        self._anim.setEasingCurve(EASING_OUT_CUBIC)
+        self._anim.valueChanged.connect(self._on_anim_tick)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+
+        # Grabber + Pinned Krita Action Header (50px total when collapsed)
+        self._grabber = _SheetGrabber(self)
+        self._grabber.cycle_requested.connect(self.cycle_detent)
+        self._grabber.step_requested.connect(self._step_detent)
+        root.addWidget(self._grabber)
+
+        header = QWidget()
+        header.setFixedHeight(36)
+        h_row = QHBoxLayout(header)
+        h_row.setContentsMargins(6, 2, 6, 4)
+        h_row.setSpacing(4)
+
+        self._btn_sample = QPushButton("Sample")
+        self._btn_sample.setObjectName("HeaderCompactBtn")
+        self._btn_sample.setCursor(CURSOR_POINTING)
+        self._btn_sample.setToolTip("Sample active Krita canvas colors (Apply/Undo preview)")
+        self._btn_sample.clicked.connect(self.sample_canvas_requested.emit)
+
+        self._btn_paste = QToolButton()
+        self._btn_paste.setObjectName("HeaderPrimaryBtn")
+        self._btn_paste.setText("Paste Ref")
+        self._btn_paste.setCursor(CURSOR_POINTING)
+        self._btn_paste.setPopupMode(TOOLBUTTON_MENU_INSTANT)
+        paste_menu = QMenu(self._btn_paste)
+        paste_menu.addAction("Paste as Reference", lambda: self.snapshot_requested.emit("paste"))
+        paste_menu.addAction("Stamp Paint Layer", lambda: self.snapshot_requested.emit("stamp"))
+        paste_menu.addSeparator()
+        paste_menu.addAction("Copy Transparent PNG", lambda: self.snapshot_requested.emit("copy"))
+        paste_menu.addAction("Save PNG...", lambda: self.snapshot_requested.emit("save"))
+        self._btn_paste.setMenu(paste_menu)
+        self._btn_paste.clicked.connect(lambda: self.snapshot_requested.emit("paste"))
+
+        self._mode_seg = AtelierSegmented(
+            (("simple", "Simple"), ("advanced", "Adv")),
+            selected="simple",
+            compact=True,
+        )
+        self._mode_seg.setFixedWidth(92)
+        self._mode_seg.selection_changed.connect(self._on_mode_seg)
+
+        self._btn_detent = QPushButton()
+        self._btn_detent.setObjectName("IconButton")
+        self._btn_detent.setCursor(CURSOR_POINTING)
+        self._btn_detent.setToolTip("Expand / Collapse Studio Sheet")
+        self._btn_detent.clicked.connect(self.cycle_detent)
+
+        h_row.addWidget(self._btn_sample)
+        h_row.addWidget(self._btn_paste)
+        h_row.addStretch(1)
+        h_row.addWidget(self._mode_seg)
+        h_row.addWidget(self._btn_detent)
+        root.addWidget(header)
+
+        # Collapsible Body Container
+        self._body_host = QWidget()
+        self._body_host.setVisible(False)
+        body_layout = QVBoxLayout(self._body_host)
+        body_layout.setContentsMargins(0, 0, 0, 0)
+        body_layout.setSpacing(0)
+        body_layout.addWidget(make_hairline())
+
+        self._mode_stack = QStackedWidget()
+        self._simple_scroll, self._simple_layout = _make_scroll_page()
+        self._adv_host = QWidget()
+        adv_layout = QVBoxLayout(self._adv_host)
+        adv_layout.setContentsMargins(0, 0, 0, 0)
+        adv_layout.setSpacing(0)
+
+        self._tab_strip = FolderTabStrip(FOLDER_TABS, self._active_tab)
+        self._tab_strip.tab_changed.connect(self._on_tab_selected)
+        adv_layout.addWidget(self._tab_strip)
+
+        self._adv_stack = QStackedWidget()
+        self._tab_pages: dict[str, QVBoxLayout] = {}
+        for tab_key, _label in FOLDER_TABS:
+            sc, lay = _make_scroll_page()
+            self._adv_stack.addWidget(sc)
+            self._tab_pages[tab_key] = lay
+        adv_layout.addWidget(self._adv_stack, 1)
+
+        self._mode_stack.addWidget(self._simple_scroll)
+        self._mode_stack.addWidget(self._adv_host)
+        body_layout.addWidget(self._mode_stack, 1)
+        root.addWidget(self._body_host, 1)
+
+        self._build_simple_tab()
+        self._build_light_tab()
+        self._build_models_tab()
+        self._build_clay_tab()
+        self._build_rig_tab()
+        self._build_presets_tab()
+        self._refresh_header_icons()
+
+    def collapsed_height(self) -> int:
+        return 50
+
+    def target_height_for(self, detent: str, stage_height: int) -> int:
+        self._stage_h = max(240, int(stage_height))
+        if detent == "collapsed":
+            return self.collapsed_height()
+        if detent == "half":
+            return min(self._stage_h - 46, max(248, int(round(self._stage_h * 0.44))))
+        return min(self._stage_h - 42, max(320, int(round(self._stage_h * 0.78))))
+
+    def current_height(self) -> int:
+        return int(self._current_height)
+
+    def detent(self) -> str:
+        return self._detent
+
+    def set_detent(self, detent: str, stage_height: int, animate: bool = True) -> None:
+        if detent not in DETENT_ORDER:
+            detent = "collapsed"
+        self._stage_h = max(240, int(stage_height))
+        changed = detent != self._detent
+        self._detent = detent
+        self._body_host.setVisible(detent != "collapsed")
+        target = self.target_height_for(detent, self._stage_h)
+        self._refresh_header_icons()
+
+        if animate and abs(target - self._current_height) > 2:
+            self._anim.stop()
+            self._anim.setStartValue(self._current_height)
+            self._anim.setEndValue(target)
+            self._anim.start()
+        else:
+            self._anim.stop()
+            self._current_height = target
+            self.geometry_tick.emit()
+
+        if changed:
+            self.detent_changed.emit(detent)
+
+    def sync_stage_height(self, stage_height: int) -> None:
+        self._stage_h = max(240, int(stage_height))
+        if not self._anim.state():
+            self._current_height = self.target_height_for(self._detent, self._stage_h)
+
+    def _on_anim_tick(self, val: object) -> None:
+        self._current_height = int(val)  # type: ignore[arg-type]
+        self.geometry_tick.emit()
+
+    def cycle_detent(self) -> None:
+        nxt = {"collapsed": "half", "half": "expanded", "expanded": "collapsed"}[self._detent]
+        self.set_detent(nxt, self._stage_h, animate=True)
+
+    def _step_detent(self, delta: int) -> None:
+        idx = DETENT_ORDER.index(self._detent)
+        nxt = DETENT_ORDER[max(0, min(len(DETENT_ORDER) - 1, idx + delta))]
+        if nxt != self._detent:
+            self.set_detent(nxt, self._stage_h, animate=True)
+
+    def _on_mode_seg(self, mode: str) -> None:
+        if self._syncing:
+            return
+        self._mode = mode
+        self._mode_stack.setCurrentIndex(0 if mode == "simple" else 1)
+        if self._detent == "collapsed":
+            self.set_detent("half", self._stage_h, animate=True)
+        self.ui_mode_changed.emit(mode)
+
+    def _on_tab_selected(self, key: str) -> None:
+        self._active_tab = key
+        idx = [k for k, _ in FOLDER_TABS].index(key)
+        self._adv_stack.setCurrentIndex(idx)
+        self.active_tab_changed.emit(key)
+
+    def set_active_tab(self, key: str) -> None:
+        if any(k == key for k, _ in FOLDER_TABS):
+            self._active_tab = key
+            self._tab_strip.set_active_tab(key)
+            self._adv_stack.setCurrentIndex([k for k, _ in FOLDER_TABS].index(key))
+
+    def set_theme(self, theme_name: str) -> None:
+        self._theme = theme_name
+        self._tab_strip.set_theme(theme_name)
+        self._refresh_header_icons()
+        for sl in self.findChildren(ScrubSlider):
+            sl.set_theme(theme_name, self._mode == "simple")
+        for sw in self.findChildren(ColorSwatchButton):
+            sw.set_theme(theme_name)
+        for tag in self.findChildren(SemanticTag):
+            tag.set_theme(theme_name)
+        for acc in self.findChildren(AtelierAccordion):
+            acc.set_theme(theme_name)
+        self._rebuild_material_icons()
+
+    def _refresh_header_icons(self) -> None:
+        c = get_palette(self._theme)
+        self._btn_sample.setIcon(render_icon("sample", c["text_primary"], 13))
+        self._btn_sample.setIconSize(QSize(13, 13))
+        chev = "chevron_down" if self._detent == "expanded" else "chevron_up"
+        self._btn_detent.setIcon(render_icon(chev, c["text_secondary"], 14))
+        self._btn_detent.setIconSize(QSize(14, 14))
+
+    def _emit_patch(self, fn: Callable[[dict[str, Any]], dict[str, Any]], undo: bool = True) -> None:
+        if self._syncing:
+            return
+        self.state_patch_requested.emit(fn, undo)
+
+    def _wire_slider(
+        self,
+        slider: ScrubSlider,
+        fn_builder: Callable[[float], Callable[[dict[str, Any]], dict[str, Any]]],
+    ) -> None:
+        slider.gesture_started.connect(self.gesture_started.emit)
+        slider.gesture_finished.connect(self.gesture_finished.emit)
+        slider.value_changed.connect(lambda v: self._emit_patch(fn_builder(v), False))
+
+    # ------------------------------------------------------------------
+    # Simple Mode Builder
+    # ------------------------------------------------------------------
+    def _build_simple_tab(self) -> None:
+        lay = self._simple_layout
+
+        # Subject
+        subj_head = QHBoxLayout()
+        subj_head.setSpacing(6)
+        subj_head.addWidget(make_section_title("Subject"), 1)
+        self._s_btn_import = QPushButton("Import")
+        self._s_btn_import.setObjectName("MiniToggle")
+        self._s_btn_import.setCursor(CURSOR_POINTING)
+        self._s_btn_import.clicked.connect(self.import_mesh_requested.emit)
+        subj_head.addWidget(self._s_btn_import)
+        lay.addLayout(subj_head)
+
+        self._s_asset_combo = QComboBox()
+        self._s_asset_combo.setObjectName("StudioCombo")
+        self._s_asset_combo.currentIndexChanged.connect(self._on_simple_asset_combo)
+        self._s_btn_del_model = QPushButton()
+        self._s_btn_del_model.setObjectName("TinyIconBtn")
+        self._s_btn_del_model.setFixedSize(28, 28)
+        self._s_btn_del_model.setCursor(CURSOR_POINTING)
+        self._s_btn_del_model.setToolTip("Delete selected imported model")
+        self._s_btn_del_model.setVisible(False)
+        self._s_btn_del_model.clicked.connect(self._on_delete_simple_asset)
+        subj_row = QHBoxLayout()
+        subj_row.setContentsMargins(0, 0, 0, 0)
+        subj_row.setSpacing(4)
+        subj_row.addWidget(self._s_asset_combo, 1)
+        subj_row.addWidget(self._s_btn_del_model)
+        lay.addLayout(subj_row)
+
+        lay.addWidget(make_hairline())
+        lay.addWidget(make_section_title("Lighting Presets"))
+        p_grid = QGridLayout()
+        p_grid.setSpacing(4)
+        self._s_preset_btns: dict[str, QPushButton] = {}
+        for idx, p in enumerate(CLASSIC_PRESETS):
+            btn = QPushButton(p["label"])
+            btn.setObjectName("OptionButton")
+            btn.setCheckable(True)
+            btn.setCursor(CURSOR_POINTING)
+            btn.clicked.connect(lambda _c=False, pid=p["id"]: self._apply_classic(pid))
+            self._s_preset_btns[p["id"]] = btn
+            p_grid.addWidget(btn, idx // 3, idx % 3)
+        lay.addLayout(p_grid)
+
+        lay.addWidget(make_hairline())
+        lay.addWidget(make_section_title("Key Light"))
+        col_row = QHBoxLayout()
+        col_row.setContentsMargins(0, 0, 0, 0)
+        col_row.setSpacing(6)
+        col_row.setAlignment(ALIGN_VCENTER)
+        self._s_color_mode = AtelierSegmented((("kelvin", "Kelvin"), ("rgb", "RGB")), "kelvin", compact=True)
+        self._s_color_mode.selection_changed.connect(lambda m: self._switch_light_color_mode(0, m))
+        self._s_key_swatch = ColorSwatchButton("#FFF1E0", "Key Light Color")
+        self._s_key_swatch.color_changed.connect(lambda hx: self._set_light_rgb_hex(0, hx))
+        col_row.addWidget(self._s_color_mode, 1)
+        col_row.addWidget(self._s_key_swatch)
+        lay.addLayout(col_row)
+
+        self._s_kelvin = ScrubSlider("Temperature", 1800, 12000, 50, 5500, unit="K", highlight=True, simple_mode=True)
+        self._s_intensity = ScrubSlider("Intensity", 0, 300, 5, 140, unit="%", simple_mode=True)
+        self._s_azimuth = ScrubSlider("Azimuth", -180, 180, 1, 45, unit="°", highlight=True, simple_mode=True)
+        self._s_elevation = ScrubSlider("Elevation", -90, 90, 1, 42, unit="°", simple_mode=True)
+
+        self._wire_slider(self._s_kelvin, lambda v: self._patch_light(0, {"color_mode": "kelvin", "kelvin": int(round(v)), "tint_rgb": [1.0, 1.0, 1.0]}))
+        self._wire_slider(self._s_intensity, lambda v: self._patch_light(0, {"intensity": v / 50.0}))
+        self._wire_slider(self._s_azimuth, lambda v: self._patch_light(0, {"azimuth_deg": v}))
+        self._wire_slider(self._s_elevation, lambda v: self._patch_light(0, {"elevation_deg": v}))
+
+        for w in (self._s_kelvin, self._s_intensity, self._s_azimuth, self._s_elevation):
+            lay.addWidget(w)
+
+        self._s_gizmo_always = QCheckBox("Keep Gizmos Always Visible")
+        self._s_gizmo_always.toggled.connect(lambda chk: self._emit_patch(self._patch_ui({"gizmos_auto_hide": not chk})))
+        lay.addWidget(self._s_gizmo_always)
+
+        lay.addWidget(make_hairline())
+        clay_head = QHBoxLayout()
+        clay_head.addWidget(make_section_title("Clay & Value"), 1)
+        self._s_planar = QPushButton("Planar")
+        self._s_planar.setObjectName("MiniToggle")
+        self._s_planar.setCheckable(True)
+        self._s_planar.clicked.connect(lambda chk: self._emit_patch(self._patch_mat({"planar_shading": chk})))
+        clay_head.addWidget(self._s_planar)
+        lay.addLayout(clay_head)
+
+        m_grid = QGridLayout()
+        m_grid.setSpacing(4)
+        self._s_mat_btns: dict[str, QPushButton] = {}
+        for idx, mat in enumerate(MATERIALS):
+            btn = QPushButton(mat["label"])
+            btn.setObjectName("OptionButton")
+            btn.setCheckable(True)
+            btn.setCursor(CURSOR_POINTING)
+            btn.clicked.connect(
+                lambda _c=False, mid=mat["id"]: self._select_material(mid, open_custom_picker=(mid == "custom"))
+            )
+            self._s_mat_btns[mat["id"]] = btn
+            m_grid.addWidget(btn, idx // 2, idx % 2)
+        lay.addLayout(m_grid)
+
+        sw_row = QHBoxLayout()
+        sw_row.setSpacing(5)
+        self._s_albedo = ColorSwatchButton("#C4B9AD", "Material Albedo")
+        self._s_albedo.color_changed.connect(lambda hx: self._emit_patch(self._patch_mat({"preset": "custom", "albedo_srgb": hx})))
+        sw_row.addWidget(self._s_albedo, 1)
+        self._s_clay_swatches: dict[str, QPushButton] = {}
+        for hx in CLAY_SWATCHES:
+            b = QPushButton()
+            b.setFixedSize(24, 24)
+            b.setCursor(CURSOR_POINTING)
+            b.setToolTip(f"Use swatch {hx}")
+            b.clicked.connect(lambda _c=False, col=hx: self._emit_patch(self._patch_mat({"albedo_srgb": col})))
+            self._s_clay_swatches[hx] = b
+            sw_row.addWidget(b)
+        lay.addLayout(sw_row)
+
+        self._s_custom_box = QWidget()
+        c_lay = QVBoxLayout(self._s_custom_box)
+        c_lay.setContentsMargins(0, 0, 0, 0)
+        c_lay.setSpacing(6)
+        self._s_rough = ScrubSlider("Roughness", 0.04, 1.0, 0.02, 0.55, decimals=2, simple_mode=True)
+        self._s_metal = ScrubSlider("Metallic", 0.0, 1.0, 0.02, 0.0, decimals=2, simple_mode=True)
+        self._wire_slider(self._s_rough, lambda v: self._patch_mat({"preset": "custom", "roughness": v}))
+        self._wire_slider(self._s_metal, lambda v: self._patch_mat({"preset": "custom", "metallic": v}))
+        c_lay.addWidget(self._s_rough)
+        c_lay.addWidget(self._s_metal)
+        self._s_custom_box.setVisible(False)
+        lay.addWidget(self._s_custom_box)
+
+        self._s_value_seg = AtelierSegmented(VALUE_MODES_SIMPLE, "off", compact=True)
+        self._s_value_seg.selection_changed.connect(lambda vm: self._emit_patch(self._patch_vs({"value_mode": vm})))
+        lay.addWidget(self._s_value_seg)
+
+        hint = QLabel("Switch to Adv for 4-Light Rig, Blocker, Rig Pose & Presets")
+        hint.setObjectName("MutedHint")
+        hint.setWordWrap(True)
+        lay.addWidget(hint)
+        lay.addStretch(1)
+
+    # ------------------------------------------------------------------
+    # Adv Tab 1: Light
+    # ------------------------------------------------------------------
+    def _build_light_tab(self) -> None:
+        lay = self._tab_pages["lighting"]
+
+        lay.addWidget(make_section_title("Classic Presets"))
+        p_grid = QGridLayout()
+        p_grid.setSpacing(4)
+        self._a_preset_btns: dict[str, QPushButton] = {}
+        for idx, p in enumerate(CLASSIC_PRESETS):
+            btn = QPushButton(p["label"])
+            btn.setObjectName("OptionButton")
+            btn.setCheckable(True)
+            btn.setCursor(CURSOR_POINTING)
+            btn.clicked.connect(lambda _c=False, pid=p["id"]: self._apply_classic(pid))
+            self._a_preset_btns[p["id"]] = btn
+            p_grid.addWidget(btn, idx // 3, idx % 3)
+        lay.addLayout(p_grid)
+
+        lay.addWidget(make_hairline())
+        rig_head = QHBoxLayout()
+        rig_head.addWidget(make_section_title("Multi-Light Rig"), 1)
+        self._a_cap_tag = SemanticTag("1/4", "neutral")
+        rig_head.addWidget(self._a_cap_tag)
+        lay.addLayout(rig_head)
+
+        self._a_light_list_host = QWidget()
+        self._a_light_list_layout = QVBoxLayout(self._a_light_list_host)
+        self._a_light_list_layout.setContentsMargins(0, 0, 0, 0)
+        self._a_light_list_layout.setSpacing(4)
+        lay.addWidget(self._a_light_list_host)
+
+        self._a_btn_add_light = QPushButton("Add Light (1/4)")
+        self._a_btn_add_light.setObjectName("SecondaryButton")
+        self._a_btn_add_light.setCursor(CURSOR_POINTING)
+        self._a_btn_add_light.clicked.connect(self._add_light)
+        lay.addWidget(self._a_btn_add_light)
+
+        lay.addWidget(make_hairline())
+        sel_head = QHBoxLayout()
+        sel_head.addWidget(make_section_title("Selected Light"), 1)
+        self._a_kind_combo = QComboBox()
+        self._a_kind_combo.setObjectName("StudioCombo")
+        self._a_kind_combo.setFixedWidth(92)
+        for k in LIGHT_KINDS:
+            self._a_kind_combo.addItem(k.upper(), k)
+        self._a_kind_combo.currentIndexChanged.connect(self._on_selected_kind_changed)
+        sel_head.addWidget(self._a_kind_combo)
+        lay.addLayout(sel_head)
+
+        lcol_row = QHBoxLayout()
+        lcol_row.setContentsMargins(0, 0, 0, 0)
+        lcol_row.setSpacing(6)
+        lcol_row.setAlignment(ALIGN_VCENTER)
+        self._a_l_color_mode = AtelierSegmented((("kelvin", "Kelvin"), ("rgb", "RGB")), "kelvin", compact=True)
+        self._a_l_color_mode.selection_changed.connect(lambda m: self._switch_selected_light_color_mode(m))
+        self._a_l_swatch = ColorSwatchButton("#FFF1E0", "Selected Light Color")
+        self._a_l_swatch.color_changed.connect(lambda hx: self._set_selected_light_rgb_hex(hx))
+        lcol_row.addWidget(self._a_l_color_mode, 1)
+        lcol_row.addWidget(self._a_l_swatch)
+        lay.addLayout(lcol_row)
+
+        self._a_l_kelvin = ScrubSlider("Temperature", 1800, 12000, 50, 5500, unit="K", highlight=True)
+        self._a_l_intensity = ScrubSlider("Intensity", 0, 300, 5, 140, unit="%")
+        self._a_l_softness = ScrubSlider("Softness", 5, 100, 1, 40, unit="%")
+        self._a_l_azimuth = ScrubSlider("Azimuth", -180, 180, 1, 45, unit="°")
+        self._a_l_elevation = ScrubSlider("Elevation", -90, 90, 1, 42, unit="°")
+
+        self._wire_slider(self._a_l_kelvin, lambda v: self._patch_selected_light({"color_mode": "kelvin", "kelvin": int(round(v)), "tint_rgb": [1.0, 1.0, 1.0]}))
+        self._wire_slider(self._a_l_intensity, lambda v: self._patch_selected_light({"intensity": v / 50.0}))
+        self._wire_slider(self._a_l_softness, lambda v: self._patch_selected_light({"area_size": [(v / 100.0) * 3.0, (v / 100.0) * 3.0]}))
+        self._wire_slider(self._a_l_azimuth, lambda v: self._patch_selected_light({"azimuth_deg": v}))
+        self._wire_slider(self._a_l_elevation, lambda v: self._patch_selected_light({"elevation_deg": v}))
+
+        for w in (self._a_l_kelvin, self._a_l_intensity, self._a_l_softness, self._a_l_azimuth, self._a_l_elevation):
+            lay.addWidget(w)
+
+        self._a_gizmo_always = QCheckBox("Keep Light Gizmos Always Visible")
+        self._a_gizmo_always.toggled.connect(lambda chk: self._emit_patch(self._patch_ui({"gizmos_auto_hide": not chk})))
+        self._a_gizmo_show = QCheckBox("Show Light Gizmos on Viewport")
+        self._a_gizmo_show.toggled.connect(lambda chk: self._emit_patch(self._patch_ui({"gizmos_visible": chk})))
+        lay.addWidget(self._a_gizmo_always)
+        lay.addWidget(self._a_gizmo_show)
+
+        # Hemisphere Bounce
+        lay.addWidget(make_hairline())
+        hemi_head = QHBoxLayout()
+        hemi_head.addWidget(make_section_title("Hemisphere Bounce"), 1)
+        self._a_hemi_toggle = QPushButton("Off")
+        self._a_hemi_toggle.setObjectName("MiniToggle")
+        self._a_hemi_toggle.setCheckable(True)
+        self._a_hemi_toggle.clicked.connect(lambda chk: self._emit_patch(self._patch_hemi({"enabled": chk})))
+        hemi_head.addWidget(self._a_hemi_toggle)
+        lay.addLayout(hemi_head)
+
+        hemi_cols = QHBoxLayout()
+        hemi_cols.setSpacing(6)
+        self._a_hemi_sky = ColorSwatchButton("#BFD7FF", "Sky Bounce Color")
+        self._a_hemi_sky.color_changed.connect(lambda hx: self._emit_patch(self._patch_hemi({"sky_hex": hx})))
+        self._a_hemi_gnd = ColorSwatchButton("#4A3F35", "Ground Bounce Color")
+        self._a_hemi_gnd.color_changed.connect(lambda hx: self._emit_patch(self._patch_hemi({"ground_hex": hx})))
+        hemi_cols.addWidget(make_label("Sky"))
+        hemi_cols.addWidget(self._a_hemi_sky, 1)
+        hemi_cols.addWidget(make_label("Gnd"))
+        hemi_cols.addWidget(self._a_hemi_gnd, 1)
+        lay.addLayout(hemi_cols)
+
+        self._a_hemi_int = ScrubSlider("Bounce Intensity", 0.0, 3.0, 0.05, 0.35, decimals=2)
+        self._wire_slider(self._a_hemi_int, lambda v: self._patch_hemi({"intensity": v}))
+        lay.addWidget(self._a_hemi_int)
+
+        # Shadow Blocker & Study
+        lay.addWidget(make_hairline())
+        blk_head = QHBoxLayout()
+        blk_head.addWidget(make_section_title("Shadow Blocker & Study"), 1)
+        self._a_blk_toggle = QPushButton("Off")
+        self._a_blk_toggle.setObjectName("MiniToggle")
+        self._a_blk_toggle.setCheckable(True)
+        self._a_blk_toggle.clicked.connect(lambda chk: self._emit_patch(self._patch_blocker({"enabled": chk})))
+        blk_head.addWidget(self._a_blk_toggle)
+        lay.addLayout(blk_head)
+
+        self._a_blk_az = ScrubSlider("Blocker Azimuth", -180, 180, 1, -35, unit="°")
+        self._a_blk_el = ScrubSlider("Blocker Elevation", -90, 90, 1, 25, unit="°")
+        self._a_blk_sz = ScrubSlider("Blocker Size", 0.1, 3.0, 0.05, 0.55, decimals=2)
+        self._wire_slider(self._a_blk_az, lambda v: self._patch_blocker({"azimuth_deg": v}))
+        self._wire_slider(self._a_blk_el, lambda v: self._patch_blocker({"elevation_deg": v}))
+        self._wire_slider(self._a_blk_sz, lambda v: self._patch_blocker({"size": v}))
+        for w in (self._a_blk_az, self._a_blk_el, self._a_blk_sz):
+            lay.addWidget(w)
+
+        self._a_hdri_rot = ScrubSlider("HDRI Rotation", 0, 360, 1, 0, unit="°")
+        self._a_hdri_int = ScrubSlider("HDRI Intensity", 0.0, 3.0, 0.05, 0.45, decimals=2)
+        self._a_notan_bias = ScrubSlider("Notan Threshold Bias", -0.5, 0.5, 0.01, 0.0, decimals=2)
+        self._a_squint_amt = ScrubSlider("Squint Amount", 0.0, 1.0, 0.02, 0.65, decimals=2)
+        self._wire_slider(self._a_hdri_rot, lambda v: self._patch_hdri({"rotation_deg": v}))
+        self._wire_slider(self._a_hdri_int, lambda v: self._patch_hdri({"intensity": v}))
+        self._wire_slider(self._a_notan_bias, lambda v: self._patch_vs({"notan_threshold_bias": v}))
+        self._wire_slider(self._a_squint_amt, lambda v: self._patch_vs({"squint_amount": v}))
+        for w in (self._a_hdri_rot, self._a_hdri_int, self._a_notan_bias, self._a_squint_amt):
+            lay.addWidget(w)
+
+        term_row = QHBoxLayout()
+        term_row.addWidget(make_label("Terminator Line"), 1)
+        self._a_term_col = ColorSwatchButton("#3A748A", "Terminator Overlay Color")
+        self._a_term_col.color_changed.connect(lambda hx: self._emit_patch(self._patch_vs({"terminator_color_hex": hx})))
+        term_row.addWidget(self._a_term_col)
+        lay.addLayout(term_row)
+
+        # Studio HDRIs
+        lay.addWidget(make_hairline())
+        lay.addWidget(make_section_title("Studio HDRIs"))
+        h_grid = QGridLayout()
+        h_grid.setSpacing(4)
+        self._a_hdri_btns: dict[str, QPushButton] = {}
+        for idx, (hid, label) in enumerate(HDRIS):
+            btn = QPushButton(label)
+            btn.setObjectName("OptionButton")
+            btn.setCheckable(True)
+            btn.setCursor(CURSOR_POINTING)
+            btn.clicked.connect(lambda _c=False, h=hid: self._emit_patch(self._patch_hdri({"source": h})))
+            self._a_hdri_btns[hid] = btn
+            h_grid.addWidget(btn, idx // 2, idx % 2)
+        lay.addLayout(h_grid)
+
+        self._a_btn_import_hdr = QPushButton("Import .hdr")
+        self._a_btn_import_hdr.setObjectName("OptionButton")
+        self._a_btn_import_hdr.setCheckable(True)
+        self._a_btn_import_hdr.setCursor(CURSOR_POINTING)
+        self._a_btn_import_hdr.clicked.connect(self.import_hdri_requested.emit)
+        lay.addWidget(self._a_btn_import_hdr)
+
+        # Quick Accordions
+        self._acc_clay = AtelierAccordion("Quick Clay & Planar", "Matte Clay")
+        self._acc_planar = QCheckBox("Instant Planar Shading")
+        self._acc_planar.toggled.connect(lambda chk: self._emit_patch(self._patch_mat({"planar_shading": chk})))
+        self._acc_rough = ScrubSlider("Roughness", 0.04, 1.0, 0.02, 0.88, decimals=2)
+        self._wire_slider(self._acc_rough, lambda v: self._patch_mat({"roughness": v}))
+        self._acc_clay.body_layout().addWidget(self._acc_planar)
+        self._acc_clay.body_layout().addWidget(self._acc_rough)
+        lay.addWidget(self._acc_clay)
+
+        self._acc_rig = AtelierAccordion("Head Rig Quick Trim", "85mm")
+        self._acc_hyaw = ScrubSlider("Head Yaw", -65, 65, 1, 0, unit="°")
+        self._acc_hpitch = ScrubSlider("Head Pitch", -45, 45, 1, 0, unit="°")
+        self._wire_slider(self._acc_hyaw, lambda v: self._patch_head_pose({"yaw": v}))
+        self._wire_slider(self._acc_hpitch, lambda v: self._patch_head_pose({"pitch": v}))
+        self._acc_rig.body_layout().addWidget(self._acc_hyaw)
+        self._acc_rig.body_layout().addWidget(self._acc_hpitch)
+        lay.addWidget(self._acc_rig)
+        lay.addStretch(1)
+
+    # ------------------------------------------------------------------
+    # Adv Tab 2: Models
+    # ------------------------------------------------------------------
+    def _build_models_tab(self) -> None:
+        lay = self._tab_pages["assets"]
+
+        head_row = QHBoxLayout()
+        head_row.addWidget(make_section_title("Heads & Busts (5)"), 1)
+        self._m_ground_toggle = QPushButton("Ground")
+        self._m_ground_toggle.setObjectName("MiniToggle")
+        self._m_ground_toggle.setCheckable(True)
+        self._m_ground_toggle.clicked.connect(lambda chk: self._emit_patch(self._patch_asset({"ground_plane_enabled": chk})))
+        head_row.addWidget(self._m_ground_toggle)
+        lay.addLayout(head_row)
+
+        self._m_head_btns: dict[str, QPushButton] = {}
+        for aid, label in BUILTIN_HEAD_MODELS:
+            btn = QPushButton(label)
+            btn.setObjectName("OptionButton")
+            btn.setCheckable(True)
+            btn.setCursor(CURSOR_POINTING)
+            btn.setStyleSheet("text-align: left; padding-left: 10px;")
+            btn.clicked.connect(lambda _c=False, a=aid: self.asset_selected.emit(a))
+            self._m_head_btns[aid] = btn
+            lay.addWidget(btn)
+
+        lay.addWidget(make_hairline())
+        lay.addWidget(make_section_title("Primitives (6)"))
+        prim_grid = QGridLayout()
+        prim_grid.setSpacing(4)
+        self._m_prim_btns: dict[str, QPushButton] = {}
+        for idx, (aid, label) in enumerate(PRIMITIVE_MODELS):
+            btn = QPushButton(label)
+            btn.setObjectName("OptionButton")
+            btn.setCheckable(True)
+            btn.setCursor(CURSOR_POINTING)
+            btn.clicked.connect(lambda _c=False, a=aid: self.asset_selected.emit(a))
+            self._m_prim_btns[aid] = btn
+            prim_grid.addWidget(btn, idx // 2, idx % 2)
+        lay.addLayout(prim_grid)
+
+        lay.addWidget(make_hairline())
+        lay.addWidget(make_section_title("Import & Auto-Optimize"))
+        self._m_btn_import = QPushButton("Import .glb / .obj / .fbx")
+        self._m_btn_import.setObjectName("PrimaryButton")
+        self._m_btn_import.setCursor(CURSOR_POINTING)
+        self._m_btn_import.clicked.connect(self.import_mesh_requested.emit)
+        lay.addWidget(self._m_btn_import)
+
+        hint = QLabel("Drag & drop .glb, .obj, .fbx, or .hdr onto the 3D viewport.")
+        hint.setObjectName("MutedHint")
+        hint.setWordWrap(True)
+        lay.addWidget(hint)
+
+        self._m_user_host = QWidget()
+        self._m_user_layout = QVBoxLayout(self._m_user_host)
+        self._m_user_layout.setContentsMargins(0, 0, 0, 0)
+        self._m_user_layout.setSpacing(4)
+        lay.addWidget(self._m_user_host)
+
+        lay.addWidget(make_hairline())
+        lay.addWidget(make_section_title("Model Turntable"))
+        self._m_tt_yaw = ScrubSlider("Turntable Yaw", -180, 180, 1, 0, unit="°")
+        self._m_tt_pitch = ScrubSlider("Turntable Pitch", -90, 90, 1, 0, unit="°")
+        self._m_tt_roll = ScrubSlider("Turntable Roll", -180, 180, 1, 0, unit="°")
+        self._wire_slider(self._m_tt_yaw, lambda v: self._patch_turntable({"yaw": v}))
+        self._wire_slider(self._m_tt_pitch, lambda v: self._patch_turntable({"pitch": v}))
+        self._wire_slider(self._m_tt_roll, lambda v: self._patch_turntable({"roll": v}))
+        for w in (self._m_tt_yaw, self._m_tt_pitch, self._m_tt_roll):
+            lay.addWidget(w)
+
+        btn_reset_tt = QPushButton("Reset Turntable")
+        btn_reset_tt.setObjectName("SecondaryButton")
+        btn_reset_tt.setCursor(CURSOR_POINTING)
+        btn_reset_tt.clicked.connect(lambda: self._emit_patch(self._patch_turntable({"yaw": 0.0, "pitch": 0.0, "roll": 0.0})))
+        lay.addWidget(btn_reset_tt)
+        lay.addStretch(1)
+
+    # ------------------------------------------------------------------
+    # Adv Tab 3: Clay
+    # ------------------------------------------------------------------
+    def _build_clay_tab(self) -> None:
+        lay = self._tab_pages["material"]
+
+        head = QHBoxLayout()
+        head.addWidget(make_section_title("Surface Shader"), 1)
+        self._c_planar = QPushButton("Planar")
+        self._c_planar.setObjectName("MiniToggle")
+        self._c_planar.setCheckable(True)
+        self._c_planar.clicked.connect(lambda chk: self._emit_patch(self._patch_mat({"planar_shading": chk})))
+        head.addWidget(self._c_planar)
+        lay.addLayout(head)
+
+        m_grid = QGridLayout()
+        m_grid.setSpacing(4)
+        self._c_mat_btns: dict[str, QPushButton] = {}
+        for idx, mat in enumerate(MATERIALS):
+            btn = QPushButton(mat["label"])
+            btn.setObjectName("OptionButton")
+            btn.setCheckable(True)
+            btn.setCursor(CURSOR_POINTING)
+            btn.clicked.connect(lambda _c=False, mid=mat["id"]: self._select_material(mid))
+            self._c_mat_btns[mat["id"]] = btn
+            m_grid.addWidget(btn, idx // 2, idx % 2)
+        lay.addLayout(m_grid)
+
+        lay.addWidget(make_hairline())
+        lay.addWidget(make_section_title("Albedo & Subsurface"))
+        sw_row = QHBoxLayout()
+        sw_row.setSpacing(5)
+        self._c_albedo = ColorSwatchButton("#C4B9AD", "Material Albedo Color")
+        self._c_albedo.color_changed.connect(lambda hx: self._emit_patch(self._patch_mat({"albedo_srgb": hx})))
+        sw_row.addWidget(self._c_albedo, 1)
+        self._c_clay_swatches: dict[str, QPushButton] = {}
+        for hx in CLAY_SWATCHES:
+            b = QPushButton()
+            b.setFixedSize(24, 24)
+            b.setCursor(CURSOR_POINTING)
+            b.setToolTip(f"Use swatch {hx}")
+            b.clicked.connect(lambda _c=False, col=hx: self._emit_patch(self._patch_mat({"albedo_srgb": col})))
+            self._c_clay_swatches[hx] = b
+            sw_row.addWidget(b)
+        lay.addLayout(sw_row)
+
+        sss_row = QHBoxLayout()
+        sss_row.addWidget(make_label("SSS Scatter Tint"), 1)
+        self._c_sss_hex = ColorSwatchButton("#E03D24", "Skin SSS Scatter Tint")
+        self._c_sss_hex.color_changed.connect(lambda hx: self._emit_patch(self._patch_mat({"sss_scatter_hex": hx})))
+        sss_row.addWidget(self._c_sss_hex)
+        lay.addLayout(sss_row)
+
+        lay.addWidget(make_hairline())
+        lay.addWidget(make_section_title("PBR & Skin Parameters"))
+        self._c_rough = ScrubSlider("Roughness", 0.04, 1.0, 0.02, 0.88, decimals=2)
+        self._c_metal = ScrubSlider("Metallic", 0.0, 1.0, 0.02, 0.0, decimals=2)
+        self._c_sss = ScrubSlider("Skin SSS Weight", 0.0, 1.0, 0.02, 0.0, decimals=2)
+        self._c_fresnel = ScrubSlider("Fresnel Rim", 0.0, 1.0, 0.02, 0.0, decimals=2)
+        self._wire_slider(self._c_rough, lambda v: self._patch_mat({"roughness": v}))
+        self._wire_slider(self._c_metal, lambda v: self._patch_mat({"metallic": v}))
+        self._wire_slider(self._c_sss, lambda v: self._patch_mat({"sss_weight": v}))
+        self._wire_slider(self._c_fresnel, lambda v: self._patch_mat({"fresnel_rim_weight": v}))
+        for w in (self._c_rough, self._c_metal, self._c_sss, self._c_fresnel):
+            lay.addWidget(w)
+        lay.addStretch(1)
+
+    # ------------------------------------------------------------------
+    # Adv Tab 4: Rig
+    # ------------------------------------------------------------------
+    def _build_rig_tab(self) -> None:
+        lay = self._tab_pages["rig"]
+
+        cam_head = QHBoxLayout()
+        cam_head.addWidget(make_section_title("Camera Slots (1–3)"), 1)
+        self._r_flip_h = QPushButton("Flip H")
+        self._r_flip_h.setObjectName("MiniToggle")
+        self._r_flip_h.setCheckable(True)
+        self._r_flip_h.clicked.connect(lambda chk: self._emit_patch(self._patch_cam({"flip_h": chk})))
+        self._r_lock = QPushButton("Lock")
+        self._r_lock.setObjectName("MiniToggle")
+        self._r_lock.setCheckable(True)
+        self._r_lock.clicked.connect(lambda chk: self._emit_patch(self._patch_cam({"locked": chk})))
+        cam_head.addWidget(self._r_flip_h)
+        cam_head.addWidget(self._r_lock)
+        lay.addLayout(cam_head)
+
+        slot_grid = QGridLayout()
+        slot_grid.setSpacing(4)
+        self._r_slot_loads: list[QPushButton] = []
+        for idx in range(3):
+            b_load = QPushButton(f"Cam {idx + 1}")
+            b_load.setObjectName("OptionButton")
+            b_load.setCursor(CURSOR_POINTING)
+            b_load.clicked.connect(lambda _c=False, s=idx: self.camera_slot_recall_requested.emit(s))
+            b_save = QPushButton("Save")
+            b_save.setObjectName("SecondaryButton")
+            b_save.setCursor(CURSOR_POINTING)
+            b_save.setFixedHeight(22)
+            b_save.setStyleSheet("min-height: 22px; font-size: 11px; padding: 1px 4px;")
+            b_save.clicked.connect(lambda _c=False, s=idx: self.camera_slot_save_requested.emit(s))
+            self._r_slot_loads.append(b_load)
+            slot_grid.addWidget(b_load, 0, idx)
+            slot_grid.addWidget(b_save, 1, idx)
+        lay.addLayout(slot_grid)
+
+        lay.addWidget(make_hairline())
+        lay.addWidget(make_section_title("Portrait Lens & Projection"))
+        self._r_proj = AtelierSegmented((("perspective", "Perspective"), ("ortho", "Orthographic")), "perspective", compact=True)
+        self._r_proj.selection_changed.connect(lambda p: self._emit_patch(self._patch_cam({"projection": p})))
+        lay.addWidget(self._r_proj)
+
+        lens_row = QHBoxLayout()
+        lens_row.setSpacing(4)
+        self._r_lens_btns: dict[int, QPushButton] = {}
+        for mm in LENSES:
+            btn = QPushButton(f"{mm}mm")
+            btn.setObjectName("OptionButton")
+            btn.setCheckable(True)
+            btn.setCursor(CURSOR_POINTING)
+            btn.setStyleSheet("padding: 2px 3px; font-size: 11px;")
+            btn.clicked.connect(lambda _c=False, m=mm: self._emit_patch(self._patch_cam({"focal_length_mm": m})))
+            self._r_lens_btns[mm] = btn
+            lens_row.addWidget(btn, 1)
+        lay.addLayout(lens_row)
+
+        self._r_ev = ScrubSlider("Exposure EV", -3.0, 3.0, 0.1, 0.0, unit=" EV", decimals=1)
+        self._r_dist = ScrubSlider("Camera Distance", 1.5, 14.0, 0.1, 3.2, unit="m", decimals=1)
+        self._wire_slider(self._r_ev, lambda v: self._patch_lighting({"exposure_ev": v}))
+        self._wire_slider(self._r_dist, lambda v: self._patch_cam({"distance": v}))
+        lay.addWidget(self._r_ev)
+        lay.addWidget(self._r_dist)
+
+        lay.addWidget(make_hairline())
+        lay.addWidget(make_section_title("Head Rig Pose"))
+        self._r_hyaw = ScrubSlider("Head Yaw", -75, 75, 1, 0, unit="°")
+        self._r_hpitch = ScrubSlider("Head Pitch", -50, 50, 1, 0, unit="°")
+        self._r_hroll = ScrubSlider("Head Roll", -45, 45, 1, 0, unit="°")
+        self._wire_slider(self._r_hyaw, lambda v: self._patch_head_pose({"yaw": v}))
+        self._wire_slider(self._r_hpitch, lambda v: self._patch_head_pose({"pitch": v}))
+        self._wire_slider(self._r_hroll, lambda v: self._patch_head_pose({"roll": v}))
+        for w in (self._r_hyaw, self._r_hpitch, self._r_hroll):
+            lay.addWidget(w)
+
+        btn_reset_pose = QPushButton("Reset Head Pose")
+        btn_reset_pose.setObjectName("SecondaryButton")
+        btn_reset_pose.setCursor(CURSOR_POINTING)
+        btn_reset_pose.clicked.connect(lambda: self._emit_patch(self._patch_head_pose({"yaw": 0.0, "pitch": 0.0, "roll": 0.0})))
+        lay.addWidget(btn_reset_pose)
+        lay.addStretch(1)
+
+    # ------------------------------------------------------------------
+    # Adv Tab 5: Presets
+    # ------------------------------------------------------------------
+    def _build_presets_tab(self) -> None:
+        lay = self._tab_pages["presets"]
+
+        lay.addWidget(make_section_title("Krita & PNG Reference Bridge"))
+        png_grid = QGridLayout()
+        png_grid.setSpacing(4)
+        self._p_btn_paste = QPushButton("Paste Ref")
+        self._p_btn_paste.setObjectName("PrimaryButton")
+        self._p_btn_paste.clicked.connect(lambda: self.snapshot_requested.emit("paste"))
+        self._p_btn_stamp = QPushButton("Stamp Layer")
+        self._p_btn_stamp.setObjectName("SecondaryButton")
+        self._p_btn_stamp.clicked.connect(lambda: self.snapshot_requested.emit("stamp"))
+        self._p_btn_copy = QPushButton("Copy PNG")
+        self._p_btn_copy.setObjectName("SecondaryButton")
+        self._p_btn_copy.clicked.connect(lambda: self.snapshot_requested.emit("copy"))
+        self._p_btn_save_png = QPushButton("Save PNG")
+        self._p_btn_save_png.setObjectName("SecondaryButton")
+        self._p_btn_save_png.clicked.connect(lambda: self.snapshot_requested.emit("save"))
+        for idx, btn in enumerate((self._p_btn_paste, self._p_btn_stamp, self._p_btn_copy, self._p_btn_save_png)):
+            btn.setCursor(CURSOR_POINTING)
+            png_grid.addWidget(btn, idx // 2, idx % 2)
+        lay.addLayout(png_grid)
+
+        lay.addWidget(make_hairline())
+        lay.addWidget(make_section_title("Shared Preset Library"))
+        save_row = QHBoxLayout()
+        save_row.setSpacing(4)
+        self._p_name_edit = QLineEdit("Portrait Study")
+        self._p_name_edit.setObjectName("TextInput")
+        self._p_name_edit.setPlaceholderText("Preset name")
+        self._p_btn_save = QPushButton("Save")
+        self._p_btn_save.setObjectName("PrimaryButton")
+        self._p_btn_save.setCursor(CURSOR_POINTING)
+        self._p_btn_save.clicked.connect(self._on_save_preset)
+        save_row.addWidget(self._p_name_edit, 1)
+        save_row.addWidget(self._p_btn_save)
+        lay.addLayout(save_row)
+
+        io_row = QHBoxLayout()
+        io_row.setSpacing(4)
+        self._p_btn_imp = QPushButton("Import .json")
+        self._p_btn_imp.setObjectName("SecondaryButton")
+        self._p_btn_imp.setCursor(CURSOR_POINTING)
+        self._p_btn_imp.clicked.connect(self.preset_import_json_requested.emit)
+        self._p_btn_exp = QPushButton("Export .json")
+        self._p_btn_exp.setObjectName("SecondaryButton")
+        self._p_btn_exp.setCursor(CURSOR_POINTING)
+        self._p_btn_exp.clicked.connect(self.preset_export_json_requested.emit)
+        io_row.addWidget(self._p_btn_imp, 1)
+        io_row.addWidget(self._p_btn_exp, 1)
+        lay.addLayout(io_row)
+
+        sync_row = QHBoxLayout()
+        self._p_live_sync = QCheckBox("Live PC Sync (session.json)")
+        self._p_live_sync.toggled.connect(lambda chk: self._emit_patch(self._patch_sync_meta({"live_sync_enabled": chk}), False))
+        self._p_sync_tag = SemanticTag("OFF", "neutral")
+        sync_row.addWidget(self._p_live_sync, 1)
+        sync_row.addWidget(self._p_sync_tag)
+        lay.addLayout(sync_row)
+
+        lay.addWidget(make_hairline())
+        self._p_list_title = make_section_title("Saved Presets (0)")
+        lay.addWidget(self._p_list_title)
+        self._p_list_host = QWidget()
+        self._p_list_layout = QVBoxLayout(self._p_list_host)
+        self._p_list_layout.setContentsMargins(0, 0, 0, 0)
+        self._p_list_layout.setSpacing(4)
+        lay.addWidget(self._p_list_host)
+        lay.addStretch(1)
+
+    # ------------------------------------------------------------------
+    # State Patch Helpers
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _patch_ui(patch: dict[str, Any]) -> Callable[[dict[str, Any]], dict[str, Any]]:
+        def _fn(s: dict[str, Any]) -> dict[str, Any]:
+            s.setdefault("ui", {}).update(patch)
+            return s
+        return _fn
+
+    @staticmethod
+    def _patch_asset(patch: dict[str, Any]) -> Callable[[dict[str, Any]], dict[str, Any]]:
+        def _fn(s: dict[str, Any]) -> dict[str, Any]:
+            s.setdefault("asset", {}).update(patch)
+            return s
+        return _fn
+
+    @staticmethod
+    def _patch_turntable(patch: dict[str, float]) -> Callable[[dict[str, Any]], dict[str, Any]]:
+        def _fn(s: dict[str, Any]) -> dict[str, Any]:
+            s.setdefault("asset", {}).setdefault("turntable_deg", {}).update(patch)
+            return s
+        return _fn
+
+    @staticmethod
+    def _patch_head_pose(patch: dict[str, float]) -> Callable[[dict[str, Any]], dict[str, Any]]:
+        def _fn(s: dict[str, Any]) -> dict[str, Any]:
+            s.setdefault("asset", {}).setdefault("rig_pose_deg", {}).setdefault("head", {}).update(patch)
+            return s
+        return _fn
+
+    @staticmethod
+    def _patch_cam(patch: dict[str, Any]) -> Callable[[dict[str, Any]], dict[str, Any]]:
+        def _fn(s: dict[str, Any]) -> dict[str, Any]:
+            s.setdefault("camera", {}).update(patch)
+            return s
+        return _fn
+
+    @staticmethod
+    def _patch_lighting(patch: dict[str, Any]) -> Callable[[dict[str, Any]], dict[str, Any]]:
+        def _fn(s: dict[str, Any]) -> dict[str, Any]:
+            s.setdefault("lighting", {}).update(patch)
+            return s
+        return _fn
+
+    @staticmethod
+    def _patch_hemi(patch: dict[str, Any]) -> Callable[[dict[str, Any]], dict[str, Any]]:
+        def _fn(s: dict[str, Any]) -> dict[str, Any]:
+            s.setdefault("lighting", {}).setdefault("hemisphere", {}).update(patch)
+            return s
+        return _fn
+
+    @staticmethod
+    def _patch_blocker(patch: dict[str, Any]) -> Callable[[dict[str, Any]], dict[str, Any]]:
+        def _fn(s: dict[str, Any]) -> dict[str, Any]:
+            s.setdefault("lighting", {}).setdefault("shadow_blocker", {}).update(patch)
+            return s
+        return _fn
+
+    @staticmethod
+    def _patch_hdri(patch: dict[str, Any]) -> Callable[[dict[str, Any]], dict[str, Any]]:
+        def _fn(s: dict[str, Any]) -> dict[str, Any]:
+            s.setdefault("lighting", {}).setdefault("hdri", {}).update(patch)
+            return s
+        return _fn
+
+    @staticmethod
+    def _patch_mat(patch: dict[str, Any]) -> Callable[[dict[str, Any]], dict[str, Any]]:
+        def _fn(s: dict[str, Any]) -> dict[str, Any]:
+            s.setdefault("material", {}).update(patch)
+            return s
+        return _fn
+
+    @staticmethod
+    def _patch_vs(patch: dict[str, Any]) -> Callable[[dict[str, Any]], dict[str, Any]]:
+        def _fn(s: dict[str, Any]) -> dict[str, Any]:
+            s.setdefault("value_study", {}).update(patch)
+            return s
+        return _fn
+
+    @staticmethod
+    def _patch_sync_meta(patch: dict[str, Any]) -> Callable[[dict[str, Any]], dict[str, Any]]:
+        def _fn(s: dict[str, Any]) -> dict[str, Any]:
+            s.setdefault("sync_meta", {}).update(patch)
+            return s
+        return _fn
+
+    def _patch_light(self, index: int, patch: dict[str, Any]) -> Callable[[dict[str, Any]], dict[str, Any]]:
+        def _fn(s: dict[str, Any]) -> dict[str, Any]:
+            lights = s.setdefault("lighting", {}).setdefault("lights", [])
+            if 0 <= index < len(lights):
+                lights[index].update(patch)
+                s["lighting"]["active_preset_id"] = None
+            return s
+        return _fn
+
+    def _patch_selected_light(self, patch: dict[str, Any]) -> Callable[[dict[str, Any]], dict[str, Any]]:
+        target_id = self._selected_light_id
+
+        def _fn(s: dict[str, Any]) -> dict[str, Any]:
+            lights = s.setdefault("lighting", {}).setdefault("lights", [])
+            for light in lights:
+                if light.get("id") == target_id:
+                    light.update(patch)
+                    s["lighting"]["active_preset_id"] = None
+                    return s
+            if lights:
+                lights[0].update(patch)
+                s["lighting"]["active_preset_id"] = None
+            return s
+        return _fn
+
+    def _apply_classic(self, preset_id: str) -> None:
+        spec = next((p for p in CLASSIC_PRESETS if p["id"] == preset_id), None)
+        if spec is None:
+            return
+
+        def _fn(s: dict[str, Any]) -> dict[str, Any]:
+            s.setdefault("lighting", {})["active_preset_id"] = preset_id
+            lights = s["lighting"].setdefault("lights", [])
+            if lights:
+                lights[0].update({
+                    "azimuth_deg": spec["azimuth_deg"],
+                    "elevation_deg": spec["elevation_deg"],
+                    "intensity": spec["intensity"],
+                    "kelvin": spec["kelvin"],
+                    "color_mode": "kelvin",
+                    "tint_rgb": [1.0, 1.0, 1.0],
+                })
+            return s
+
+        self._emit_patch(_fn, True)
+
+    def _select_material(self, preset_id: str, *, open_custom_picker: bool = False) -> None:
+        spec = next((m for m in MATERIALS if m["id"] == preset_id), None)
+        if spec is None:
+            return
+        self._emit_patch(
+            self._patch_mat({
+                "preset": preset_id,
+                "roughness": spec["roughness"],
+                "metallic": spec["metallic"],
+                "sss_weight": spec["sss_weight"],
+                "fresnel_rim_weight": spec["fresnel_rim_weight"],
+            }),
+            True,
+        )
+        if open_custom_picker and preset_id == "custom":
+            self._s_albedo._open_picker()
+
+    def _on_delete_simple_asset(self) -> None:
+        aid = str(self._s_asset_combo.currentData() or "")
+        if aid and any(um.asset_id == aid for um in self._user_models):
+            self.delete_user_model_requested.emit(aid)
+
+    def _switch_light_color_mode(self, idx: int, mode: str) -> None:
+        def _fn(s: dict[str, Any]) -> dict[str, Any]:
+            lights = s.get("lighting", {}).get("lights", [])
+            if 0 <= idx < len(lights):
+                light = lights[idx]
+                if mode == "rgb":
+                    tint = light.get("tint_rgb") or [1.0, 1.0, 1.0]
+                    is_neutral = all(abs(float(x) - 1.0) < 1e-3 for x in tint)
+                    seeded = hex_to_linear_rgb(kelvin_to_srgb_hex(float(light.get("kelvin", 5500)))) if is_neutral else tint
+                    light["color_mode"] = "rgb"
+                    light["tint_rgb"] = seeded
+                else:
+                    light["color_mode"] = "kelvin"
+                    light["tint_rgb"] = [1.0, 1.0, 1.0]
+            return s
+        self._emit_patch(_fn, True)
+
+    def _switch_selected_light_color_mode(self, mode: str) -> None:
+        lights = self._state.get("lighting", {}).get("lights", [])
+        idx = next((i for i, light in enumerate(lights) if light.get("id") == self._selected_light_id), 0)
+        self._switch_light_color_mode(idx, mode)
+
+    def _set_light_rgb_hex(self, idx: int, hex_str: str) -> None:
+        self._emit_patch(self._patch_light(idx, {"color_mode": "rgb", "tint_rgb": hex_to_linear_rgb(hex_str)}), True)
+
+    def _set_selected_light_rgb_hex(self, hex_str: str) -> None:
+        self._emit_patch(self._patch_selected_light({"color_mode": "rgb", "tint_rgb": hex_to_linear_rgb(hex_str)}), True)
+
+    def _add_light(self) -> None:
+        def _fn(s: dict[str, Any]) -> dict[str, Any]:
+            lights = s.setdefault("lighting", {}).setdefault("lights", [])
+            if len(lights) >= 4:
+                return s
+            n = len(lights)
+            kind = "fill" if n == 1 else ("rim" if n == 2 else "area")
+            lid = f"{kind}_{n + 1}_{int(s.get('sync_meta', {}).get('revision', 0))}"
+            lights.append({
+                "id": lid,
+                "kind": kind,
+                "azimuth_deg": -140.0 if kind == "rim" else (-55.0 if kind == "fill" else 110.0),
+                "elevation_deg": 28.0 if kind == "rim" else 18.0,
+                "distance": 2.5,
+                "intensity": 1.7 if kind == "rim" else 0.7,
+                "kelvin": 6500 if kind == "rim" else 5600,
+                "color_mode": "kelvin",
+                "tint_rgb": [1.0, 1.0, 1.0],
+                "area_size": [1.2, 1.2],
+                "enabled": True,
+                "muted": False,
+                "solo": False,
+                "casts_shadow": False,
+            })
+            self._selected_light_id = lid
+            return s
+        self._emit_patch(_fn, True)
+
+    def _on_simple_asset_combo(self, _idx: int) -> None:
+        if self._syncing:
+            return
+        aid = str(self._s_asset_combo.currentData() or "")
+        if aid:
+            self.asset_selected.emit(aid)
+
+    def _on_selected_kind_changed(self, _idx: int) -> None:
+        if self._syncing:
+            return
+        kind = str(self._a_kind_combo.currentData() or "key")
+        self._emit_patch(self._patch_selected_light({"kind": kind}), True)
+
+    def _on_save_preset(self) -> None:
+        name = self._p_name_edit.text().strip()
+        if name:
+            self.preset_save_requested.emit(name)
+
+    # ------------------------------------------------------------------
+    # Full State Synchronization
+    # ------------------------------------------------------------------
+    def _rebuild_material_icons(self, custom_hex: str | None = None) -> None:
+        c = get_palette(self._theme)
+        for mat in MATERIALS:
+            swatch_hex = custom_hex if (mat["id"] == "custom" and custom_hex) else str(mat["swatch"])
+            ic = _swatch_icon(swatch_hex, c["border_strong"], 10)
+            for mdict in (self._s_mat_btns, self._c_mat_btns):
+                btn = mdict.get(mat["id"])
+                if btn is not None:
+                    btn.setIcon(ic)
+                    btn.setIconSize(QSize(10, 10))
+
+    def sync_from_state(
+        self,
+        state: dict[str, Any],
+        presets: list[dict[str, Any]],
+        user_models: list[UserModelInfo],
+    ) -> None:
+        self._syncing = True
+        try:
+            self._state = state
+            self._presets = presets
+            self._user_models = user_models
+            c = get_palette(self._theme)
+
+            ui = state.get("ui", {})
+            mode = str(ui.get("mode", "simple"))
+            self._mode = mode
+            self._mode_seg.set_selected(mode)
+            self._mode_stack.setCurrentIndex(0 if mode == "simple" else 1)
+
+            asset = state.get("asset", {})
+            asset_id = str(asset.get("asset_id", "proc_sphere"))
+            lighting = state.get("lighting", {})
+            lights = lighting.get("lights") or []
+            key_light = lights[0] if lights else {"id": "key_1", "kind": "key", "intensity": 2.4, "azimuth_deg": 45.0, "elevation_deg": 42.0, "kelvin": 5500}
+            sel_light = next((light for light in lights if light.get("id") == self._selected_light_id), key_light)
+            self._selected_light_id = str(sel_light.get("id", "key_1"))
+
+            mat = state.get("material", {})
+            vs = state.get("value_study", {})
+            cam = state.get("camera", {})
+            hemi = lighting.get("hemisphere", {})
+            blk = lighting.get("shadow_blocker", {})
+            hdri = lighting.get("hdri", {})
+            active_preset = lighting.get("active_preset_id")
+
+            # Simple Asset Combo
+            self._s_asset_combo.blockSignals(True)
+            self._s_asset_combo.clear()
+            for aid, lbl in BUILTIN_HEAD_MODELS:
+                self._s_asset_combo.addItem(lbl, aid)
+            for aid, lbl in PRIMITIVE_MODELS:
+                self._s_asset_combo.addItem(lbl, aid)
+            for um in user_models:
+                self._s_asset_combo.addItem(f"User · {um.filename}", um.asset_id)
+            cidx = self._s_asset_combo.findData(asset_id)
+            if cidx >= 0:
+                self._s_asset_combo.setCurrentIndex(cidx)
+            self._s_asset_combo.blockSignals(False)
+            is_user_asset = any(um.asset_id == asset_id for um in user_models)
+            self._s_btn_del_model.setVisible(is_user_asset)
+            self._s_btn_del_model.setIcon(render_icon("trash", c["text_secondary"], 13))
+            self._s_btn_del_model.setIconSize(QSize(13, 13))
+
+            # Classic Preset Buttons (update Simple & Advanced separately — never merge keys!)
+            for preset_map in (self._s_preset_btns, self._a_preset_btns):
+                for pid, btn in preset_map.items():
+                    btn.setChecked(active_preset == pid)
+
+            # Simple Key Light
+            k_cm = str(key_light.get("color_mode") or "kelvin")
+            self._s_color_mode.set_selected(k_cm)
+            self._s_key_swatch.set_hex_color(resolve_light_display_hex(key_light))
+            self._s_kelvin.setVisible(k_cm == "kelvin")
+            self._s_kelvin.set_value(float(key_light.get("kelvin", 5500)))
+            self._s_intensity.set_value(round(float(key_light.get("intensity", 2.4)) * 50.0))
+            self._s_azimuth.set_value(float(key_light.get("azimuth_deg", 45.0)))
+            self._s_elevation.set_value(float(key_light.get("elevation_deg", 42.0)))
+            self._s_gizmo_always.setChecked(not bool(ui.get("gizmos_auto_hide", False)))
+
+            # Simple + Adv Material & Clay Swatches (update Simple & Advanced separately!)
+            mat_preset = str(mat.get("preset", "matte_clay"))
+            albedo = str(mat.get("albedo_srgb", "#C4B9AD")).upper()
+            planar = bool(mat.get("planar_shading", False))
+            self._s_planar.setChecked(planar)
+            self._c_planar.setChecked(planar)
+            for mat_map in (self._s_mat_btns, self._c_mat_btns):
+                for mid, btn in mat_map.items():
+                    btn.setChecked(mid == mat_preset)
+            self._rebuild_material_icons(albedo if mat_preset == "custom" else None)
+            self._s_albedo.set_hex_color(albedo)
+            self._c_albedo.set_hex_color(albedo)
+            self._s_custom_box.setVisible(mat_preset == "custom")
+            self._s_rough.set_value(float(mat.get("roughness", 0.55)))
+            self._s_metal.set_value(float(mat.get("metallic", 0.0)))
+            for sw_dict in (self._s_clay_swatches, self._c_clay_swatches):
+                for hx, b in sw_dict.items():
+                    active_sw = albedo == hx
+                    b_col = c["accent_primary"] if active_sw else c["border_strong"]
+                    b.setStyleSheet(
+                        f"background-color: {hx}; border: {'2px' if active_sw else '1px'} solid {b_col}; "
+                        "border-radius: 4px; min-height: 24px; max-height: 24px; padding: 0px;"
+                    )
+            self._s_value_seg.set_selected(str(vs.get("value_mode", "off")))
+
+            # Adv Light Tab
+            n_lights = len(lights)
+            self._a_cap_tag.set_tone("clip" if n_lights >= 4 else "neutral", f"{n_lights}/4 CAP" if n_lights >= 4 else f"{n_lights}/4")
+            self._a_btn_add_light.setVisible(n_lights < 4)
+            self._a_btn_add_light.setText(f"+ Add Light ({n_lights}/4)")
+            self._rebuild_light_rows(lights)
+
+            k_idx = self._a_kind_combo.findData(str(sel_light.get("kind", "key")))
+            if k_idx >= 0:
+                self._a_kind_combo.setCurrentIndex(k_idx)
+            s_cm = str(sel_light.get("color_mode") or "kelvin")
+            self._a_l_color_mode.set_selected(s_cm)
+            self._a_l_swatch.set_hex_color(resolve_light_display_hex(sel_light))
+            self._a_l_kelvin.setVisible(s_cm == "kelvin")
+            self._a_l_kelvin.set_value(float(sel_light.get("kelvin", 5500)))
+            self._a_l_intensity.set_value(round(float(sel_light.get("intensity", 2.4)) * 50.0))
+            area = sel_light.get("area_size") or [1.2, 1.2]
+            self._a_l_softness.set_value(round((float(area[0]) / 3.0) * 100.0))
+            self._a_l_azimuth.set_value(float(sel_light.get("azimuth_deg", 45.0)))
+            self._a_l_elevation.set_value(float(sel_light.get("elevation_deg", 42.0)))
+            self._a_gizmo_always.setChecked(not bool(ui.get("gizmos_auto_hide", False)))
+            self._a_gizmo_show.setChecked(bool(ui.get("gizmos_visible", True)))
+
+            hemi_on = bool(hemi.get("enabled", False))
+            self._a_hemi_toggle.setChecked(hemi_on)
+            self._a_hemi_toggle.setText("On" if hemi_on else "Off")
+            self._a_hemi_sky.set_hex_color(str(hemi.get("sky_hex", "#BFD7FF")))
+            self._a_hemi_gnd.set_hex_color(str(hemi.get("ground_hex", "#4A3F35")))
+            self._a_hemi_int.set_value(float(hemi.get("intensity", 0.35)))
+
+            blk_on = bool(blk.get("enabled", False))
+            self._a_blk_toggle.setChecked(blk_on)
+            self._a_blk_toggle.setText("On" if blk_on else "Off")
+            for w in (self._a_blk_az, self._a_blk_el, self._a_blk_sz):
+                w.setVisible(blk_on)
+            self._a_blk_az.set_value(float(blk.get("azimuth_deg", -35.0)))
+            self._a_blk_el.set_value(float(blk.get("elevation_deg", 25.0)))
+            self._a_blk_sz.set_value(float(blk.get("size", 0.55)))
+
+            self._a_hdri_rot.set_value(float(hdri.get("rotation_deg", 0.0)))
+            self._a_hdri_int.set_value(float(hdri.get("intensity", 0.45)))
+            self._a_notan_bias.set_value(float(vs.get("notan_threshold_bias", 0.0)))
+            self._a_squint_amt.set_value(float(vs.get("squint_amount", 0.65)))
+            self._a_term_col.set_hex_color(str(vs.get("terminator_color_hex", "#3A748A")))
+
+            hdri_src = str(hdri.get("source", "softbox_dome"))
+            for hid, b in self._a_hdri_btns.items():
+                b.setChecked(hid == hdri_src)
+            self._a_btn_import_hdr.setChecked(hdri_src == "custom")
+
+            mat_label = next((m["label"] for m in MATERIALS if m["id"] == mat_preset), "Matte Clay")
+            self._acc_clay.set_meta(str(mat_label))
+            self._acc_planar.setChecked(planar)
+            self._acc_rough.set_value(float(mat.get("roughness", 0.88)))
+
+            head_pose = asset.get("rig_pose_deg", {}).get("head", {})
+            hy, hp, hr = float(head_pose.get("yaw", 0.0)), float(head_pose.get("pitch", 0.0)), float(head_pose.get("roll", 0.0))
+            focal = int(cam.get("focal_length_mm", 85))
+            self._acc_rig.set_meta(f"{focal}mm")
+            self._acc_hyaw.set_value(hy)
+            self._acc_hpitch.set_value(hp)
+
+            # Adv Models Tab
+            self._m_ground_toggle.setChecked(bool(asset.get("ground_plane_enabled", False)))
+            for aid, b in {**self._m_head_btns, **self._m_prim_btns}.items():
+                b.setChecked(aid == asset_id)
+            self._rebuild_user_models(user_models, asset_id)
+            tt = asset.get("turntable_deg", {})
+            self._m_tt_yaw.set_value(float(tt.get("yaw", 0.0)))
+            self._m_tt_pitch.set_value(float(tt.get("pitch", 0.0)))
+            self._m_tt_roll.set_value(float(tt.get("roll", 0.0)))
+
+            # Adv Clay Tab
+            self._c_sss_hex.set_hex_color(str(mat.get("sss_scatter_hex", "#E03D24")))
+            self._c_rough.set_value(float(mat.get("roughness", 0.88)))
+            self._c_metal.set_value(float(mat.get("metallic", 0.0)))
+            self._c_sss.set_value(float(mat.get("sss_weight", 0.0)))
+            self._c_fresnel.set_value(float(mat.get("fresnel_rim_weight", 0.0)))
+
+            # Adv Rig Tab
+            self._r_flip_h.setChecked(bool(cam.get("flip_h", False)))
+            cam_locked = bool(cam.get("locked", False))
+            self._r_lock.setChecked(cam_locked)
+            self._r_lock.setText("Locked" if cam_locked else "Lock")
+            slots = cam.get("slots") or [None, None, None]
+            for i, b in enumerate(self._r_slot_loads):
+                saved = i < len(slots) and slots[i] is not None
+                b.setEnabled(saved)
+                b.setText(f"Cam {i + 1} ·" if saved else f"Cam {i + 1}")
+            self._r_proj.set_selected(str(cam.get("projection", "perspective")))
+            for mm, b in self._r_lens_btns.items():
+                b.setChecked(mm == focal)
+            self._r_ev.set_value(float(lighting.get("exposure_ev", 0.0)))
+            self._r_dist.set_value(float(cam.get("distance", 3.2)))
+            self._r_hyaw.set_value(hy)
+            self._r_hpitch.set_value(hp)
+            self._r_hroll.set_value(hr)
+
+            # Adv Presets Tab
+            live_sync = bool(state.get("sync_meta", {}).get("live_sync_enabled", False))
+            self._p_live_sync.setChecked(live_sync)
+            self._p_sync_tag.set_tone("rim" if live_sync else "neutral", "SYNC" if live_sync else "OFF")
+            self._rebuild_presets_list(presets)
+        finally:
+            self._syncing = False
+
+    def _rebuild_light_rows(self, lights: list[dict[str, Any]]) -> None:
+        c = get_palette(self._theme)
+        clear_layout(self._a_light_list_layout)
+        for idx, light in enumerate(lights):
+            lid = str(light.get("id", f"l_{idx}"))
+            kind = str(light.get("kind", "key"))
+            selected = lid == self._selected_light_id
+            muted = bool(light.get("muted", False))
+            solo = bool(light.get("solo", False))
+            pct = int(round(float(light.get("intensity", 1.0)) * 50.0))
+
+            row_frame = QFrame()
+            row_frame.setObjectName("LightRow")
+            row_frame.setProperty("selected", "true" if selected else "false")
+            row_frame.setProperty("muted", "true" if muted else "false")
+            refresh_widget_style(row_frame)
+
+            h = QHBoxLayout(row_frame)
+            h.setContentsMargins(6, 4, 6, 4)
+            h.setSpacing(5)
+
+            sw = QFrame()
+            sw.setFixedSize(10, 10)
+            sw.setStyleSheet(
+                f"background-color: {resolve_light_display_hex(light)}; "
+                f"border: 1px solid {c['border_strong']}; border-radius: 2px;"
+            )
+            tag = SemanticTag(kind.upper(), _light_tone(kind))
+            tag.set_theme(self._theme)
+
+            name_btn = QPushButton(friendly_light_name(light, idx))
+            name_btn.setStyleSheet(
+                f"background: transparent; border: none; min-height: 20px; padding: 0px; text-align: left; "
+                f"color: {c['text_muted'] if muted else c['text_primary']}; font-size: 12px;"
+            )
+            name_btn.setCursor(CURSOR_POINTING)
+            name_btn.clicked.connect(lambda _c=False, target=lid: self._select_light_row(target))
+
+            pct_lbl = QLabel(f"{pct}%")
+            pct_lbl.setObjectName("NumericReadout")
+            pct_lbl.setFont(make_inter_font(11, FONT_WEIGHT_SEMIBOLD, tabular=True))
+
+            b_solo = QPushButton("S")
+            b_solo.setObjectName("MiniToggle")
+            b_solo.setCheckable(True)
+            b_solo.setChecked(solo)
+            b_solo.setFixedWidth(24)
+            b_solo.setCursor(CURSOR_POINTING)
+            b_solo.clicked.connect(lambda chk, i=idx: self._emit_patch(self._patch_light(i, {"solo": chk}), True))
+
+            b_mute = QPushButton()
+            b_mute.setObjectName("TinyIconBtn")
+            b_mute.setCheckable(True)
+            b_mute.setChecked(muted)
+            b_mute.setCursor(CURSOR_POINTING)
+            b_mute.setIcon(render_icon("eye_off" if muted else "eye", c["text_primary"] if muted else c["text_secondary"], 12))
+            b_mute.setIconSize(QSize(12, 12))
+            b_mute.clicked.connect(lambda chk, i=idx: self._emit_patch(self._patch_light(i, {"muted": chk}), True))
+
+            h.addWidget(sw)
+            h.addWidget(tag)
+            h.addWidget(name_btn, 1)
+            h.addWidget(pct_lbl)
+            h.addWidget(b_solo)
+            h.addWidget(b_mute)
+
+            if idx > 0:
+                b_del = QPushButton()
+                b_del.setObjectName("TinyIconBtn")
+                b_del.setCursor(CURSOR_POINTING)
+                b_del.setIcon(render_icon("trash", c["text_secondary"], 12))
+                b_del.setIconSize(QSize(12, 12))
+                b_del.clicked.connect(lambda _c=False, target=lid: self._remove_light(target))
+                h.addWidget(b_del)
+
+            self._a_light_list_layout.addWidget(row_frame)
+
+    def _select_light_row(self, lid: str) -> None:
+        self._selected_light_id = lid
+        self.sync_from_state(self._state, self._presets, self._user_models)
+
+    def _remove_light(self, lid: str) -> None:
+        def _fn(s: dict[str, Any]) -> dict[str, Any]:
+            lights = s.setdefault("lighting", {}).setdefault("lights", [])
+            if len(lights) <= 1:
+                return s
+            s["lighting"]["lights"] = [light for light in lights if light.get("id") != lid]
+            if self._selected_light_id == lid and s["lighting"]["lights"]:
+                self._selected_light_id = str(s["lighting"]["lights"][0].get("id", "key_1"))
+            return s
+        self._emit_patch(_fn, True)
+
+    def _rebuild_user_models(self, models: list[UserModelInfo], active_id: str) -> None:
+        c = get_palette(self._theme)
+        clear_layout(self._m_user_layout)
+        self._m_user_host.setVisible(bool(models))
+        for um in models:
+            row = QHBoxLayout()
+            row.setSpacing(4)
+            btn = QPushButton(um.filename)
+            btn.setObjectName("OptionButton")
+            btn.setCheckable(True)
+            btn.setChecked(um.asset_id == active_id)
+            btn.setCursor(CURSOR_POINTING)
+            btn.setStyleSheet("text-align: left; padding-left: 8px;")
+            btn.clicked.connect(lambda _c=False, aid=um.asset_id: self.asset_selected.emit(aid))
+
+            b_del = QPushButton()
+            b_del.setObjectName("TinyIconBtn")
+            b_del.setCursor(CURSOR_POINTING)
+            b_del.setIcon(render_icon("trash", c["text_secondary"], 12))
+            b_del.setIconSize(QSize(12, 12))
+            b_del.clicked.connect(lambda _c=False, aid=um.asset_id: self.delete_user_model_requested.emit(aid))
+            row.addWidget(btn, 1)
+            row.addWidget(b_del)
+            self._m_user_layout.addLayout(row)
+
+    def _rebuild_presets_list(self, presets: list[dict[str, Any]]) -> None:
+        c = get_palette(self._theme)
+        self._p_list_title.setText(f"SAVED PRESETS ({len(presets)})")
+        clear_layout(self._p_list_layout)
+        if not presets:
+            lbl = QLabel("No saved presets yet. Save a rig to share across PC & Krita.")
+            lbl.setObjectName("MutedHint")
+            lbl.setWordWrap(True)
+            self._p_list_layout.addWidget(lbl)
+            return
+
+        for p in presets:
+            pid = str(p.get("id", ""))
+            name = str(p.get("name", "Preset"))
+            row = QHBoxLayout()
+            row.setSpacing(4)
+            btn = QPushButton(name)
+            btn.setObjectName("OptionButton")
+            btn.setCursor(CURSOR_POINTING)
+            btn.setStyleSheet("text-align: left; padding-left: 8px;")
+            btn.clicked.connect(lambda _c=False, x=pid: self.preset_load_requested.emit(x))
+
+            b_del = QPushButton()
+            b_del.setObjectName("TinyIconBtn")
+            b_del.setCursor(CURSOR_POINTING)
+            b_del.setIcon(render_icon("trash", c["text_secondary"], 12))
+            b_del.setIconSize(QSize(12, 12))
+            b_del.clicked.connect(lambda _c=False, x=pid: self.preset_delete_requested.emit(x))
+
+            row.addWidget(btn, 1)
+            row.addWidget(b_del)
+            self._p_list_layout.addLayout(row)

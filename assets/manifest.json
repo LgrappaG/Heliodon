@@ -1,0 +1,207 @@
+{
+  "schema_version": 1,
+  "product": "Heliodon",
+  "user_assets_dir_rel": "assets/user",
+  "default_fallback_asset_id": "proc_sphere",
+  "builtin_models": [
+    {
+      "asset_id": "model1",
+      "label": "Model 01 · Sculpted Head",
+      "relative_path": "builtin/model1.glb",
+      "rig_tier": "static_turntable"
+    },
+    {
+      "asset_id": "model2",
+      "label": "Model 02 · Planar Bust Detail",
+      "relative_path": "builtin/model2.glb",
+      "rig_tier": "static_turntable"
+    },
+    {
+      "asset_id": "model3",
+      "label": "Model 03 · Planar Bust Basic",
+      "relative_path": "builtin/model3.glb",
+      "rig_tier": "static_turntable"
+    },
+    {
+      "asset_id": "model4",
+      "label": "Model 04 · Portrait Bust",
+      "relative_path": "builtin/model4.glb",
+      "rig_tier": "static_turntable"
+    },
+    {
+      "asset_id": "model5",
+      "label": "Model 05 · Sculpted Head B",
+      "relative_path": "builtin/model5.glb",
+      "rig_tier": "static_turntable"
+    }
+  ],
+  "procedural_primitives": [
+    {
+      "asset_id": "proc_sphere",
+      "label": "Value Sphere",
+      "generator": "uv_sphere",
+      "rig_tier": "static_turntable",
+      "params": { "rings": 48, "segments": 64, "radius_m": 0.5 }
+    },
+    {
+      "asset_id": "proc_cylinder",
+      "label": "Cylinder Study",
+      "generator": "cylinder",
+      "rig_tier": "static_turntable",
+      "params": { "segments": 48, "height_m": 1.0, "radius_m": 0.35 }
+    },
+    {
+      "asset_id": "proc_box",
+      "label": "Cube Planar Study",
+      "generator": "beveled_box",
+      "rig_tier": "static_turntable",
+      "params": { "size_m": 0.8, "bevel_m": 0.02 }
+    },
+    {
+      "asset_id": "proc_cone",
+      "label": "Cone Study",
+      "generator": "cone",
+      "rig_tier": "static_turntable",
+      "params": { "segments": 48, "height_m": 1.0, "radius_m": 0.42 }
+    },
+    {
+      "asset_id": "proc_torus",
+      "label": "Torus Study",
+      "generator": "torus",
+      "rig_tier": "static_turntable",
+      "params": { "major_segments": 48, "minor_segments": 32, "major_r": 0.34, "minor_r": 0.14 }
+    },
+    {
+      "asset_id": "proc_cluster",
+      "label": "Multi-Form Cluster",
+      "generator": "form_cluster",
+      "rig_tier": "static_turntable",
+      "params": { "forms": ["sphere", "box", "cylinder", "cone"] }
+    }
+  ],
+  "user_supplied_assets": [
+    {
+      "asset_id": "asaro_head",
+      "label": "Asaro Planar Head",
+      "status": "user_supplied",
+      "relative_path": "asaro_head.glb",
+      "accepted_formats": ["glb", "gltf", "obj", "fbx"],
+      "fallback_asset_id": "proc_planar_head",
+      "rig_tier": "static_turntable",
+      "auto_normalize": { "unit_sphere": true, "recompute_missing_normals": true, "mikktspace": true }
+    },
+    {
+      "asset_id": "portrait_bust_neutral",
+      "label": "Neutral Portrait Bust",
+      "status": "user_supplied",
+      "relative_path": "portrait_bust_neutral.glb",
+      "accepted_formats": ["glb", "gltf", "obj", "fbx"],
+      "fallback_asset_id": "proc_bust_proxy",
+      "rig_tier": "skinned_64",
+      "auto_normalize": { "unit_sphere": true, "recompute_missing_normals": true, "mikktspace": true },
+      "bone_map": {
+        "head": ["head", "mixamorig:Head", "Head", "DEF-spine.006"],
+        "neck": ["neck", "mixamorig:Neck", "Neck", "DEF-spine.004"],
+        "eye_l": ["eye_l", "LeftEye", "eye.L", "DEF-eye.L"],
+        "eye_r": ["eye_r", "RightEye", "eye.R", "DEF-eye.R"],
+        "shoulder_l": ["clavicle_l", "mixamorig:LeftShoulder", "shoulder.L", "DEF-shoulder.L"],
+        "shoulder_r": ["clavicle_r", "mixamorig:RightShoulder", "shoulder.R", "DEF-shoulder.R"]
+      }
+    },
+    {
+      "asset_id": "figure_mannequin",
+      "label": "Figure Mannequin",
+      "status": "user_supplied",
+      "relative_path": "figure_mannequin.glb",
+      "accepted_formats": ["glb", "gltf", "obj", "fbx"],
+      "fallback_asset_id": "proc_bust_proxy",
+      "rig_tier": "skinned_64",
+      "auto_normalize": { "unit_sphere": true, "recompute_missing_normals": true, "mikktspace": true },
+      "bone_map": {
+        "head": ["head", "mixamorig:Head", "Head"],
+        "neck": ["neck", "mixamorig:Neck", "Neck"],
+        "eye_l": ["eye_l", "LeftEye", "eye.L"],
+        "eye_r": ["eye_r", "RightEye", "eye.R"],
+        "shoulder_l": ["clavicle_l", "mixamorig:LeftShoulder", "shoulder.L"],
+        "shoulder_r": ["clavicle_r", "mixamorig:RightShoulder", "shoulder.R"]
+      }
+    }
+  ],
+  "procedural_hdris": [
+    {
+      "hdri_id": "softbox_dome",
+      "index": 0,
+      "label": "Softbox Dome",
+      "resolution": [256, 128],
+      "default_intensity": 0.45
+    },
+    {
+      "hdri_id": "north_light",
+      "index": 1,
+      "label": "North Light",
+      "resolution": [256, 128],
+      "default_intensity": 0.50
+    },
+    {
+      "hdri_id": "warm_rim",
+      "index": 2,
+      "label": "Warm Rim",
+      "resolution": [256, 128],
+      "default_intensity": 0.40
+    },
+    {
+      "hdri_id": "golden_sky",
+      "index": 3,
+      "label": "Golden Sky",
+      "resolution": [256, 128],
+      "default_intensity": 0.55
+    }
+  ],
+  "classic_lighting_presets": [
+    {
+      "id": "classic_rembrandt",
+      "name": "Rembrandt",
+      "key_azimuth_deg": 45.0,
+      "key_elevation_deg": 42.0,
+      "key_intensity": 2.4,
+      "key_kelvin": 5200,
+      "hdri_id": "north_light"
+    },
+    {
+      "id": "classic_loop",
+      "name": "Loop",
+      "key_azimuth_deg": 32.0,
+      "key_elevation_deg": 28.0,
+      "key_intensity": 2.2,
+      "key_kelvin": 5600,
+      "hdri_id": "softbox_dome"
+    },
+    {
+      "id": "classic_split",
+      "name": "Split",
+      "key_azimuth_deg": 88.0,
+      "key_elevation_deg": 8.0,
+      "key_intensity": 2.6,
+      "key_kelvin": 4800,
+      "hdri_id": "warm_rim"
+    },
+    {
+      "id": "classic_butterfly",
+      "name": "Butterfly",
+      "key_azimuth_deg": 0.0,
+      "key_elevation_deg": 48.0,
+      "key_intensity": 2.3,
+      "key_kelvin": 5500,
+      "hdri_id": "softbox_dome"
+    },
+    {
+      "id": "classic_rim_drama",
+      "name": "Rim Drama",
+      "key_azimuth_deg": -142.0,
+      "key_elevation_deg": 24.0,
+      "key_intensity": 3.0,
+      "key_kelvin": 6500,
+      "hdri_id": "warm_rim"
+    }
+  ]
+}

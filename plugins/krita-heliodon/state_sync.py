@@ -1,0 +1,440 @@
+"""Canonical HeliodonState helpers, color math, UI prefs, user assets & presets I/O."""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import re
+import shutil
+import time
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable
+
+from .ffi_bridge import FormCoreBridge, FormCoreError
+
+BUILTIN_HEAD_MODELS: tuple[tuple[str, str], ...] = (
+    ("model1", "Model 01 · Sculpted Head"),
+    ("model2", "Model 02 · Planar Bust Detail"),
+    ("model3", "Model 03 · Planar Bust Basic"),
+    ("model4", "Model 04 · Portrait Bust"),
+    ("model5", "Model 05 · Sculpted Head B"),
+)
+
+PRIMITIVE_MODELS: tuple[tuple[str, str], ...] = (
+    ("proc_sphere", "Sphere"),
+    ("proc_box", "Cube"),
+    ("proc_cylinder", "Cylinder"),
+    ("proc_cone", "Cone"),
+    ("proc_torus", "Torus"),
+    ("proc_cluster", "Study Cluster"),
+)
+
+CLASSIC_PRESETS: tuple[dict[str, Any], ...] = (
+    {
+        "id": "classic_rembrandt",
+        "label": "Rembrandt",
+        "azimuth_deg": 45.0,
+        "elevation_deg": 42.0,
+        "intensity": 2.8,
+        "kelvin": 5200,
+    },
+    {
+        "id": "classic_loop",
+        "label": "Loop",
+        "azimuth_deg": 32.0,
+        "elevation_deg": 28.0,
+        "intensity": 2.6,
+        "kelvin": 5500,
+    },
+    {
+        "id": "classic_split",
+        "label": "Split",
+        "azimuth_deg": 88.0,
+        "elevation_deg": 8.0,
+        "intensity": 3.0,
+        "kelvin": 4800,
+    },
+    {
+        "id": "classic_butterfly",
+        "label": "Butterfly",
+        "azimuth_deg": 0.0,
+        "elevation_deg": 50.0,
+        "intensity": 2.7,
+        "kelvin": 5500,
+    },
+    {
+        "id": "classic_rim_drama",
+        "label": "Rim Drama",
+        "azimuth_deg": -140.0,
+        "elevation_deg": 26.0,
+        "intensity": 3.4,
+        "kelvin": 6400,
+    },
+)
+
+MATERIALS: tuple[dict[str, Any], ...] = (
+    {
+        "id": "matte_clay",
+        "label": "Matte Clay",
+        "short": "Clay",
+        "swatch": "#9CA3AF",
+        "roughness": 0.88,
+        "metallic": 0.0,
+        "sss_weight": 0.0,
+        "fresnel_rim_weight": 0.0,
+    },
+    {
+        "id": "skin_sss",
+        "label": "Skin SSS",
+        "short": "Skin",
+        "swatch": "#D69E7E",
+        "roughness": 0.44,
+        "metallic": 0.0,
+        "sss_weight": 0.85,
+        "fresnel_rim_weight": 0.18,
+    },
+    {
+        "id": "metallic",
+        "label": "Metallic",
+        "short": "Metal",
+        "swatch": "#B8C2CE",
+        "roughness": 0.24,
+        "metallic": 0.92,
+        "sss_weight": 0.0,
+        "fresnel_rim_weight": 0.12,
+    },
+    {
+        "id": "fresnel",
+        "label": "Fresnel",
+        "short": "Fresnel",
+        "swatch": "#3A748A",
+        "roughness": 0.5,
+        "metallic": 0.0,
+        "sss_weight": 0.0,
+        "fresnel_rim_weight": 0.9,
+    },
+    {
+        "id": "custom",
+        "label": "Custom",
+        "short": "Custom",
+        "swatch": "#7C9885",
+        "roughness": 0.55,
+        "metallic": 0.0,
+        "sss_weight": 0.0,
+        "fresnel_rim_weight": 0.15,
+    },
+)
+
+CLAY_SWATCHES: tuple[str, ...] = ("#C4B9AD", "#D8C5B4", "#9FA3AB", "#B88B72", "#DFDFDA")
+
+HDRIS: tuple[tuple[str, str], ...] = (
+    ("softbox_dome", "Softbox Dome"),
+    ("north_light", "North Light"),
+    ("warm_rim", "Warm Rim"),
+    ("golden_sky", "Golden Sky"),
+)
+
+LENSES: tuple[int, ...] = (24, 35, 50, 85, 135)
+
+VALUE_MODES_SIMPLE: tuple[tuple[str, str], ...] = (
+    ("off", "Color"),
+    ("oklab", "OKLab"),
+    ("notan_2t", "2T"),
+    ("notan_3t", "3T"),
+)
+
+VALUE_MODES_ADV: tuple[tuple[str, str], ...] = (
+    ("off", "Off"),
+    ("rec709", "Rec709"),
+    ("oklab", "OKLab"),
+    ("notan_2t", "2T"),
+    ("notan_3t", "3T"),
+    ("notan_5t", "5T"),
+    ("silhouette", "Silh"),
+)
+
+LIGHT_KINDS: tuple[str, ...] = ("key", "fill", "rim", "area", "point")
+MESH_EXTS = {".glb", ".gltf", ".obj", ".fbx"}
+HDRI_EXTS = {".hdr"}
+
+
+def srgb_channel_to_linear(c: float) -> float:
+    return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+
+def linear_channel_to_srgb(c: float) -> float:
+    clamped = max(0.0, min(1.0, c))
+    return clamped * 12.92 if clamped <= 0.0031308 else 1.055 * (clamped ** (1.0 / 2.4)) - 0.055
+
+
+def hex_to_linear_rgb(hex_str: str) -> list[float]:
+    clean = hex_str.replace("#", "").strip()
+    if not re.fullmatch(r"[0-9a-fA-F]{6}", clean):
+        return [1.0, 1.0, 1.0]
+    r = int(clean[0:2], 16) / 255.0
+    g = int(clean[2:4], 16) / 255.0
+    b = int(clean[4:6], 16) / 255.0
+    return [srgb_channel_to_linear(r), srgb_channel_to_linear(g), srgb_channel_to_linear(b)]
+
+
+def linear_rgb_to_hex(rgb: list[float] | tuple[float, float, float]) -> str:
+    r = int(round(linear_channel_to_srgb(float(rgb[0])) * 255.0))
+    g = int(round(linear_channel_to_srgb(float(rgb[1])) * 255.0))
+    b = int(round(linear_channel_to_srgb(float(rgb[2])) * 255.0))
+    return f"#{max(0, min(255, r)):02X}{max(0, min(255, g)):02X}{max(0, min(255, b)):02X}"
+
+
+def kelvin_to_srgb_hex(kelvin: float) -> str:
+    k = max(1800.0, min(12000.0, float(kelvin))) / 100.0
+    if k <= 66.0:
+        r = 255.0
+        g = max(0.0, min(255.0, 99.4708 * math.log(max(1e-4, k)) - 161.1195))
+        b = 0.0 if k <= 19.0 else max(0.0, min(255.0, 138.5177 * math.log(k - 10.0) - 305.0448))
+    else:
+        r = max(0.0, min(255.0, 329.6987 * ((k - 60.0) ** -0.1332)))
+        g = max(0.0, min(255.0, 288.1221 * ((k - 60.0) ** -0.0755)))
+        b = 255.0
+    return f"#{int(round(r)):02X}{int(round(g)):02X}{int(round(b)):02X}"
+
+
+def resolve_light_display_hex(light: dict[str, Any]) -> str:
+    if light.get("color_mode") == "rgb":
+        return linear_rgb_to_hex(light.get("tint_rgb") or [1.0, 1.0, 1.0])
+    return kelvin_to_srgb_hex(float(light.get("kelvin", 5500)))
+
+
+def friendly_light_name(light: dict[str, Any], index: int) -> str:
+    kind = str(light.get("kind", "key")).lower()
+    if kind == "key":
+        return "Key Light"
+    if kind == "fill":
+        return "Fill Bounce"
+    if kind == "rim":
+        return "Rim Edge"
+    if kind == "area":
+        return "Strip Area"
+    return f"Point {index + 1}"
+
+
+def short_asset_label(asset_id: str) -> str:
+    short_heads = {
+        "model1": "Model 01",
+        "model2": "Model 02",
+        "model3": "Model 03",
+        "model4": "Model 04",
+        "model5": "Model 05",
+    }
+    if asset_id in short_heads:
+        return short_heads[asset_id]
+    for pid, label in PRIMITIVE_MODELS:
+        if pid == asset_id:
+            return label
+    return asset_id[:16]
+
+
+def short_material_label(preset_id: str) -> str:
+    for m in MATERIALS:
+        if m["id"] == preset_id:
+            return str(m["short"])
+    return "Clay"
+
+
+def sanitize_asset_id(raw: str) -> str:
+    out = "".join(c if (c.isascii() and (c.isalnum() or c in "_-")) else "_" for c in raw)[:128]
+    return out or "imported_asset"
+
+
+def default_data_dir() -> Path:
+    appdata = os.environ.get("APPDATA", "").strip()
+    if appdata:
+        return Path(appdata) / "Heliodon"
+    return Path.home() / ".heliodon"
+
+
+@dataclass
+class UserModelInfo:
+    asset_id: str
+    filename: str
+    path: Path
+    size_bytes: int
+
+
+def user_models_dir(data_dir: Path) -> Path:
+    return data_dir / "assets" / "user"
+
+
+def list_user_models(data_dir: Path) -> list[UserModelInfo]:
+    udir = user_models_dir(data_dir)
+    if not udir.is_dir():
+        return []
+    out: list[UserModelInfo] = []
+    for entry in sorted(udir.iterdir(), key=lambda p: p.name.lower()):
+        if entry.is_file() and entry.suffix.lower() in MESH_EXTS:
+            out.append(
+                UserModelInfo(
+                    asset_id=sanitize_asset_id(entry.stem),
+                    filename=entry.name,
+                    path=entry,
+                    size_bytes=entry.stat().st_size,
+                )
+            )
+    return out
+
+
+def stage_imported_model(src_path: Path, data_dir: Path) -> Path:
+    """Copies imported mesh into `assets/user/` so it stays selectable across sessions."""
+    udir = user_models_dir(data_dir)
+    udir.mkdir(parents=True, exist_ok=True)
+    safe_stem = sanitize_asset_id(src_path.stem)
+    dest = udir / f"{safe_stem}{src_path.suffix.lower()}"
+    if src_path.resolve() != dest.resolve():
+        shutil.copy2(src_path, dest)
+    return dest
+
+
+def delete_user_model(asset_id: str, data_dir: Path) -> bool:
+    for model in list_user_models(data_dir):
+        if model.asset_id == asset_id:
+            model.path.unlink(missing_ok=True)
+            return True
+    return False
+
+
+@dataclass
+class KritaUiPrefs:
+    mode: str = "simple"
+    theme: str = "dark_studio"
+    detent: str = "collapsed"
+    active_tab: str = "lighting"
+
+    @classmethod
+    def load(cls, data_dir: Path) -> "KritaUiPrefs":
+        path = data_dir / "krita_ui.json"
+        if not path.is_file():
+            return cls()
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return cls()
+        mode = raw.get("mode", "simple")
+        theme = raw.get("theme", "dark_studio")
+        detent = raw.get("detent", "collapsed")
+        active_tab = raw.get("active_tab", "lighting")
+        return cls(
+            mode=mode if mode in ("simple", "advanced") else "simple",
+            theme=theme if theme in ("dark_studio", "editorial_light") else "dark_studio",
+            detent=detent if detent in ("collapsed", "half", "expanded") else "collapsed",
+            active_tab=active_tab if active_tab in ("lighting", "assets", "material", "rig", "presets") else "lighting",
+        )
+
+    def save(self, data_dir: Path) -> None:
+        data_dir.mkdir(parents=True, exist_ok=True)
+        path = data_dir / "krita_ui.json"
+        tmp = data_dir / "krita_ui.json.tmp"
+        payload = {
+            "schema_version": 1,
+            "mode": self.mode,
+            "theme": self.theme,
+            "detent": self.detent,
+            "active_tab": self.active_tab,
+        }
+        tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        os.replace(tmp, path)
+
+
+def export_presets_bundle_json(presets: list[dict[str, Any]], out_path: Path) -> None:
+    bundle = {
+        "schema_version": 1,
+        "bundle_type": "heliodon_preset_bundle",
+        "exported_at_ms": int(time.time() * 1000),
+        "presets": presets,
+    }
+    tmp = out_path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(bundle, indent=2), encoding="utf-8")
+    os.replace(tmp, out_path)
+
+
+def import_presets_bundle_json(src_path: Path, presets_dir: Path) -> int:
+    raw = json.loads(src_path.read_text(encoding="utf-8"))
+    if isinstance(raw, dict) and raw.get("bundle_type") == "heliodon_preset_bundle":
+        items = raw.get("presets", [])
+    elif isinstance(raw, list):
+        items = raw
+    elif isinstance(raw, dict) and "lighting" in raw and "material" in raw:
+        items = [raw]
+    else:
+        raise ValueError("Unsupported preset JSON format")
+
+    presets_dir.mkdir(parents=True, exist_ok=True)
+    imported = 0
+    for item in items:
+        if not isinstance(item, dict) or "lighting" not in item or "material" not in item:
+            continue
+        pid = str(item.get("id") or uuid.uuid4())
+        safe_id = re.sub(r"[^A-Za-z0-9_-]", "_", pid)[:64] or str(uuid.uuid4())
+        entry = {
+            "schema_version": 1,
+            "id": safe_id,
+            "name": str(item.get("name") or "Imported Preset")[:64],
+            "category": str(item.get("category") or "custom"),
+            "builtin": False,
+            "created_at_ms": int(item.get("created_at_ms") or time.time() * 1000),
+            "updated_at_ms": int(time.time() * 1000),
+            "source_app": str(item.get("source_app") or "krita_docker"),
+            "asset_id": str(item.get("asset_id") or "proc_sphere"),
+            "lighting": item["lighting"],
+            "material": item["material"],
+        }
+        if "camera" in item:
+            entry["camera"] = item["camera"]
+        if "value_study" in item:
+            entry["value_study"] = item["value_study"]
+        dst = presets_dir / f"{safe_id}.json"
+        tmp = presets_dir / f"{safe_id}.json.tmp"
+        tmp.write_text(json.dumps(entry, indent=2), encoding="utf-8")
+        os.replace(tmp, dst)
+        imported += 1
+    return imported
+
+
+class StateMutator:
+    """Applies atomic JSON patches on top of fresh `bridge.export_state()` with undo gestures."""
+
+    def __init__(self, bridge: FormCoreBridge) -> None:
+        self._bridge = bridge
+
+    def mutate(
+        self,
+        updater: Callable[[dict[str, Any]], dict[str, Any]],
+        *,
+        record_undo: bool = True,
+    ) -> dict[str, Any]:
+        current = self._bridge.export_state()
+        if record_undo:
+            self._bridge.begin_gesture()
+        try:
+            nxt = updater(current)
+            meta = nxt.setdefault("sync_meta", {})
+            meta["revision"] = int(meta.get("revision", 0)) + 1
+            meta["updated_at_ms"] = int(time.time() * 1000)
+            meta["source_app"] = "krita_docker"
+            self._bridge.apply_state(nxt)
+            if meta.get("live_sync_enabled"):
+                try:
+                    self._bridge.session_sync_write()
+                except FormCoreError:
+                    pass
+            return nxt
+        finally:
+            if record_undo:
+                try:
+                    self._bridge.commit_gesture()
+                except FormCoreError:
+                    pass
+
+    def apply_on_current(self, updater: Callable[[dict[str, Any]], dict[str, Any]]) -> dict[str, Any]:
+        """Applies patch during an open gesture (e.g. active ScrubSlider drag)."""
+        return self.mutate(updater, record_undo=False)

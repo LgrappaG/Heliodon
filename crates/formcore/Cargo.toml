@@ -1,0 +1,27 @@
+[package]
+name = "formcore"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Heliodon shared 3-stage wgpu/WGSL 3D lighting, form, and value-study core."
+
+[features]
+default = ["native-fs", "bytemuck"]
+native-fs = []
+bytemuck = ["dep:bytemuck"]
+wasm = ["bytemuck", "uuid/js"]
+
+[dependencies]
+wgpu.workspace = true
+glam.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+png.workspace = true
+bytemuck = { workspace = true, optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+pollster.workspace = true
+
+[dev-dependencies]
+naga.workspace = true

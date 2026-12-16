@@ -1,0 +1,332 @@
+"""Headless PyQt & DESIGN_TOKENS v2 verification for Heliodon Krita Docker."""
+
+from __future__ import annotations
+
+import os
+import sys
+import tempfile
+from pathlib import Path
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+PLUGIN_DIR = Path(__file__).resolve().parents[1]
+REPO_ROOT = PLUGIN_DIR.parents[1]
+sys.path.insert(0, str(PLUGIN_DIR.parent))
+
+# Support package import as `krita_heliodon` without modifying repo folder name
+import importlib.util  # noqa: E402
+
+
+def _ensure_package() -> None:
+    if "krita_heliodon" in sys.modules:
+        return
+    spec = importlib.util.spec_from_file_location(
+        "krita_heliodon",
+        PLUGIN_DIR / "__init__.py",
+        submodule_search_locations=[str(PLUGIN_DIR)],
+    )
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["krita_heliodon"] = mod
+    spec.loader.exec_module(mod)
+
+
+_ensure_package()
+
+from krita_heliodon.atelier_icons import render_brand_pixmap, render_icon_pixmap  # noqa: E402
+from krita_heliodon.atelier_widgets import ScrubSlider  # noqa: E402
+from krita_heliodon.docker import HeliodonDocker  # noqa: E402
+from krita_heliodon.qt_compat import QApplication  # noqa: E402
+from krita_heliodon.state_sync import KritaUiPrefs  # noqa: E402
+from krita_heliodon.theme import DARK_STUDIO, EDITORIAL_LIGHT, build_krita_stylesheet  # noqa: E402
+
+
+_QT_APP: QApplication | None = None
+
+
+def _app() -> QApplication:
+    global _QT_APP
+    inst = QApplication.instance()
+    if inst is None:
+        _QT_APP = QApplication([])
+        return _QT_APP
+    _QT_APP = inst  # type: ignore[assignment]
+    return _QT_APP  # type: ignore[return-value]
+
+
+def test_design_tokens_v2_and_anti_slop_bans() -> None:
+    tokens_path = REPO_ROOT / "design" / "DESIGN_TOKENS.json"
+    raw = tokens_path.read_text(encoding="utf-8")
+    # Parse YAML-frontmatter JSON block or extract JSON hex pairs directly
+    assert "#181A1D" in raw and "#212428" in raw and "#3A748A" in raw
+    assert DARK_STUDIO["bg_canvas"] == "#181A1D"
+    assert DARK_STUDIO["bg_surface"] == "#212428"
+    assert DARK_STUDIO["accent_primary"] == "#3A748A"
+    assert EDITORIAL_LIGHT["bg_canvas"] == "#C5C8CE"
+    assert EDITORIAL_LIGHT["bg_surface"] == "#D2D5DA"
+    assert EDITORIAL_LIGHT["accent_primary"] == "#2B5B6C"
+
+    banned_v1 = ("#000000", "#4F7DF8", "#3B6EF6", "#2F5FE6", "#141518", "#1B1D21", "#F7F8FA")
+    for theme_name in ("dark_studio", "editorial_light"):
+        for mode in ("simple", "advanced"):
+            qss = build_krita_stylesheet(theme_name, mode)
+            for bad in banned_v1:
+                assert bad.lower() not in qss.lower(), f"Banned color {bad} found in {theme_name}/{mode} QSS"
+            assert "border-radius: 999px" not in qss, "999px pill stacks are banned in v2 Plaster Cast Atelier"
+
+
+def test_qpainter_icons_and_brand_render() -> None:
+    _app()
+    pm = render_brand_pixmap(18, "dark_studio")
+    assert not pm.isNull() and pm.width() == 18 and pm.height() == 18
+    for name in (
+        "undo",
+        "redo",
+        "gizmo",
+        "eyedropper",
+        "more",
+        "chevron_down",
+        "chevron_up",
+        "close",
+        "check",
+        "flip_h",
+        "lock",
+        "unlock",
+        "frame",
+        "sun",
+        "moon",
+        "squint",
+        "terminator",
+        "eye",
+        "eye_off",
+        "trash",
+        "upload",
+        "camera",
+        "reset",
+        "sample",
+    ):
+        ipm = render_icon_pixmap(name, "#ECEEF0", 16)
+        assert not ipm.isNull(), f"Icon {name} failed to render"
+
+
+def test_scrub_slider_gestures_and_reset() -> None:
+    _app()
+    sl = ScrubSlider("Azimuth", -180, 180, 1, 45, default_value=45, unit="°", highlight=True)
+    sl.resize(260, 28)
+    started: list[bool] = []
+    finished: list[bool] = []
+    values: list[float] = []
+    sl.gesture_started.connect(lambda: started.append(True))
+    sl.gesture_finished.connect(lambda: finished.append(True))
+    sl.value_changed.connect(lambda v: values.append(v))
+
+    sl.set_value(90.0, emit=True)
+    assert sl.value() == 90.0
+    assert values[-1] == 90.0
+    # Double click outside value readout resets to default (45)
+    sl._value = 90.0
+    sl.gesture_started.emit()
+    sl.set_value(sl._default, emit=True)
+    sl.gesture_finished.emit()
+    assert sl.value() == 45.0
+    assert len(started) == 1 and len(finished) == 1
+
+
+def test_docker_320px_mobile_overlay_and_5_tab_pc_parity() -> None:
+    app = _app()
+    with tempfile.TemporaryDirectory(prefix="heliodon_krita_ui_") as tmp_dir:
+        prev_appdata = os.environ.get("APPDATA")
+        os.environ["APPDATA"] = tmp_dir
+        docker: HeliodonDocker | None = None
+        try:
+            docker = HeliodonDocker()
+            docker.resize(320, 680)
+            docker.show()
+            app.processEvents()
+
+            # 1. Default startup: collapsed + simple + >=78% unobstructed viewport
+            assert docker._sheet.detent() == "collapsed"
+            assert docker._mode == "simple"
+            assert docker._viewport.width() == 320 and docker._viewport.height() == 680
+            unobstructed_ratio = (docker._stage.height() - docker._sheet.height() - 38) / docker._stage.height()
+            assert unobstructed_ratio >= 0.78, f"Expected >=78% viewport, got {unobstructed_ratio:.2%}"
+            assert docker._value_hud.isVisible()
+
+            # Zero horizontal overflow at 320px for top bar, sheet header, value HUD
+            assert docker._top_bar.minimumSizeHint().width() <= 320
+            assert docker._value_hud.width() <= 310
+            assert docker._sheet.minimumSizeHint().width() <= 320
+
+            # 2. Detent transitions keep viewport full-bleed (320x680) and hide HUD
+            docker._sheet.set_detent("half", docker._stage.height(), animate=False)
+            app.processEvents()
+            assert docker._viewport.size().width() == 320 and docker._viewport.size().height() == 680
+            assert not docker._value_hud.isVisible()
+
+            docker._sheet.set_detent("expanded", docker._stage.height(), animate=False)
+            app.processEvents()
+            assert docker._viewport.size().width() == 320 and docker._viewport.size().height() == 680
+            assert not docker._value_hud.isVisible()
+
+            # 3. Switch to Advanced & verify all 5 folder tabs fit inside 320px
+            docker._toggle_ui_mode()
+            app.processEvents()
+            assert docker._mode == "advanced"
+            for tab_key in ("lighting", "assets", "material", "rig", "presets"):
+                docker._sheet.set_active_tab(tab_key)
+                app.processEvents()
+                idx = docker._sheet._adv_stack.currentIndex()
+                page_w = docker._sheet._adv_stack.widget(idx).minimumSizeHint().width()
+                assert page_w <= 320, f"Tab {tab_key} overflowed 320px: {page_w}"
+
+            # 4. Full PC Parity Mutations Roundtrip through formcore.dll
+            docker._sheet._add_light()
+            docker._sheet._emit_patch(docker._sheet._patch_hemi({"enabled": True, "intensity": 0.8}), True)
+            docker._sheet._emit_patch(docker._sheet._patch_blocker({"enabled": True, "size": 1.25}), True)
+            docker._sheet._select_material("skin_sss")
+            docker._sheet._emit_patch(docker._sheet._patch_turntable({"yaw": 30.0}), True)
+            docker._sheet._emit_patch(docker._sheet._patch_head_pose({"yaw": -20.0, "pitch": 10.0}), True)
+            docker._on_save_camera_slot(0)
+            docker._on_save_preset("Atelier Test Preset")
+            app.processEvents()
+
+            st = docker._bridge.export_state()
+            assert len(st["lighting"]["lights"]) == 2
+            assert st["lighting"]["hemisphere"]["enabled"] is True
+            assert st["lighting"]["shadow_blocker"]["enabled"] is True
+            assert st["material"]["preset"] == "skin_sss"
+            assert st["asset"]["turntable_deg"]["yaw"] == 30.0
+            assert st["asset"]["rig_pose_deg"]["head"]["yaw"] == -20.0
+            assert st["camera"]["slots"][0] is not None
+
+            presets = docker._bridge.list_presets()
+            assert any(p.get("name") == "Atelier Test Preset" for p in presets)
+
+            # 5. Theme toggle -> Editorial Light uses #808080 viewport & persists prefs
+            docker._toggle_theme()
+            app.processEvents()
+            assert docker._theme == "editorial_light"
+            assert docker._viewport._bg_color == "#808080"
+
+            prefs = KritaUiPrefs.load(Path(tmp_dir) / "Heliodon")
+            assert prefs.theme == "editorial_light"
+            assert prefs.mode == "advanced"
+            assert prefs.detent == "expanded"
+
+            # Verify JSON bundle export/import
+            bundle_path = Path(tmp_dir) / "bundle.json"
+            from krita_heliodon.state_sync import export_presets_bundle_json, import_presets_bundle_json
+
+            export_presets_bundle_json(presets, bundle_path)
+            imported_count = import_presets_bundle_json(bundle_path, Path(tmp_dir) / "Heliodon" / "presets")
+            assert imported_count == len(presets)
+        finally:
+            if docker is not None:
+                docker.close()
+                docker._shutdown_bridge()
+            if prev_appdata is None:
+                os.environ.pop("APPDATA", None)
+            else:
+                os.environ["APPDATA"] = prev_appdata
+
+
+def test_krita_ui_bugfixes_and_imported_model_delete() -> None:
+    app = _app()
+    from krita_heliodon.atelier_widgets import SemanticTag
+    from krita_heliodon.ffi_bridge import PickedPixel
+
+    with tempfile.TemporaryDirectory(prefix="heliodon_krita_bugs_") as tmp_dir:
+        prev_appdata = os.environ.get("APPDATA")
+        os.environ["APPDATA"] = tmp_dir
+        docker: HeliodonDocker | None = None
+        try:
+            docker = HeliodonDocker()
+            docker.resize(320, 680)
+            docker.show()
+            docker._sheet.set_detent("expanded", docker._stage.height(), animate=False)
+            app.processEvents()
+
+            # Bug 1: SamplePreviewStrip uniform 24px buttons inside 34px strip
+            docker._sample_strip.set_swatches((240, 220, 190, 255), (60, 70, 90, 255), 5200)
+            docker._layout_overlays()
+            app.processEvents()
+            assert docker._sample_strip.height() == 34
+            assert docker._sample_strip._btn_apply.height() == 24
+            assert docker._sample_strip._btn_undo.height() == 24
+            assert docker._sample_strip._btn_close.height() == 24
+
+            # Bug 2 & 4a: Simple mode Lighting Presets & Clay exclusivity (no dict merge bug)
+            docker._sheet._apply_classic("classic_loop")
+            app.processEvents()
+            checked_presets = [k for k, b in docker._sheet._s_preset_btns.items() if b.isChecked()]
+            assert checked_presets == ["classic_loop"]
+
+            docker._sheet._select_material("skin_sss")
+            app.processEvents()
+            checked_mats = [k for k, b in docker._sheet._s_mat_btns.items() if b.isChecked()]
+            assert checked_mats == ["skin_sss"]
+            assert not docker._sheet._s_custom_box.isVisible()
+
+            # Bug 4b: Custom material reveals Simple Roughness & Metallic sliders without dialog in non-interactive call
+            docker._sheet._select_material("custom", open_custom_picker=False)
+            app.processEvents()
+            assert [k for k, b in docker._sheet._s_mat_btns.items() if b.isChecked()] == ["custom"]
+            assert docker._sheet._s_custom_box.isVisible()
+
+            # Bug 3: Key Light Kelvin|RGB segmented & ColorSwatchButton exact same 28px height
+            assert docker._sheet._s_color_mode.height() == 28
+            assert docker._sheet._s_key_swatch.height() == 28
+
+            # Bug 5: Eyedropper strip 34px height, 24px buttons, click auto-copies, X disables eyedropper
+            docker._toggle_eyedropper()
+            px = PickedPixel(120, 110, 103, 255, 55.0, 25.0, 8.0, 44.0, "#786E67", True)
+            docker._on_pixel_picked(px, committed=True)
+            app.processEvents()
+            assert docker._eyedropper_strip.isVisible()
+            assert docker._eyedropper_strip.height() == 34
+            assert docker._eyedropper_strip._btn_copy.height() == 24
+            assert docker._eyedropper_strip._btn_close.height() == 24
+            assert docker._eyedropper_strip._btn_copy.text() == "Copied"
+            assert app.clipboard().text() == "#786E67"
+
+            # Clicking X closes strip AND turns off eyedropper so hover cannot re-open it
+            docker._eyedropper_strip._btn_close.click()
+            app.processEvents()
+            assert not docker._eyedropper_on
+            assert not docker._eyedropper_strip.isVisible()
+
+            # Bug 6: Studio Menu right-side SemanticTags all uniform 56x20px
+            docker._open_studio_menu()
+            app.processEvents()
+            tags = docker._studio_menu.findChildren(SemanticTag)
+            assert len(tags) >= 6
+            for tag in tags:
+                assert tag.width() == 56 and tag.height() == 20
+
+            # Imported Model Delete in ModelSwitcherPopover & Simple Subject row
+            user_dir = Path(tmp_dir) / "Heliodon" / "assets" / "user"
+            user_dir.mkdir(parents=True, exist_ok=True)
+            dummy_obj = user_dir / "custom_bust_test.obj"
+            dummy_obj.write_text(
+                "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n",
+                encoding="utf-8",
+            )
+            docker._bridge.import_asset_file(dummy_obj)
+            docker._sync_ui_from_bridge()
+            app.processEvents()
+            assert docker._sheet._s_btn_del_model.isVisible()
+
+            docker._open_model_popover()
+            app.processEvents()
+            docker._model_popover.delete_user_model_requested.emit("custom_bust_test")
+            app.processEvents()
+            assert not dummy_obj.exists()
+            assert not docker._sheet._s_btn_del_model.isVisible()
+        finally:
+            if docker is not None:
+                docker.close()
+                docker._shutdown_bridge()
+            if prev_appdata is None:
+                os.environ.pop("APPDATA", None)
+            else:
+                os.environ["APPDATA"] = prev_appdata

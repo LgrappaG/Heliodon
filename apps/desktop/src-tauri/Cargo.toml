@@ -1,0 +1,23 @@
+[workspace]
+
+[package]
+name = "heliodon-desktop"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "Heliodon Windows PC Studio — Tauri v2 host + FormCore native backend"
+
+[lib]
+name = "heliodon_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+formcore = { path = "../../../crates/formcore" }
+formcore-io = { path = "../../../crates/formcore-io" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+bytemuck = "1.25.2"

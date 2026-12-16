@@ -1,0 +1,131 @@
+// Heliodon (ProjectY) — Locked GPU Uniform Contracts (WGSL)
+// Rule: 100% std140 / WebGPU 16-byte aligned. ZERO `vec3<f32>` inside uniform structs.
+// Every struct here MUST mirror `contracts/gpu_uniforms.rs` byte-for-byte.
+
+const MAX_LIGHTS: u32 = 4u;
+const MAX_JOINTS: u32 = 64u;
+
+// Light kind enums (LightGpu.flags_and_meta.x)
+const LIGHT_KIND_KEY: u32   = 0u;
+const LIGHT_KIND_FILL: u32  = 1u;
+const LIGHT_KIND_RIM: u32   = 2u;
+const LIGHT_KIND_AREA: u32  = 3u;
+const LIGHT_KIND_POINT: u32 = 4u;
+
+// Light bitflags (LightGpu.flags_and_meta.y)
+const LIGHT_FLAG_ENABLED: u32      = 1u;
+const LIGHT_FLAG_MUTED: u32        = 2u;
+const LIGHT_FLAG_SOLO: u32         = 4u;
+const LIGHT_FLAG_CASTS_SHADOW: u32 = 8u;
+
+// Material preset IDs (MaterialUniforms.material_flags.x)
+const MATERIAL_PRESET_MATTE_CLAY: u32 = 0u;
+const MATERIAL_PRESET_SKIN_SSS: u32   = 1u;
+const MATERIAL_PRESET_METALLIC: u32   = 2u;
+const MATERIAL_PRESET_FRESNEL: u32    = 3u;
+const MATERIAL_PRESET_CUSTOM: u32     = 4u;
+
+// Material flags (MaterialUniforms.material_flags.w)
+const MATERIAL_FLAG_PLANAR_SHADING: u32 = 1u;
+const MATERIAL_FLAG_GROUND_PLANE: u32   = 2u;
+
+// Tonemap modes (PostProcessUniforms.modes_packed.x)
+const TONEMAP_NEUTRAL: u32 = 0u;
+const TONEMAP_AGX: u32     = 1u;
+
+// Value / Notan modes (PostProcessUniforms.modes_packed.y)
+const VALUE_MODE_OFF: u32        = 0u;
+const VALUE_MODE_REC709: u32     = 1u;
+const VALUE_MODE_OKLAB_L: u32    = 2u;
+const VALUE_MODE_NOTAN_2T: u32   = 3u;
+const VALUE_MODE_NOTAN_3T: u32   = 4u;
+const VALUE_MODE_NOTAN_5T: u32   = 5u;
+const VALUE_MODE_SILHOUETTE: u32 = 6u;
+
+// Post overlay flags (PostProcessUniforms.modes_packed.z)
+const POST_OVERLAY_TERMINATOR: u32             = 1u;
+const POST_OVERLAY_CALIBRATED_GRAY_FRAME: u32  = 2u;
+const POST_OVERLAY_CALIBRATED_GRAY_BG: u32     = 4u;
+const POST_OVERLAY_FLIP_H: u32                 = 8u;
+
+// Gizmo state flags (GizmoLightGpu.kind_state.y)
+const GIZMO_STATE_SELECTED: u32   = 1u;
+const GIZMO_STATE_HOVERED: u32    = 2u;
+const GIZMO_STATE_DRAGGING: u32   = 4u;
+const GIZMO_STATE_MUTED: u32      = 8u;
+const GIZMO_STATE_SOLO: u32       = 16u;
+const GIZMO_STATE_SHOW_GAUGE: u32 = 32u;
+
+// Rig tier (SkinningUniforms.skin_meta.y)
+const RIG_TIER_STATIC_TURNTABLE: u32 = 0u;
+const RIG_TIER_SKINNED_64: u32       = 1u;
+
+// Total size: 256 bytes (16 * 16)
+struct CameraUniforms {
+    view_proj: mat4x4<f32>,       // offset 0   (64B)
+    inv_view_proj: mat4x4<f32>,   // offset 64  (64B)
+    view: mat4x4<f32>,            // offset 128 (64B)
+    camera_pos_fov: vec4<f32>,    // offset 192 (16B): xyz=world_pos, w=fov_rad
+    viewport_params: vec4<f32>,   // offset 208 (16B): x=w_px, y=h_px, z=1/w_px, w=1/h_px
+    clip_and_proj: vec4<f32>,     // offset 224 (16B): x=near, y=far, z=is_ortho(0/1), w=focal_mm
+    model_turntable: vec4<f32>,   // offset 240 (16B): x=yaw_rad, y=pitch_rad, z=roll_rad, w=dpr
+};
+
+// Total size: 64 bytes (4 * 16)
+struct LightGpu {
+    position_or_dir: vec4<f32>,     // offset 0  (16B): xyz=unit_dir(key/fill/rim) or world_pos(area/point), w=area_width_or_radius
+    color_intensity: vec4<f32>,     // offset 16 (16B): xyz=linear_rgb, w=intensity_linear
+    area_tangent_height: vec4<f32>, // offset 32 (16B): xyz=softbox_right_axis, w=area_height
+    flags_and_meta: vec4<u32>,      // offset 48 (16B): x=kind, y=flags, z=kelvin_u32, w=reserved
+};
+
+// Total size: 448 bytes (64 + 256 + 8*16)
+struct LightRigUniforms {
+    key_light_view_proj: mat4x4<f32>, // offset 0   (64B)
+    lights: array<LightGpu, 4>,       // offset 64  (256B)
+    hdri_params: vec4<f32>,           // offset 320 (16B): x=rot_rad, y=intensity, z=ambient_floor, w=exposure_linear
+    shadow_params: vec4<f32>,         // offset 336 (16B): x=map_size_px, y=normal_offset_bias, z=pcf_radius_texels, w=shadow_strength
+    rig_counts: vec4<u32>,            // offset 352 (16B): x=active_count(1..4), y=solo_idx_or_max_u32, z=hdri_idx, w=tier_level(1|2)
+    canvas_key_tint: vec4<f32>,       // offset 368 (16B): xyz=linear_rgb, w=strength(0..1)
+    canvas_shadow_tint: vec4<f32>,    // offset 384 (16B): xyz=linear_rgb, w=reserved
+    hemi_sky_intensity: vec4<f32>,    // offset 400 (16B): xyz=linear_sky_rgb, w=bounce_intensity
+    hemi_ground_enabled: vec4<f32>,   // offset 416 (16B): xyz=linear_ground_rgb, w=enabled(0/1)
+    blocker_params: vec4<f32>,        // offset 432 (16B): x=enabled(0/1), y=az_rad, z=el_rad, w=size
+};
+
+// Total size: 64 bytes (4 * 16)
+struct MaterialUniforms {
+    base_color_roughness: vec4<f32>, // offset 0  (16B): xyz=linear_albedo, w=roughness
+    surface_params: vec4<f32>,       // offset 16 (16B): x=metallic, y=sss_weight, z=sss_curvature_scale, w=fresnel_rim_weight
+    sss_scatter_color: vec4<f32>,    // offset 32 (16B): xyz=linear_scatter_rgb, w=fresnel_power
+    material_flags: vec4<u32>,       // offset 48 (16B): x=preset_id, y=has_albedo_tex, z=has_normal_tex, w=planar_and_ground_flags
+};
+
+// Total size: 80 bytes (5 * 16)
+struct PostProcessUniforms {
+    backdrop_color_alpha: vec4<f32>,    // offset 0  (16B): xyz=linear_backdrop_rgb, w=transparent_export_flag(0/1)
+    value_notan_params: vec4<f32>,      // offset 16 (16B): x=notan_threshold_bias, y=terminator_width_px, z=terminator_opacity, w=squint_amount
+    terminator_color_squint: vec4<f32>, // offset 32 (16B): xyz=linear_terminator_rgb, w=squint_contrast_boost
+    modes_packed: vec4<u32>,            // offset 48 (16B): x=tonemap_mode, y=value_mode, z=overlay_flags, w=output_needs_srgb_encode
+    resolution_info: vec4<f32>,         // offset 64 (16B): x=w_px, y=h_px, z=1/w_px, w=1/h_px
+};
+
+// Total size: 4112 bytes (64*64 + 16)
+struct SkinningUniforms {
+    joint_matrices: array<mat4x4<f32>, 64>, // offset 0    (4096B)
+    skin_meta: vec4<u32>,                   // offset 4096 (16B): x=joint_count, y=rig_tier, z=reserved0, w=reserved1
+};
+
+// Total size: 64 bytes (4 * 16)
+struct GizmoLightGpu {
+    world_pos_radius: vec4<f32>,  // offset 0  (16B): xyz=world_pos, w=world_radius
+    color_alpha: vec4<f32>,       // offset 16 (16B): xyz=linear_rgb, w=opacity
+    aim_dir_intensity: vec4<f32>, // offset 32 (16B): xyz=unit_aim_dir_toward_subject, w=intensity_norm(0..1)
+    kind_state: vec4<u32>,        // offset 48 (16B): x=light_kind, y=state_flags, z=reserved0, w=reserved1
+};
+
+// Total size: 272 bytes (256 + 16)
+struct GizmoUniforms {
+    gizmos: array<GizmoLightGpu, 4>, // offset 0   (256B)
+    gizmo_meta: vec4<u32>,           // offset 256 (16B): x=count(0..4), y=pass_mode(0=front,1=occluded_back), z=reserved0, w=reserved1
+};

@@ -1,0 +1,100 @@
+{
+  "$schema": "https://design-tokens.github.io/community-group/format/",
+  "product": "Heliodon",
+  "version": "2.0.0",
+  "direction": "UI B — Plaster Cast Atelier + Logo A (Gnomon Monolith, Prussian Slate)",
+  "figma": {
+    "fileKey": "GzwaF1JjQMcT28rh7Xa5IQ",
+    "fileUrl": "https://www.figma.com/design/GzwaF1JjQMcT28rh7Xa5IQ",
+    "pageName": "01_Tokens_&_Components",
+    "multiModeNative": false,
+    "note": "Dark Studio and Editorial Light share identical token keys; Editorial Light uses cool neutral stone/metal (zero cream)."
+  },
+  "themes": {
+    "darkStudio": {
+      "collectionId": "VariableCollectionId:1:2",
+      "modeId": "1:0",
+      "colors": {
+        "bg/canvas": { "value": "#181A1D", "cssVar": "--bg-canvas", "androidToken": "HeliodonColors.bgCanvas" },
+        "bg/surface": { "value": "#212428", "cssVar": "--bg-surface", "androidToken": "HeliodonColors.bgSurface" },
+        "bg/elevated": { "value": "#2A2E34", "cssVar": "--bg-elevated", "androidToken": "HeliodonColors.bgElevated" },
+        "border/hairline": { "value": "#343942", "cssVar": "--border-hairline", "androidToken": "HeliodonColors.borderHairline" },
+        "border/strong": { "value": "#454C58", "cssVar": "--border-strong", "androidToken": "HeliodonColors.borderStrong" },
+        "text/primary": { "value": "#ECEEF0", "cssVar": "--text-primary", "androidToken": "HeliodonColors.textPrimary" },
+        "text/secondary": { "value": "#A6ACB6", "cssVar": "--text-secondary", "androidToken": "HeliodonColors.textSecondary" },
+        "text/muted": { "value": "#828995", "cssVar": "--text-muted", "androidToken": "HeliodonColors.textMuted" },
+        "accent/primary": { "value": "#3A748A", "cssVar": "--accent-primary", "androidToken": "HeliodonColors.accentPrimary" },
+        "accent/button-bg": { "value": "#3A748A", "cssVar": "--accent-button-bg", "androidToken": "HeliodonColors.accentButtonBg" },
+        "accent/on-button": { "value": "#F5F7F9", "cssVar": "--accent-on-button", "androidToken": "HeliodonColors.accentOnButton" },
+        "accent/soft": { "value": "#22363F", "cssVar": "--accent-soft", "androidToken": "HeliodonColors.accentSoft" },
+        "viewport/bg": { "value": "#1D1F24", "cssVar": "--viewport-bg", "androidToken": "HeliodonColors.viewportBg" },
+        "viewport/calibrated-gray": { "value": "#808080", "cssVar": "--viewport-calibrated-gray", "androidToken": "HeliodonColors.viewportCalibratedGray" },
+        "slot/key-bg": { "value": "#22363F", "cssVar": "--pill-key-bg", "androidToken": "HeliodonColors.pillKeyBg" },
+        "slot/key-fg": { "value": "#78B7CE", "cssVar": "--pill-key-fg", "androidToken": "HeliodonColors.pillKeyFg" },
+        "slot/rim-bg": { "value": "#1C2E2B", "cssVar": "--pill-rim-bg", "androidToken": "HeliodonColors.pillRimBg" },
+        "slot/rim-fg": { "value": "#6DB5A8", "cssVar": "--pill-rim-fg", "androidToken": "HeliodonColors.pillRimFg" },
+        "slot/warm-bg": { "value": "#30281E", "cssVar": "--pill-warm-bg", "androidToken": "HeliodonColors.pillWarmBg" },
+        "slot/warm-fg": { "value": "#D9A462", "cssVar": "--pill-warm-fg", "androidToken": "HeliodonColors.pillWarmFg" },
+        "slot/clip-bg": { "value": "#342023", "cssVar": "--pill-clip-bg", "androidToken": "HeliodonColors.pillClipBg" },
+        "slot/clip-fg": { "value": "#E07A7A", "cssVar": "--pill-clip-fg", "androidToken": "HeliodonColors.pillClipFg" }
+      }
+    },
+    "editorialLight": {
+      "collectionId": "VariableCollectionId:1:3",
+      "modeId": "1:1",
+      "colors": {
+        "bg/canvas": { "value": "#C5C8CE", "cssVar": "--bg-canvas", "androidToken": "HeliodonColors.bgCanvas" },
+        "bg/surface": { "value": "#D2D5DA", "cssVar": "--bg-surface", "androidToken": "HeliodonColors.bgSurface" },
+        "bg/elevated": { "value": "#C2C6CC", "cssVar": "--bg-elevated", "androidToken": "HeliodonColors.bgElevated" },
+        "border/hairline": { "value": "#9CA2AC", "cssVar": "--border-hairline", "androidToken": "HeliodonColors.borderHairline" },
+        "border/strong": { "value": "#7D8490", "cssVar": "--border-strong", "androidToken": "HeliodonColors.borderStrong" },
+        "text/primary": { "value": "#181A1D", "cssVar": "--text-primary", "androidToken": "HeliodonColors.textPrimary" },
+        "text/secondary": { "value": "#3D424B", "cssVar": "--text-secondary", "androidToken": "HeliodonColors.textSecondary" },
+        "text/muted": { "value": "#545A65", "cssVar": "--text-muted", "androidToken": "HeliodonColors.textMuted" },
+        "accent/primary": { "value": "#2B5B6C", "cssVar": "--accent-primary", "androidToken": "HeliodonColors.accentPrimary" },
+        "accent/button-bg": { "value": "#2B5B6C", "cssVar": "--accent-button-bg", "androidToken": "HeliodonColors.accentButtonBg" },
+        "accent/on-button": { "value": "#FFFFFF", "cssVar": "--accent-on-button", "androidToken": "HeliodonColors.accentOnButton" },
+        "accent/soft": { "value": "#B5C7CE", "cssVar": "--accent-soft", "androidToken": "HeliodonColors.accentSoft" },
+        "viewport/bg": { "value": "#808080", "cssVar": "--viewport-bg", "androidToken": "HeliodonColors.viewportBg" },
+        "viewport/calibrated-gray": { "value": "#808080", "cssVar": "--viewport-calibrated-gray", "androidToken": "HeliodonColors.viewportCalibratedGray" },
+        "slot/key-bg": { "value": "#B5C7CE", "cssVar": "--pill-key-bg", "androidToken": "HeliodonColors.pillKeyBg" },
+        "slot/key-fg": { "value": "#1F4957", "cssVar": "--pill-key-fg", "androidToken": "HeliodonColors.pillKeyFg" },
+        "slot/rim-bg": { "value": "#B8C9C6", "cssVar": "--pill-rim-bg", "androidToken": "HeliodonColors.pillRimBg" },
+        "slot/rim-fg": { "value": "#1E524B", "cssVar": "--pill-rim-fg", "androidToken": "HeliodonColors.pillRimFg" },
+        "slot/warm-bg": { "value": "#CCC3B6", "cssVar": "--pill-warm-bg", "androidToken": "HeliodonColors.pillWarmBg" },
+        "slot/warm-fg": { "value": "#784D18", "cssVar": "--pill-warm-fg", "androidToken": "HeliodonColors.pillWarmFg" },
+        "slot/clip-bg": { "value": "#CEBABA", "cssVar": "--pill-clip-bg", "androidToken": "HeliodonColors.pillClipBg" },
+        "slot/clip-fg": { "value": "#8A2424", "cssVar": "--pill-clip-fg", "androidToken": "HeliodonColors.pillClipFg" }
+      }
+    }
+  },
+  "spacingAndRadius": {
+    "collectionId": "VariableCollectionId:1:48",
+    "modeId": "1:2",
+    "spacing": {
+      "space/1": { "value": 4, "unit": "px" },
+      "space/2": { "value": 8, "unit": "px" },
+      "space/3": { "value": 12, "unit": "px" },
+      "space/4": { "value": 16, "unit": "px" },
+      "space/6": { "value": 24, "unit": "px" },
+      "space/8": { "value": 32, "unit": "px" }
+    },
+    "radius": {
+      "radius/control": { "value": 4, "unit": "px" },
+      "radius/panel": { "value": 8, "unit": "px" },
+      "radius/tab": { "value": 7, "unit": "px" }
+    },
+    "stroke": {
+      "stroke/hairline": { "value": 1, "unit": "px" },
+      "stroke/icon": { "value": 1.6, "unit": "px" }
+    },
+    "density": {
+      "simple": { "panelPad": { "value": 16, "unit": "px" }, "sectionGap": { "value": 16, "unit": "px" }, "controlHeight": { "value": 32, "unit": "px" } },
+      "advanced": { "panelPad": { "value": 14, "unit": "px" }, "sectionGap": { "value": 12, "unit": "px" }, "controlHeight": { "value": 28, "unit": "px" } }
+    }
+  },
+  "typography": {
+    "fontFamily": "Inter",
+    "numericFeatures": ["tnum"]
+  }
+}

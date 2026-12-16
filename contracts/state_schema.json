@@ -1,0 +1,261 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://heliodon.app/contracts/state_schema.json",
+  "title": "HeliodonRuntimeState",
+  "description": "Locked cross-platform state snapshot and opt-in session.json sync payload shared by Windows PC, Krita Embedded Docker, and Android.",
+  "type": "object",
+  "additionalProperties": true,
+  "required": [
+    "schema_version",
+    "sync_meta",
+    "ui",
+    "asset",
+    "camera",
+    "lighting",
+    "material",
+    "value_study",
+    "canvas_sample"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "sync_meta": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["session_id", "revision", "updated_at_ms", "source_app", "live_sync_enabled"],
+      "properties": {
+        "session_id": { "type": "string", "format": "uuid" },
+        "revision": { "type": "integer", "minimum": 0 },
+        "updated_at_ms": { "type": "integer", "minimum": 0 },
+        "source_app": { "type": "string", "enum": ["desktop_pc", "krita_docker", "android"] },
+        "live_sync_enabled": { "type": "boolean", "default": false }
+      }
+    },
+    "ui": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["mode", "theme", "calibrated_gray_backdrop", "calibrated_gray_frame"],
+      "properties": {
+        "mode": { "type": "string", "enum": ["simple", "advanced"], "default": "simple" },
+        "theme": { "type": "string", "enum": ["dark_studio", "editorial_light"], "default": "dark_studio" },
+        "calibrated_gray_backdrop": { "type": "boolean", "default": false },
+        "calibrated_gray_frame": { "type": "boolean", "default": false },
+        "gizmos_visible": { "type": "boolean", "default": true },
+        "gizmos_auto_hide": { "type": "boolean", "default": true }
+      }
+    },
+    "asset": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["asset_id", "turntable_deg", "rig_pose_deg"],
+      "properties": {
+        "asset_id": { "type": "string", "minLength": 1, "default": "asaro_head" },
+        "ground_plane_enabled": { "type": "boolean", "default": false },
+        "turntable_deg": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["yaw", "pitch", "roll"],
+          "properties": {
+            "yaw": { "type": "number", "minimum": -180, "maximum": 180 },
+            "pitch": { "type": "number", "minimum": -90, "maximum": 90 },
+            "roll": { "type": "number", "minimum": -180, "maximum": 180 }
+          }
+        },
+        "rig_pose_deg": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["head", "neck", "eye_l", "eye_r", "shoulder_l", "shoulder_r"],
+          "properties": {
+            "head": { "$ref": "#/$defs/euler3" },
+            "neck": { "$ref": "#/$defs/euler3" },
+            "eye_l": { "$ref": "#/$defs/euler3" },
+            "eye_r": { "$ref": "#/$defs/euler3" },
+            "shoulder_l": { "$ref": "#/$defs/euler3" },
+            "shoulder_r": { "$ref": "#/$defs/euler3" }
+          }
+        }
+      }
+    },
+    "camera": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["yaw_deg", "pitch_deg", "distance", "target", "projection", "focal_length_mm"],
+      "properties": {
+        "yaw_deg": { "type": "number" },
+        "pitch_deg": { "type": "number", "minimum": -89.0, "maximum": 89.0 },
+        "distance": { "type": "number", "exclusiveMinimum": 0.1, "maximum": 50.0 },
+        "target": {
+          "type": "array",
+          "items": { "type": "number" },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "projection": { "type": "string", "enum": ["perspective", "ortho"], "default": "perspective" },
+        "focal_length_mm": { "type": "integer", "enum": [24, 35, 50, 85, 135], "default": 85 },
+        "locked": { "type": "boolean", "default": false },
+        "flip_h": { "type": "boolean", "default": false },
+        "slots": { "type": "array", "minItems": 3, "maxItems": 3 }
+      }
+    },
+    "lighting": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["exposure_ev", "active_preset_id", "hdri", "lights"],
+      "properties": {
+        "exposure_ev": { "type": "number", "minimum": -6.0, "maximum": 6.0, "default": 0.0 },
+        "active_preset_id": { "type": ["string", "null"] },
+        "hemisphere": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean", "default": false },
+            "sky_hex": { "type": "string", "pattern": "^#[0-9A-Fa-f]{6}$", "default": "#BFD7FF" },
+            "ground_hex": { "type": "string", "pattern": "^#[0-9A-Fa-f]{6}$", "default": "#4A3F35" },
+            "intensity": { "type": "number", "minimum": 0.0, "maximum": 3.0, "default": 0.35 }
+          }
+        },
+        "shadow_blocker": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean", "default": false },
+            "azimuth_deg": { "type": "number", "minimum": -180, "maximum": 180, "default": -35 },
+            "elevation_deg": { "type": "number", "minimum": -90, "maximum": 90, "default": 25 },
+            "size": { "type": "number", "minimum": 0.1, "maximum": 3.0, "default": 0.55 }
+          }
+        },
+        "hdri": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["source", "custom_path", "rotation_deg", "intensity"],
+          "properties": {
+            "source": {
+              "type": "string",
+              "enum": ["softbox_dome", "north_light", "warm_rim", "golden_sky", "custom"]
+            },
+            "custom_path": { "type": ["string", "null"] },
+            "rotation_deg": { "type": "number", "minimum": 0, "maximum": 360 },
+            "intensity": { "type": "number", "minimum": 0, "maximum": 5.0 }
+          }
+        },
+        "lights": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 4,
+          "items": { "$ref": "#/$defs/lightEntry" }
+        }
+      }
+    },
+    "material": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["preset", "albedo_srgb", "roughness", "metallic", "sss_weight", "fresnel_rim_weight"],
+      "properties": {
+        "preset": { "type": "string", "enum": ["matte_clay", "skin_sss", "metallic", "fresnel", "custom"] },
+        "albedo_srgb": { "type": "string", "pattern": "^#[0-9A-Fa-f]{6}$" },
+        "roughness": { "type": "number", "minimum": 0.04, "maximum": 1.0 },
+        "metallic": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        "sss_weight": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        "fresnel_rim_weight": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        "planar_shading": { "type": "boolean", "default": false },
+        "sss_scatter_hex": { "type": "string", "pattern": "^#[0-9A-Fa-f]{6}$", "default": "#E03D24" }
+      }
+    },
+    "value_study": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "tonemap",
+        "value_mode",
+        "notan_threshold_bias",
+        "terminator_enabled",
+        "terminator_color_hex",
+        "squint_enabled",
+        "squint_amount"
+      ],
+      "properties": {
+        "tonemap": { "type": "string", "enum": ["neutral", "agx"], "default": "agx" },
+        "value_mode": {
+          "type": "string",
+          "enum": ["off", "rec709", "oklab", "notan_2t", "notan_3t", "notan_5t", "silhouette"],
+          "default": "off"
+        },
+        "notan_threshold_bias": { "type": "number", "minimum": -0.5, "maximum": 0.5, "default": 0.0 },
+        "terminator_enabled": { "type": "boolean", "default": false },
+        "terminator_color_hex": { "type": "string", "pattern": "^#[0-9A-Fa-f]{6}$", "default": "#4F7DF8" },
+        "squint_enabled": { "type": "boolean", "default": false },
+        "squint_amount": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.65 }
+      }
+    },
+    "canvas_sample": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["active", "auto_apply", "key_hex", "mid_hex", "shadow_hex", "estimated_kelvin"],
+      "properties": {
+        "active": { "type": "boolean", "default": false },
+        "auto_apply": { "type": "boolean", "default": true },
+        "key_hex": { "type": "string", "pattern": "^#[0-9A-Fa-f]{6}$" },
+        "mid_hex": { "type": "string", "pattern": "^#[0-9A-Fa-f]{6}$" },
+        "shadow_hex": { "type": "string", "pattern": "^#[0-9A-Fa-f]{6}$" },
+        "estimated_kelvin": { "type": "integer", "minimum": 1800, "maximum": 12000 }
+      }
+    }
+  },
+  "$defs": {
+    "euler3": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["yaw", "pitch", "roll"],
+      "properties": {
+        "yaw": { "type": "number", "minimum": -180, "maximum": 180 },
+        "pitch": { "type": "number", "minimum": -180, "maximum": 180 },
+        "roll": { "type": "number", "minimum": -180, "maximum": 180 }
+      }
+    },
+    "lightEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "kind",
+        "azimuth_deg",
+        "elevation_deg",
+        "distance",
+        "intensity",
+        "kelvin",
+        "tint_rgb",
+        "area_size",
+        "enabled",
+        "muted",
+        "solo",
+        "casts_shadow"
+      ],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "kind": { "type": "string", "enum": ["key", "fill", "rim", "area", "point"] },
+        "azimuth_deg": { "type": "number", "minimum": -180, "maximum": 180 },
+        "elevation_deg": { "type": "number", "minimum": -90, "maximum": 90 },
+        "distance": { "type": "number", "exclusiveMinimum": 0.1, "maximum": 50.0 },
+        "intensity": { "type": "number", "minimum": 0.0, "maximum": 20.0 },
+        "kelvin": { "type": "integer", "minimum": 1800, "maximum": 12000 },
+        "color_mode": { "type": "string", "enum": ["kelvin", "rgb"], "default": "kelvin" },
+        "tint_rgb": {
+          "type": "array",
+          "items": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "area_size": {
+          "type": "array",
+          "items": { "type": "number", "exclusiveMinimum": 0.0, "maximum": 20.0 },
+          "minItems": 2,
+          "maxItems": 2
+        },
+        "enabled": { "type": "boolean" },
+        "muted": { "type": "boolean" },
+        "solo": { "type": "boolean" },
+        "casts_shadow": { "type": "boolean" }
+      }
+    }
+  }
+}

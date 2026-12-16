@@ -1,0 +1,16 @@
+[package]
+name = "formcore-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "C99 FFI DLL bridge for Heliodon (contracts/formcore.h) with catch_unwind armor and double-buffered mailbox."
+
+[lib]
+name = "formcore"
+crate-type = ["cdylib"]
+
+[dependencies]
+formcore = { path = "../formcore" }
+formcore-io = { path = "../formcore-io" }
+png.workspace = true
+serde_json.workspace = true
