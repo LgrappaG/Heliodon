@@ -1,0 +1,30 @@
+name: Feature, Preset, or Asset Request
+description: Suggest an artist workflow improvement, new lighting preset, study head, or platform support.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: category
+    attributes:
+      label: Category
+      options:
+        - Artist Workflow / UI Feature
+        - Lighting Preset or Material
+        - Built-in 3D Study Asset (CC0/GPL-compatible)
+        - Platform Support (Linux, macOS, etc.)
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: What painting or lighting problem does this solve?
+      description: Describe how this helps when studying form, light, or values.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Behavior
+      description: Describe how you envision this working inside PC Studio, Krita, or Android.
+    validations:
+      required: true

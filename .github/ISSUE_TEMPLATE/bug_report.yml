@@ -1,0 +1,51 @@
+name: Bug Report
+description: Report a crash, rendering glitch, or UI problem in Heliodon.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      options:
+        - Windows PC Studio
+        - Krita Docker (Windows x64)
+        - Android APK
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Heliodon Version
+      placeholder: "v0.1.0"
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: OS / Krita / Device Details
+      placeholder: "e.g., Windows 11, RTX 3060, Krita 5.3.5 (or Pixel 7, Android 15)"
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Open...
+        2. Click...
+        3. Observe...
+    validations:
+      required: true
+  - type: textarea
+    id: expected_actual
+    attributes:
+      label: Expected vs Actual Behavior
+      description: Tell us what you expected to see and what actually happened.
+    validations:
+      required: true
+  - type: textarea
+    id: extra
+    attributes:
+      label: Screenshots or Logs (optional)
+      description: Drag and drop screenshots/GIFs or paste terminal/Krita errors here.

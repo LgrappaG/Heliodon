@@ -1,103 +1,81 @@
 # Heliodon
 
-Heliodon is a 3D lighting, form, and value reference instrument for 2D illustrators, running on Windows PC, inside Krita as a narrow dockable panel, and on Android.
+Heliodon is a calibrated 3D lighting, form, and value reference tool for 2D illustrators, available on Windows PC, inside Krita as a dockable panel, and on Android.
 
 ![Heliodon Windows PC Studio](media/pc-studio.gif)
 
-A standard 3D viewport fights painters because dark `#000000` UI chrome skews perceived value, scene tools bury key light controls behind camera gizmos, and continuous render loops burn GPU cycles while you draw. Heliodon keeps the viewport calibrated to `#1D1F24` Dark Studio or 50% neutral gray (`#808080`), isolates a shared three-stage `wgpu`/WGSL renderer (`formcore`) that drops to 0% GPU usage when idle, and exposes lighting, optical lens, and tonal breakdowns in one pass.
+Unlike general 3D model viewers, Heliodon keeps the workspace calibrated to dark studio neutral or 50% middle gray (`#808080`) with zero pure `#000000` crush, so light falloff, shadow shapes, and tonal values read accurately while you paint.
 
-## What It Does
+## What You Can Do
 
 <img align="right" width="235" src="media/pc-compact.jpg" alt="Heliodon PC Compact Always-on-Top Overlay" />
 
-All three targets run the same Rust `formcore` rendering pipeline: depth shadow pass, forward HDR + `R8Unorm` terminator mask, and a post-resolve pass for OKLab / Rec.709 grayscale, Notan 2-tone / 3-tone / 5-tone thresholding, and single-pass 13-tap Vogel-disk squint blur.
-
-- **Lighting rig & presets:** 1 to 4 lights (`Key`, `Fill`, `Area`, `Rim`) with Kelvin temperature (`#FFEDDE` / RGB), solo/mute switches, and 5 studio defaults (`Rembrandt`, `Loop`, `Split`, `Butterfly`, `Rim Drama`).
-- **Subjects & import:** 5 embedded sculpted busts (`Model 01`–`Model 05`), 6 procedural geometry primitives, plus drag-and-drop import/deletion for custom `.glb`, `.gltf`, `.obj`, `.fbx`, and `.hdr` files normalized into `%APPDATA%\Heliodon\assets\user\` (Windows).
-- **Materials & camera:** `Matte Clay`, `Skin SSS`, `Metallic`, `Fresnel`, and custom albedo/roughness/metallic controls alongside `24mm`–`135mm` perspective or orthographic framing.
-- **PC Compact mode:** Collapses Windows PC Studio into a pin-on-top translucent reference overlay (`Opacity 100%`) with quick value and framing toggles.
-- **Krita bridge:** Docks down to `320px` width inside Krita 5 (PyQt5) and Krita 6 (PyQt6), samples `64×64` patches from your active painting document into a 3-swatch color temperature strip (`Apply` / `Undo`), pastes references or stamps a paint layer directly onto the canvas, and stays synced with PC Studio presets via `%APPDATA%\Heliodon\`.
+- **Direct lighting & presets:** Drag lights straight in the viewport or switch between 5 classic portrait setups (`Rembrandt`, `Loop`, `Split`, `Butterfly`, `Rim Drama`).
+- **4-light studio rig:** Shape Key, Fill, Area, and Rim lights independently using Kelvin color temperature or custom RGB with solo and mute toggles.
+- **Value & shadow checks:** Toggle grayscale (perceptual OKLab or Rec.709), 2/3/5-tone Notan blocks, Squint blur, shadow terminator line, and a 50% gray calibration backdrop.
+- **Heads, forms & custom imports:** Study 5 built-in sculpted heads and 6 basic geometry primitives, or drop in your own `.glb`, `.gltf`, `.obj`, `.fbx`, and `.hdr` files (and delete imported ones right from the list).
+- **Materials & lenses:** Switch between `Matte Clay`, `Skin SSS`, `Metallic`, `Fresnel`, or custom roughness/metallic shaders with `24mm`–`135mm` lenses or orthographic projection.
+- **PC Compact mode:** Shrink the desktop window into a pin-on-top translucent overlay (`Opacity 100%`) beside your canvas.
+- **Krita canvas bridge:** Sample colors straight from your active Krita painting into the 3D rig's light temperature, paste the lighted bust as a reference image, or stamp it onto a paint layer while staying synced with PC Studio presets.
 
 <br clear="both" />
 
 ## Download & Install
 
-Grab the archive for your platform from the [v0.1.0 Release](https://github.com/LgrappaG/Heliodon/releases/tag/v0.1.0).
+Grab the files for your platform from the [v0.1.0 Release](https://github.com/LgrappaG/Heliodon/releases/tag/v0.1.0).
 
 ### Windows PC Studio (`Heliodon-v0.1.0-windows-x64-portable.zip`)
 
-1. Download `Heliodon-v0.1.0-windows-x64-portable.zip` and extract it to any folder.
+1. Download `Heliodon-v0.1.0-windows-x64-portable.zip` and extract it anywhere.
 2. Run `heliodon-desktop.exe`.
 
-Requires Windows 10/11 x64 and Microsoft Edge WebView2 (pre-installed on Windows 11). Built-in models are embedded in the binary; presets and imported assets are stored in `%APPDATA%\Heliodon\`.
+Requires Windows 10/11 x64 and Microsoft Edge WebView2 (pre-installed on Windows 11). Built-in heads are bundled inside the executable; presets and imported models are saved under `%APPDATA%\Heliodon\`.
 
-### Krita Docker — Windows x64 (`Heliodon-v0.1.0-krita-win64.zip`)
+### Krita Plugin — Windows x64 (`Heliodon-v0.1.0-krita-win64.zip`)
 
 ![Heliodon Krita Docker](media/krita-docker.gif)
 
-Supports Krita 5 (`PyQt5`) and Krita 6 (`PyQt6`) on Windows x64. Close Krita before installing so `formcore.dll` is not file-locked.
+Supports **Krita 5** and **Krita 6** on Windows x64 (`320px` minimum docker width).
 
-**PowerShell installer (recommended):**
+**Option 1 — Import directly inside Krita (recommended for first-time install):**
 
-1. Download and extract `Heliodon-v0.1.0-krita-win64.zip`.
-2. Right-click inside the extracted folder or run PowerShell:
-   ```powershell
-   powershell -NoProfile -ExecutionPolicy Bypass -File install_krita.ps1
-   ```
-3. Launch Krita, open `Settings -> Configure Krita -> Python Plugin Manager`, enable **Heliodon**, and restart Krita.
+1. Download `Heliodon-v0.1.0-krita-win64.zip` (keep it zipped).
+2. In Krita, open `Tools -> Scripts -> Import Python Plugin from File...` and select the `.zip`.
+3. Confirm enabling **Heliodon**, then restart Krita.
 4. Open `Settings -> Dockers -> Heliodon`.
 
-**Manual install:**
+**Option 2 — Update an existing install or install manually:**
 
-Copy both the `krita_heliodon\` folder (containing `*.py`, `fonts\`, and `formcore.dll`) and `heliodon.desktop` into `%APPDATA%\krita\pykrita\`, then enable **Heliodon** in Krita's Python Plugin Manager and restart.
+Close Krita first so `formcore.dll` is not in use, extract the zip, and run:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File install_krita.ps1
+```
+
+Or copy `krita_heliodon\` and `krita_heliodon.desktop` into `%APPDATA%\krita\pykrita\`, then enable **Heliodon** in `Settings -> Configure Krita -> Python Plugin Manager` and restart Krita.
 
 ### Android (`Heliodon-v0.1.0-android.apk`)
 
-Requires Android 8.0+ (API 26+, `arm64-v8a` or `x86_64`). `v0.1.0` is debug-signed for direct sideloading.
+Requires Android 8.0+ (API 26+, `arm64-v8a` or `x86_64`). `v0.1.0` is debug-signed for sideloading.
 
 1. Download `Heliodon-v0.1.0-android.apk` on your phone or tablet.
-2. Open the `.apk`, allow installation from unknown apps for your browser or file manager if prompted, and complete setup.
+2. Tap the `.apk`, allow installing from unknown apps for your browser or file manager if asked, and finish setup.
 
-Or install over USB with ADB:
+Or install from PC via ADB:
 
 ```powershell
 adb install Heliodon-v0.1.0-android.apk
 ```
 
-## Building from Source
+## Contributing & Community
 
-Prerequisites: Rust (`rustc` + `cargo`), Node.js 20+ with `pnpm`, Python 3.10+ (for Krita tests/lint), and Android SDK/NDK with `cargo-ndk` if rebuilding native Android `.so` binaries.
+Ideas, bug reports, portrait lighting presets, CC0/GPL-compatible 3D study heads, Linux/macOS packaging, and Krita 6 or Android device testing are welcome.
 
-**Core renderer tests & checks:**
-
-```powershell
-cargo test -p formcore
-```
-
-**Windows PC Studio (Tauri v2 + React):**
-
-```powershell
-pnpm --dir apps/desktop install
-pnpm --dir apps/desktop test -- --run
-pnpm --dir apps/desktop tauri build --no-bundle
-```
-
-**Krita C ABI DLL & local plugin install (Windows):**
-
-```powershell
-cargo build --release -p formcore-ffi
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install_krita_win.ps1
-```
-
-**Android APK:**
-
-Build `libformcore_jni.so` into `apps/android/app/src/main/jniLibs/` first, then package with Gradle:
-
-```powershell
-cargo ndk -t arm64-v8a -t x86_64 -o apps/android/app/src/main/jniLibs build --release --manifest-path crates/formcore-jni/Cargo.toml
-cd apps/android
-.\gradlew.bat assembleDebug
-```
+- Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request.
+- Read [BUILDING.md](BUILDING.md) for architecture notes, shader pipeline details, and local build commands.
+- Share lighting setups, ask questions, or propose ideas in [Discussions](https://github.com/LgrappaG/Heliodon/discussions).
+- Report bugs or request features in [Issues](https://github.com/LgrappaG/Heliodon/issues).
+- View project contributors on [Contributors](https://github.com/LgrappaG/Heliodon/graphs/contributors).
 
 ## License
 
