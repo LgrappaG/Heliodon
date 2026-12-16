@@ -6,12 +6,9 @@ Heliodon is a 3D lighting, form, and value reference instrument for 2D illustrat
 
 A standard 3D viewport fights painters because dark `#000000` UI chrome skews perceived value, scene tools bury key light controls behind camera gizmos, and continuous render loops burn GPU cycles while you draw. Heliodon keeps the viewport calibrated to `#1D1F24` Dark Studio or 50% neutral gray (`#808080`), isolates a shared three-stage `wgpu`/WGSL renderer (`formcore`) that drops to 0% GPU usage when idle, and exposes lighting, optical lens, and tonal breakdowns in one pass.
 
-<p align="center">
-  <img src="media/krita-docker.gif" alt="Heliodon Krita Docker at narrow width alongside canvas" width="60%" />
-  <img src="media/pc-compact.jpg" alt="Heliodon PC Compact Always-on-Top Overlay" width="32%" />
-</p>
-
 ## What It Does
+
+<img align="right" width="235" src="media/pc-compact.jpg" alt="Heliodon PC Compact Always-on-Top Overlay" />
 
 All three targets run the same Rust `formcore` rendering pipeline: depth shadow pass, forward HDR + `R8Unorm` terminator mask, and a post-resolve pass for OKLab / Rec.709 grayscale, Notan 2-tone / 3-tone / 5-tone thresholding, and single-pass 13-tap Vogel-disk squint blur.
 
@@ -20,6 +17,8 @@ All three targets run the same Rust `formcore` rendering pipeline: depth shadow 
 - **Materials & camera:** `Matte Clay`, `Skin SSS`, `Metallic`, `Fresnel`, and custom albedo/roughness/metallic controls alongside `24mm`–`135mm` perspective or orthographic framing.
 - **PC Compact mode:** Collapses Windows PC Studio into a pin-on-top translucent reference overlay (`Opacity 100%`) with quick value and framing toggles.
 - **Krita bridge:** Docks down to `320px` width inside Krita 5 (PyQt5) and Krita 6 (PyQt6), samples `64×64` patches from your active painting document into a 3-swatch color temperature strip (`Apply` / `Undo`), pastes references or stamps a paint layer directly onto the canvas, and stays synced with PC Studio presets via `%APPDATA%\Heliodon\`.
+
+<br clear="both" />
 
 ## Download & Install
 
@@ -33,6 +32,8 @@ Grab the archive for your platform from the [v0.1.0 Release](https://github.com/
 Requires Windows 10/11 x64 and Microsoft Edge WebView2 (pre-installed on Windows 11). Built-in models are embedded in the binary; presets and imported assets are stored in `%APPDATA%\Heliodon\`.
 
 ### Krita Docker — Windows x64 (`Heliodon-v0.1.0-krita-win64.zip`)
+
+![Heliodon Krita Docker](media/krita-docker.gif)
 
 Supports Krita 5 (`PyQt5`) and Krita 6 (`PyQt6`) on Windows x64. Close Krita before installing so `formcore.dll` is not file-locked.
 
