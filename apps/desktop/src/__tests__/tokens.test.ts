@@ -6,6 +6,7 @@ import {
   projectLightToGizmo,
   sphericalToDir,
 } from "../lib/fallbackRenderer";
+import { computeCameraOrbitDeltaDeg } from "../lib/orbitMath";
 import {
   hexToRgb255,
   hsvToRgb255,
@@ -128,20 +129,25 @@ describe("Heliodon Desktop Design Tokens, Gizmos & Interactive State", () => {
     expect(defSettings.maxModelTris).toBe(45000);
     expect(defSettings.renderResolutionCap).toBe(1920);
     expect(defSettings.lowMemoryMode).toBe(false);
+    expect(defSettings.invertOrbitX).toBe(false);
     const clamped = normalizeSettings({
       compactOpacity: 0.1,
       theme: "editorial_light",
       renderResolutionCap: 1600,
       lowMemoryMode: true,
+      invertOrbitX: true,
     });
     expect(clamped.compactOpacity).toBe(0.25);
     expect(clamped.theme).toBe("editorial_light");
     expect(clamped.renderResolutionCap).toBe(1600);
     expect(clamped.lowMemoryMode).toBe(true);
+    expect(clamped.invertOrbitX).toBe(true);
     const fallbackCap = normalizeSettings({
       renderResolutionCap: 9999 as unknown as 1920,
+      invertOrbitX: "yes" as unknown as boolean,
     });
     expect(fallbackCap.renderResolutionCap).toBe(1920);
+    expect(fallbackCap.invertOrbitX).toBe(false);
 
     const syntheticCtrlZ = {
       key: "z",
@@ -248,5 +254,28 @@ describe("Heliodon Desktop Design Tokens, Gizmos & Interactive State", () => {
 
     await deletePreset(id);
     expect((await listPresets()).length).toBe(0);
+  });
+
+  it("computes horizontal camera orbit deltas matching Android parity, Flip H, and invertOrbitX", () => {
+    // Default (flipH=false, invertOrbitX=false): right drag turns model front right (negative yaw)
+    expect(computeCameraOrbitDeltaDeg(100, 100, false, false)).toEqual({
+      deltaYawDeg: -45,
+      deltaPitchDeg: 35,
+    });
+    // Mirrored (flipH=true, invertOrbitX=false): right drag flips yaw sign to +45
+    expect(computeCameraOrbitDeltaDeg(100, 100, true, false)).toEqual({
+      deltaYawDeg: 45,
+      deltaPitchDeg: 35,
+    });
+    // Inverted (flipH=false, invertOrbitX=true): right drag flips yaw sign to +45
+    expect(computeCameraOrbitDeltaDeg(100, 100, false, true)).toEqual({
+      deltaYawDeg: 45,
+      deltaPitchDeg: 35,
+    });
+    // Mirrored + Inverted (flipH=true, invertOrbitX=true): signs cancel back to -45
+    expect(computeCameraOrbitDeltaDeg(100, 100, true, true)).toEqual({
+      deltaYawDeg: -45,
+      deltaPitchDeg: 35,
+    });
   });
 });

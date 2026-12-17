@@ -108,6 +108,18 @@ except ImportError:  # Headless / standalone test import
 KIND_LABELS = {0: "Key", 1: "Fill", 2: "Rim", 3: "Area", 4: "Point"}
 
 
+def compute_orbit_delta_rad(
+    dx: float,
+    dy: float,
+    *,
+    flip_h: bool = False,
+    invert_orbit_x: bool = False,
+) -> tuple[float, float]:
+    """Converts drag pixel deltas into camera orbit `(delta_yaw_rad, delta_pitch_rad)`."""
+    yaw_sign = 1.0 if (flip_h != invert_orbit_x) else -1.0
+    return (yaw_sign * dx * 0.01, dy * 0.01)
+
+
 def apply_png_opacity(png_bytes: bytes, opacity_pct: int) -> bytes:
     """Scales PNG alpha uniformly by `opacity_pct` (10..100%) while keeping alpha=0 background intact."""
     pct = max(10, min(100, int(opacity_pct)))
@@ -163,6 +175,8 @@ class ViewportWidget(QWidget):
         self._pending_dx = 0.0
         self._pending_dy = 0.0
         self._camera_locked = False
+        self._flip_h = False
+        self._invert_orbit_x = False
         self._eyedropper_active = False
         self._gizmos_enabled = True
         self._transparent_bg = False
@@ -205,6 +219,12 @@ class ViewportWidget(QWidget):
 
     def set_camera_locked(self, locked: bool) -> None:
         self._camera_locked = locked
+
+    def set_flip_h(self, flip_h: bool) -> None:
+        self._flip_h = bool(flip_h)
+
+    def set_invert_orbit_x(self, invert: bool) -> None:
+        self._invert_orbit_x = bool(invert)
 
     def set_gizmos_enabled(self, enabled: bool) -> None:
         self._gizmos_enabled = bool(enabled)
@@ -538,7 +558,13 @@ class ViewportWidget(QWidget):
             if self._drag_mode == "pan":
                 self._bridge.camera_pan(-dx * 0.004, dy * 0.004)
             elif self._drag_mode == "orbit":
-                self._bridge.camera_orbit(dx * 0.01, dy * 0.01)
+                d_yaw, d_pitch = compute_orbit_delta_rad(
+                    dx,
+                    dy,
+                    flip_h=self._flip_h,
+                    invert_orbit_x=self._invert_orbit_x,
+                )
+                self._bridge.camera_orbit(d_yaw, d_pitch)
         except FormCoreError:
             pass
 
@@ -701,6 +727,7 @@ class HeliodonDocker(KritaDockBase):
             self._on_files_dropped,
             parent=self._stage,
         )
+        self._viewport.set_invert_orbit_x(self._prefs.invert_orbit_x)
 
         # 2. Optional 12px #808080 Calibration Frame
         self._gray_frame = GrayCalibrationFrame(self._stage)
@@ -774,6 +801,7 @@ class HeliodonDocker(KritaDockBase):
         self._studio_menu = StudioMenuPopover(self._stage)
         self._studio_menu.toggle_flip_h.connect(self._toggle_flip_h)
         self._studio_menu.toggle_cam_lock.connect(self._toggle_cam_lock)
+        self._studio_menu.toggle_invert_orbit_x.connect(self._toggle_invert_orbit_x)
         self._studio_menu.toggle_gray_backdrop.connect(self._toggle_gray_backdrop)
         self._studio_menu.toggle_gray_frame.connect(self._toggle_gray_frame)
         self._studio_menu.toggle_value_hud.connect(self._toggle_value_hud)
@@ -863,7 +891,9 @@ class HeliodonDocker(KritaDockBase):
             st = self._bridge.export_state()
         except FormCoreError:
             st = {}
-        self._studio_menu.sync_state(st, self._prefs.value_hud_visible)
+        self._studio_menu.sync_state(
+            st, self._prefs.value_hud_visible, self._prefs.invert_orbit_x
+        )
         self._studio_menu.show_popover()
 
     # ------------------------------------------------------------------
@@ -917,12 +947,16 @@ class HeliodonDocker(KritaDockBase):
         gray_bg = bool(ui.get("calibrated_gray_backdrop", False)) or self._theme == "editorial_light"
         self._viewport.set_bg_hex("#808080" if gray_bg else "#1D1F24")
         self._viewport.set_camera_locked(bool(cam.get("locked", False)))
+        self._viewport.set_flip_h(bool(cam.get("flip_h", False)))
+        self._viewport.set_invert_orbit_x(self._prefs.invert_orbit_x)
         self._viewport.set_gizmos_enabled(gizmos_vis)
         self._gray_frame.set_active(bool(ui.get("calibrated_gray_frame", False)))
 
         self._top_bar.sync_state(state, self._eyedropper_on)
         self._value_hud.sync_state(state)
-        self._studio_menu.sync_state(state, self._prefs.value_hud_visible)
+        self._studio_menu.sync_state(
+            state, self._prefs.value_hud_visible, self._prefs.invert_orbit_x
+        )
         self._sheet.sync_from_state(state, presets, list_user_models(self._data_dir))
         self._sheet.set_overlay_active(self._overlay_active)
         if self._canvas_overlay is not None:
@@ -1070,8 +1104,22 @@ class HeliodonDocker(KritaDockBase):
             st = self._bridge.export_state()
         except FormCoreError:
             st = {}
-        self._studio_menu.sync_state(st, self._prefs.value_hud_visible)
+        self._studio_menu.sync_state(
+            st, self._prefs.value_hud_visible, self._prefs.invert_orbit_x
+        )
         self._relayout_active_host()
+
+    def _toggle_invert_orbit_x(self) -> None:
+        self._prefs.invert_orbit_x = not self._prefs.invert_orbit_x
+        self._save_prefs()
+        self._viewport.set_invert_orbit_x(self._prefs.invert_orbit_x)
+        try:
+            st = self._bridge.export_state()
+        except FormCoreError:
+            st = {}
+        self._studio_menu.sync_state(
+            st, self._prefs.value_hud_visible, self._prefs.invert_orbit_x
+        )
 
     def _toggle_paste_strip(self) -> None:
         nxt = not self._paste_ref_strip.isVisible()

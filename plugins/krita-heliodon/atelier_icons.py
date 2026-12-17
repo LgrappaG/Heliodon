@@ -326,6 +326,13 @@ def render_icon_pixmap(name: str, color_hex: str, size: int = 16) -> QPixmap:
         # Subtle bottom-right diagonal resize corner lines
         p.drawLine(pt(10, 20), pt(20, 10))
         p.drawLine(pt(15, 20), pt(20, 15))
+    elif name == "swap_h":
+        # Horizontal bidirectional arrow for inverted mouse orbit
+        p.drawLine(pt(4, 12), pt(20, 12))
+        p.drawLine(pt(8, 8), pt(4, 12))
+        p.drawLine(pt(8, 16), pt(4, 12))
+        p.drawLine(pt(16, 8), pt(20, 12))
+        p.drawLine(pt(16, 16), pt(20, 12))
 
     p.end()
     return pm

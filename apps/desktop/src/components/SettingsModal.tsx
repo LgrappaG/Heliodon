@@ -214,6 +214,20 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   />
                 </label>
 
+                <label className="settings-toggle-row">
+                  <div className="settings-row-text">
+                    <span className="settings-row-label">Invert Mouse Orbit (Horizontal)</span>
+                    <span className="settings-row-desc">
+                      Reverse left/right camera drag direction
+                    </span>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={settings.invertOrbitX}
+                    onChange={(e) => onUpdateSettings({ invertOrbitX: e.target.checked })}
+                  />
+                </label>
+
                 <div className="settings-row settings-row-col">
                   <ScrubSlider
                     label="Default Compact Opacity"

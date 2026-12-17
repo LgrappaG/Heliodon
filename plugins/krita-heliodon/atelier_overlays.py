@@ -722,6 +722,7 @@ class StudioMenuPopover(OverlayPopover):
 
     toggle_flip_h = pyqtSignal()
     toggle_cam_lock = pyqtSignal()
+    toggle_invert_orbit_x = pyqtSignal()
     toggle_gray_backdrop = pyqtSignal()
     toggle_gray_frame = pyqtSignal()
     toggle_value_hud = pyqtSignal()
@@ -735,6 +736,7 @@ class StudioMenuPopover(OverlayPopover):
         self._theme = "dark_studio"
         self._state: dict[str, Any] = {}
         self._value_hud_visible = True
+        self._invert_orbit_x = False
         self._rebuild()
 
     def set_theme(self, theme_name: str) -> None:
@@ -742,9 +744,15 @@ class StudioMenuPopover(OverlayPopover):
         super().set_theme(theme_name)
         self._rebuild()
 
-    def sync_state(self, state: dict[str, Any], value_hud_visible: bool = True) -> None:
+    def sync_state(
+        self,
+        state: dict[str, Any],
+        value_hud_visible: bool = True,
+        invert_orbit_x: bool = False,
+    ) -> None:
         self._state = state
         self._value_hud_visible = bool(value_hud_visible)
+        self._invert_orbit_x = bool(invert_orbit_x)
         if self.isVisible():
             self._rebuild()
 
@@ -825,6 +833,14 @@ class StudioMenuPopover(OverlayPopover):
             cam_lock,
             "key" if cam_lock else "neutral",
             self.toggle_cam_lock.emit,
+        )
+        self._add_menu_row(
+            "Invert Mouse Orbit",
+            "swap_h",
+            "ON" if self._invert_orbit_x else "OFF",
+            self._invert_orbit_x,
+            "key" if self._invert_orbit_x else "neutral",
+            self.toggle_invert_orbit_x.emit,
         )
         self._add_menu_row(
             "50% Gray Backdrop (#808080)",

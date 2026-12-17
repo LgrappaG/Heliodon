@@ -405,7 +405,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
       const dx = e.clientX - lastPosRef.current.x;
       const dy = e.clientY - lastPosRef.current.y;
       lastPosRef.current = { x: e.clientX, y: e.clientY };
-      onOrbitCamera(dx * 0.45, dy * 0.35);
+      onOrbitCamera(dx, dy);
       return;
     }
     if (mode === "pan") {

@@ -310,6 +310,7 @@ class KritaUiPrefs:
     detent: str = "collapsed"
     active_tab: str = "lighting"
     value_hud_visible: bool = True
+    invert_orbit_x: bool = False
     ref_opacity_pct: int = 100
     overlay_w: int = 340
     overlay_h: int = 380
@@ -354,6 +355,7 @@ class KritaUiPrefs:
             detent=detent if detent in ("collapsed", "half", "expanded") else "collapsed",
             active_tab=active_tab if active_tab in ("lighting", "assets", "material", "rig", "presets") else "lighting",
             value_hud_visible=bool(raw.get("value_hud_visible", True)),
+            invert_orbit_x=bool(raw.get("invert_orbit_x", False)),
             ref_opacity_pct=ref_op,
             overlay_w=ov_w,
             overlay_h=ov_h,
@@ -372,6 +374,7 @@ class KritaUiPrefs:
             "detent": self.detent,
             "active_tab": self.active_tab,
             "value_hud_visible": self.value_hud_visible,
+            "invert_orbit_x": bool(self.invert_orbit_x),
             "ref_opacity_pct": max(10, min(100, int(self.ref_opacity_pct))),
             "overlay_w": max(220, min(760, int(self.overlay_w))),
             "overlay_h": max(240, min(840, int(self.overlay_h))),

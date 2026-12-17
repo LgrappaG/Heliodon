@@ -56,6 +56,7 @@ export interface AppSettings {
   maxModelTris: 20000 | 35000 | 45000 | 60000;
   renderResolutionCap: RenderResolutionCap;
   lowMemoryMode: boolean;
+  invertOrbitX: boolean;
   shortcuts: ShortcutMap;
 }
 
@@ -90,6 +91,7 @@ export function createDefaultSettings(): AppSettings {
     maxModelTris: 45000,
     renderResolutionCap: 1920,
     lowMemoryMode: false,
+    invertOrbitX: false,
     shortcuts: createDefaultShortcuts(),
   };
 }
@@ -126,6 +128,8 @@ export function normalizeSettings(raw: Partial<AppSettings> | null | undefined):
     renderResolutionCap: validResCap,
     lowMemoryMode:
       typeof raw.lowMemoryMode === "boolean" ? raw.lowMemoryMode : def.lowMemoryMode,
+    invertOrbitX:
+      typeof raw.invertOrbitX === "boolean" ? raw.invertOrbitX : def.invertOrbitX,
     shortcuts: {
       ...def.shortcuts,
       ...(raw.shortcuts && typeof raw.shortcuts === "object" ? raw.shortcuts : {}),

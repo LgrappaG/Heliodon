@@ -35,7 +35,11 @@ _ensure_package()
 
 from krita_heliodon.atelier_icons import render_brand_pixmap, render_icon_pixmap  # noqa: E402
 from krita_heliodon.atelier_widgets import ScrubSlider  # noqa: E402
-from krita_heliodon.docker import HeliodonDocker, apply_png_opacity  # noqa: E402
+from krita_heliodon.docker import (  # noqa: E402
+    HeliodonDocker,
+    apply_png_opacity,
+    compute_orbit_delta_rad,
+)
 from krita_heliodon.qt_compat import (  # noqa: E402
     IMAGE_FORMAT_RGBA8888,
     IODEVICE_WRITE_ONLY,
@@ -429,6 +433,76 @@ def test_value_hud_toggle_paste_opacity_and_canvas_overlay_mode() -> None:
             assert docker._viewport.parent() is docker._stage
             assert not docker._viewport._transparent_bg
             assert docker._value_hud.isVisible()
+        finally:
+            if docker is not None:
+                docker.close()
+                docker._shutdown_bridge()
+            if prev_appdata is None:
+                os.environ.pop("APPDATA", None)
+            else:
+                os.environ["APPDATA"] = prev_appdata
+
+
+def test_orbit_parity_and_invert_mouse_orbit_pref() -> None:
+    app = _app()
+    from krita_heliodon.qt_compat import QLabel
+
+    # Pure math checks across all 4 (flip_h, invert_orbit_x) combinations
+    assert compute_orbit_delta_rad(50.0, 20.0, flip_h=False, invert_orbit_x=False) == (-0.5, 0.2)
+    assert compute_orbit_delta_rad(50.0, 20.0, flip_h=True, invert_orbit_x=False) == (0.5, 0.2)
+    assert compute_orbit_delta_rad(50.0, 20.0, flip_h=False, invert_orbit_x=True) == (0.5, 0.2)
+    assert compute_orbit_delta_rad(50.0, 20.0, flip_h=True, invert_orbit_x=True) == (-0.5, 0.2)
+
+    prev_appdata = os.environ.get("APPDATA")
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        os.environ["APPDATA"] = tmp_dir
+        docker: HeliodonDocker | None = None
+        try:
+            docker = HeliodonDocker()
+            docker.resize(320, 620)
+            docker.show()
+            app.processEvents()
+
+            assert docker._prefs.invert_orbit_x is False
+
+            # Default right-drag decreases yaw_deg (model turns right, matching Android)
+            yaw0 = docker._bridge.export_state()["camera"]["yaw_deg"]
+            docker._viewport._drag_mode = "orbit"
+            docker._viewport._pending_dx = 50.0
+            docker._viewport._pending_dy = 0.0
+            docker._viewport._flush_drag()
+            yaw1 = docker._bridge.export_state()["camera"]["yaw_deg"]
+            assert yaw1 < yaw0
+
+            # Flip H reverses horizontal drag sign
+            docker._toggle_flip_h()
+            app.processEvents()
+            docker._viewport._drag_mode = "orbit"
+            docker._viewport._pending_dx = 50.0
+            docker._viewport._flush_drag()
+            yaw2 = docker._bridge.export_state()["camera"]["yaw_deg"]
+            assert yaw2 > yaw1
+            docker._toggle_flip_h()
+            app.processEvents()
+
+            # Studio Menu contains Invert Mouse Orbit OFF -> ON and persists
+            docker._open_studio_menu()
+            app.processEvents()
+            labels = [lbl.text() for lbl in docker._studio_menu.findChildren(QLabel)]
+            assert "Invert Mouse Orbit" in labels
+
+            docker._studio_menu.toggle_invert_orbit_x.emit()
+            app.processEvents()
+            assert docker._prefs.invert_orbit_x is True
+            assert KritaUiPrefs.load(docker._data_dir).invert_orbit_x is True
+
+            # With Invert Mouse Orbit ON, right-drag increases yaw_deg
+            yaw3 = docker._bridge.export_state()["camera"]["yaw_deg"]
+            docker._viewport._drag_mode = "orbit"
+            docker._viewport._pending_dx = 50.0
+            docker._viewport._flush_drag()
+            yaw4 = docker._bridge.export_state()["camera"]["yaw_deg"]
+            assert yaw4 > yaw3
         finally:
             if docker is not None:
                 docker.close()

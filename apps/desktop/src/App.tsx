@@ -13,6 +13,7 @@ import {
   sphericalToDir,
   type FallbackGizmoVisual,
 } from "./lib/fallbackRenderer";
+import { computeCameraOrbitDeltaDeg } from "./lib/orbitMath";
 import {
   createDefaultSettings,
   createDefaultShortcuts,
@@ -1672,16 +1673,24 @@ export const App: React.FC = () => {
         onViewportPointerDown={handleViewportPointerDown}
         onViewportPointerUp={handleViewportPointerUp}
         onViewportWheel={handleViewportWheel}
-        onOrbitCamera={(dx, dy) =>
+        onOrbitCamera={(dxPx, dyPx) =>
           commitState(
-            (s) => ({
-              ...s,
-              camera: {
-                ...s.camera,
-                yaw_deg: s.camera.yaw_deg + dx,
-                pitch_deg: Math.max(-85, Math.min(85, s.camera.pitch_deg + dy)),
-              },
-            }),
+            (s) => {
+              const { deltaYawDeg, deltaPitchDeg } = computeCameraOrbitDeltaDeg(
+                dxPx,
+                dyPx,
+                s.camera.flip_h,
+                settingsRef.current.invertOrbitX
+              );
+              return {
+                ...s,
+                camera: {
+                  ...s.camera,
+                  yaw_deg: s.camera.yaw_deg + deltaYawDeg,
+                  pitch_deg: Math.max(-85, Math.min(85, s.camera.pitch_deg + deltaPitchDeg)),
+                },
+              };
+            },
             false
           )
         }
