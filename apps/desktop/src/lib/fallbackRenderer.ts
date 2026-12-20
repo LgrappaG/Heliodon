@@ -254,19 +254,26 @@ function rec709Luminance(r: number, g: number, b: number): number {
   return 0.2126 * r + 0.7152 * g + 0.0722 * b;
 }
 
-export function pickPixelFromCanvas(
-  canvas: HTMLCanvasElement,
+export function pickPixelFromRgbaBuffer(
+  rgba: Uint8ClampedArray | Uint8Array,
+  width: number,
+  height: number,
   xPx: number,
   yPx: number
 ): PickedPixel | null {
-  const ctx = canvas.getContext("2d");
-  if (!ctx || canvas.width <= 0 || canvas.height <= 0) {
+  if (width <= 0 || height <= 0) {
     return null;
   }
-  const ix = Math.max(0, Math.min(canvas.width - 1, Math.floor(xPx)));
-  const iy = Math.max(0, Math.min(canvas.height - 1, Math.floor(yPx)));
-  const d = ctx.getImageData(ix, iy, 1, 1).data;
-  const [r, g, b, a] = [d[0], d[1], d[2], d[3]];
+  const ix = Math.max(0, Math.min(width - 1, Math.floor(xPx)));
+  const iy = Math.max(0, Math.min(height - 1, Math.floor(yPx)));
+  const idx = (iy * width + ix) * 4;
+  if (idx + 3 >= rgba.length) {
+    return null;
+  }
+  const r = rgba[idx];
+  const g = rgba[idx + 1];
+  const b = rgba[idx + 2];
+  const a = rgba[idx + 3];
   const rf = r / 255;
   const gf = g / 255;
   const bf = b / 255;
@@ -305,6 +312,21 @@ export function pickPixelFromCanvas(
     hex,
     valid: true,
   };
+}
+
+export function pickPixelFromCanvas(
+  canvas: HTMLCanvasElement,
+  xPx: number,
+  yPx: number
+): PickedPixel | null {
+  const ctx = canvas.getContext("2d");
+  if (!ctx || canvas.width <= 0 || canvas.height <= 0) {
+    return null;
+  }
+  const ix = Math.max(0, Math.min(canvas.width - 1, Math.floor(xPx)));
+  const iy = Math.max(0, Math.min(canvas.height - 1, Math.floor(yPx)));
+  const d = ctx.getImageData(ix, iy, 1, 1).data;
+  return pickPixelFromRgbaBuffer(d, 1, 1, 0, 0);
 }
 
 function drawDiegeticGlyphs(

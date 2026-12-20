@@ -41,7 +41,8 @@
         "lighting": { "$ref": "./state_schema.json#/properties/lighting" },
         "material": { "$ref": "./state_schema.json#/properties/material" },
         "camera": { "$ref": "./state_schema.json#/properties/camera" },
-        "value_study": { "$ref": "./state_schema.json#/properties/value_study" }
+        "value_study": { "$ref": "./state_schema.json#/properties/value_study" },
+        "hand_pose": { "$ref": "./state_schema.json#/$defs/handPose" }
       }
     },
     "presetBundle": {

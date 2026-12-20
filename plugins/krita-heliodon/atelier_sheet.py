@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any, Callable
 
 from .atelier_icons import render_icon
+from .ffi_bridge import FcParamId
 from .atelier_widgets import (
     AtelierAccordion,
     AtelierSegmented,
@@ -173,11 +174,14 @@ class AtelierInspectorSheet(QFrame):
     active_tab_changed = pyqtSignal(str)
 
     sample_canvas_requested = pyqtSignal()
+    paste_ref_requested = pyqtSignal()
     paste_strip_toggled = pyqtSignal()
     canvas_overlay_toggled = pyqtSignal()
     snapshot_requested = pyqtSignal(str)  # paste | stamp | copy | save
 
     state_patch_requested = pyqtSignal(object, bool)  # (updater_fn, record_undo)
+    fast_param_f32_requested = pyqtSignal(int, float)
+    light_solo_toggled = pyqtSignal(int)
     gesture_started = pyqtSignal()
     gesture_finished = pyqtSignal()
 
@@ -230,21 +234,30 @@ class AtelierInspectorSheet(QFrame):
         header = QWidget()
         header.setFixedHeight(36)
         h_row = QHBoxLayout(header)
-        h_row.setContentsMargins(6, 2, 6, 4)
-        h_row.setSpacing(4)
+        h_row.setContentsMargins(4, 2, 4, 4)
+        h_row.setSpacing(2)
 
         self._btn_sample = QPushButton("Sample")
         self._btn_sample.setObjectName("HeaderCompactBtn")
+        self._btn_sample.setStyleSheet("padding: 2px 6px;")
         self._btn_sample.setCursor(CURSOR_POINTING)
         self._btn_sample.setToolTip("Sample active Krita canvas colors (Apply/Undo preview)")
         self._btn_sample.clicked.connect(self.sample_canvas_requested.emit)
 
         self._btn_paste = QPushButton("Paste Ref")
         self._btn_paste.setObjectName("HeaderPrimaryBtn")
-        self._btn_paste.setCheckable(True)
+        self._btn_paste.setStyleSheet("padding: 2px 6px;")
         self._btn_paste.setCursor(CURSOR_POINTING)
-        self._btn_paste.setToolTip("Open Paste Reference opacity strip / Stamp / Save")
-        self._btn_paste.clicked.connect(self.paste_strip_toggled.emit)
+        self._btn_paste.setToolTip("1-click Paste transparent 3D render as Krita Reference Image")
+        self._btn_paste.clicked.connect(self.paste_ref_requested.emit)
+
+        self._btn_paste_opts = QPushButton()
+        self._btn_paste_opts.setObjectName("IconButton")
+        self._btn_paste_opts.setCheckable(True)
+        self._btn_paste_opts.setFixedSize(18, 24)
+        self._btn_paste_opts.setCursor(CURSOR_POINTING)
+        self._btn_paste_opts.setToolTip("Open Paste Ref Opacity / Stamp / Copy / Save Strip")
+        self._btn_paste_opts.clicked.connect(self.paste_strip_toggled.emit)
 
         self._btn_overlay = QPushButton()
         self._btn_overlay.setObjectName("IconButton")
@@ -258,7 +271,7 @@ class AtelierInspectorSheet(QFrame):
             selected="simple",
             compact=True,
         )
-        self._mode_seg.setFixedWidth(86)
+        self._mode_seg.setFixedWidth(74)
         self._mode_seg.selection_changed.connect(self._on_mode_seg)
 
         self._btn_detent = QPushButton()
@@ -269,6 +282,7 @@ class AtelierInspectorSheet(QFrame):
 
         h_row.addWidget(self._btn_sample)
         h_row.addWidget(self._btn_paste)
+        h_row.addWidget(self._btn_paste_opts)
         h_row.addStretch(1)
         h_row.addWidget(self._btn_overlay)
         h_row.addWidget(self._mode_seg)
@@ -410,7 +424,7 @@ class AtelierInspectorSheet(QFrame):
         self._rebuild_material_icons()
 
     def set_paste_strip_open(self, open_: bool) -> None:
-        self._btn_paste.setChecked(bool(open_))
+        self._btn_paste_opts.setChecked(bool(open_))
 
     def set_overlay_active(self, active: bool) -> None:
         self._btn_overlay.setChecked(bool(active))
@@ -419,6 +433,8 @@ class AtelierInspectorSheet(QFrame):
         c = get_palette(self._theme)
         self._btn_sample.setIcon(render_icon("sample", c["text_primary"], 13))
         self._btn_sample.setIconSize(QSize(13, 13))
+        self._btn_paste_opts.setIcon(render_icon("chevron_down", c["text_secondary"], 11))
+        self._btn_paste_opts.setIconSize(QSize(11, 11))
         self._btn_overlay.setIcon(render_icon("overlay", c["text_primary"], 14))
         self._btn_overlay.setIconSize(QSize(14, 14))
         chev = "chevron_down" if self._detent == "expanded" else "chevron_up"
@@ -438,6 +454,27 @@ class AtelierInspectorSheet(QFrame):
         slider.gesture_started.connect(self.gesture_started.emit)
         slider.gesture_finished.connect(self.gesture_finished.emit)
         slider.value_changed.connect(lambda v: self._emit_patch(fn_builder(v), False))
+
+    def _wire_scalar_slider(
+        self,
+        slider: ScrubSlider,
+        param_id: int,
+        scale: float = 1.0,
+    ) -> None:
+        slider.gesture_started.connect(self.gesture_started.emit)
+        slider.gesture_finished.connect(self.gesture_finished.emit)
+        slider.value_changed.connect(
+            lambda v, pid=param_id, sc=scale: None
+            if self._syncing
+            else self.fast_param_f32_requested.emit(pid, float(v) * sc)
+        )
+
+    def _selected_light_index(self) -> int:
+        lights = self._state.get("lighting", {}).get("lights", [])
+        for i, l in enumerate(lights):
+            if l.get("id") == self._selected_light_id:
+                return i
+        return 0
 
     # ------------------------------------------------------------------
     # Simple Mode Builder
@@ -507,10 +544,10 @@ class AtelierInspectorSheet(QFrame):
         self._s_azimuth = ScrubSlider("Azimuth", -180, 180, 1, 45, unit="°", highlight=True, simple_mode=True)
         self._s_elevation = ScrubSlider("Elevation", -90, 90, 1, 42, unit="°", simple_mode=True)
 
-        self._wire_slider(self._s_kelvin, lambda v: self._patch_light(0, {"color_mode": "kelvin", "kelvin": int(round(v)), "tint_rgb": [1.0, 1.0, 1.0]}))
-        self._wire_slider(self._s_intensity, lambda v: self._patch_light(0, {"intensity": v / 50.0}))
-        self._wire_slider(self._s_azimuth, lambda v: self._patch_light(0, {"azimuth_deg": v}))
-        self._wire_slider(self._s_elevation, lambda v: self._patch_light(0, {"elevation_deg": v}))
+        self._wire_scalar_slider(self._s_kelvin, FcParamId.KEY_KELVIN)
+        self._wire_scalar_slider(self._s_intensity, FcParamId.KEY_INTENSITY, 1.0 / 50.0)
+        self._wire_scalar_slider(self._s_azimuth, FcParamId.KEY_AZIMUTH_DEG)
+        self._wire_scalar_slider(self._s_elevation, FcParamId.KEY_ELEVATION_DEG)
 
         for w in (self._s_kelvin, self._s_intensity, self._s_azimuth, self._s_elevation):
             lay.addWidget(w)
@@ -692,7 +729,7 @@ class AtelierInspectorSheet(QFrame):
         lay.addLayout(hemi_cols)
 
         self._a_hemi_int = ScrubSlider("Bounce Intensity", 0.0, 3.0, 0.05, 0.35, decimals=2)
-        self._wire_slider(self._a_hemi_int, lambda v: self._patch_hemi({"intensity": v}))
+        self._wire_scalar_slider(self._a_hemi_int, FcParamId.HEMI_INTENSITY)
         lay.addWidget(self._a_hemi_int)
 
         # Shadow Blocker & Study
@@ -709,9 +746,9 @@ class AtelierInspectorSheet(QFrame):
         self._a_blk_az = ScrubSlider("Blocker Azimuth", -180, 180, 1, -35, unit="°")
         self._a_blk_el = ScrubSlider("Blocker Elevation", -90, 90, 1, 25, unit="°")
         self._a_blk_sz = ScrubSlider("Blocker Size", 0.1, 3.0, 0.05, 0.55, decimals=2)
-        self._wire_slider(self._a_blk_az, lambda v: self._patch_blocker({"azimuth_deg": v}))
-        self._wire_slider(self._a_blk_el, lambda v: self._patch_blocker({"elevation_deg": v}))
-        self._wire_slider(self._a_blk_sz, lambda v: self._patch_blocker({"size": v}))
+        self._wire_scalar_slider(self._a_blk_az, FcParamId.BLOCKER_AZIMUTH_DEG)
+        self._wire_scalar_slider(self._a_blk_el, FcParamId.BLOCKER_ELEVATION_DEG)
+        self._wire_scalar_slider(self._a_blk_sz, FcParamId.BLOCKER_SIZE)
         for w in (self._a_blk_az, self._a_blk_el, self._a_blk_sz):
             lay.addWidget(w)
 
@@ -719,10 +756,10 @@ class AtelierInspectorSheet(QFrame):
         self._a_hdri_int = ScrubSlider("HDRI Intensity", 0.0, 3.0, 0.05, 0.45, decimals=2)
         self._a_notan_bias = ScrubSlider("Notan Threshold Bias", -0.5, 0.5, 0.01, 0.0, decimals=2)
         self._a_squint_amt = ScrubSlider("Squint Amount", 0.0, 1.0, 0.02, 0.65, decimals=2)
-        self._wire_slider(self._a_hdri_rot, lambda v: self._patch_hdri({"rotation_deg": v}))
-        self._wire_slider(self._a_hdri_int, lambda v: self._patch_hdri({"intensity": v}))
-        self._wire_slider(self._a_notan_bias, lambda v: self._patch_vs({"notan_threshold_bias": v}))
-        self._wire_slider(self._a_squint_amt, lambda v: self._patch_vs({"squint_amount": v}))
+        self._wire_scalar_slider(self._a_hdri_rot, FcParamId.HDRI_ROTATION_DEG)
+        self._wire_scalar_slider(self._a_hdri_int, FcParamId.HDRI_INTENSITY)
+        self._wire_scalar_slider(self._a_notan_bias, FcParamId.NOTAN_THRESHOLD_BIAS)
+        self._wire_scalar_slider(self._a_squint_amt, FcParamId.SQUINT_AMOUNT)
         for w in (self._a_hdri_rot, self._a_hdri_int, self._a_notan_bias, self._a_squint_amt):
             lay.addWidget(w)
 
@@ -841,9 +878,9 @@ class AtelierInspectorSheet(QFrame):
         self._m_tt_yaw = ScrubSlider("Turntable Yaw", -180, 180, 1, 0, unit="°")
         self._m_tt_pitch = ScrubSlider("Turntable Pitch", -90, 90, 1, 0, unit="°")
         self._m_tt_roll = ScrubSlider("Turntable Roll", -180, 180, 1, 0, unit="°")
-        self._wire_slider(self._m_tt_yaw, lambda v: self._patch_turntable({"yaw": v}))
-        self._wire_slider(self._m_tt_pitch, lambda v: self._patch_turntable({"pitch": v}))
-        self._wire_slider(self._m_tt_roll, lambda v: self._patch_turntable({"roll": v}))
+        self._wire_scalar_slider(self._m_tt_yaw, FcParamId.TURNTABLE_YAW_DEG)
+        self._wire_scalar_slider(self._m_tt_pitch, FcParamId.TURNTABLE_PITCH_DEG)
+        self._wire_scalar_slider(self._m_tt_roll, FcParamId.TURNTABLE_ROLL_DEG)
         for w in (self._m_tt_yaw, self._m_tt_pitch, self._m_tt_roll):
             lay.addWidget(w)
 
@@ -913,10 +950,10 @@ class AtelierInspectorSheet(QFrame):
         self._c_metal = ScrubSlider("Metallic", 0.0, 1.0, 0.02, 0.0, decimals=2)
         self._c_sss = ScrubSlider("Skin SSS Weight", 0.0, 1.0, 0.02, 0.0, decimals=2)
         self._c_fresnel = ScrubSlider("Fresnel Rim", 0.0, 1.0, 0.02, 0.0, decimals=2)
-        self._wire_slider(self._c_rough, lambda v: self._patch_mat({"roughness": v}))
+        self._wire_scalar_slider(self._c_rough, FcParamId.MATERIAL_ROUGHNESS)
         self._wire_slider(self._c_metal, lambda v: self._patch_mat({"metallic": v}))
-        self._wire_slider(self._c_sss, lambda v: self._patch_mat({"sss_weight": v}))
-        self._wire_slider(self._c_fresnel, lambda v: self._patch_mat({"fresnel_rim_weight": v}))
+        self._wire_scalar_slider(self._c_sss, FcParamId.MATERIAL_SSS_WEIGHT)
+        self._wire_scalar_slider(self._c_fresnel, FcParamId.MATERIAL_FRESNEL_RIM)
         for w in (self._c_rough, self._c_metal, self._c_sss, self._c_fresnel):
             lay.addWidget(w)
         lay.addStretch(1)
@@ -981,8 +1018,8 @@ class AtelierInspectorSheet(QFrame):
         lay.addLayout(lens_row)
 
         self._r_ev = ScrubSlider("Exposure EV", -3.0, 3.0, 0.1, 0.0, unit=" EV", decimals=1)
-        self._r_dist = ScrubSlider("Camera Distance", 1.5, 14.0, 0.1, 3.2, unit="m", decimals=1)
-        self._wire_slider(self._r_ev, lambda v: self._patch_lighting({"exposure_ev": v}))
+        self._r_dist = ScrubSlider("Camera Distance", 1.5, 18.0, 0.1, 3.2, unit="m", decimals=1)
+        self._wire_scalar_slider(self._r_ev, FcParamId.EXPOSURE_EV)
         self._wire_slider(self._r_dist, lambda v: self._patch_cam({"distance": v}))
         lay.addWidget(self._r_ev)
         lay.addWidget(self._r_dist)
@@ -1569,7 +1606,7 @@ class AtelierInspectorSheet(QFrame):
             b_solo.setChecked(solo)
             b_solo.setFixedWidth(24)
             b_solo.setCursor(CURSOR_POINTING)
-            b_solo.clicked.connect(lambda chk, i=idx: self._emit_patch(self._patch_light(i, {"solo": chk}), True))
+            b_solo.clicked.connect(lambda _c=False, i=idx: self.light_solo_toggled.emit(i))
 
             b_mute = QPushButton()
             b_mute.setObjectName("TinyIconBtn")

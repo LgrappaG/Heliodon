@@ -51,6 +51,242 @@ pub struct GizmoHoverInfo {
 }
 
 #[derive(Debug, Clone)]
+struct BvhNode {
+    min: [f32; 3],
+    max: [f32; 3],
+    /// When `tri_count > 0`, leaf spanning `tri_indices[first_or_left .. first_or_left + tri_count]`.
+    /// When `tri_count == 0`, internal node with children `first_or_left` and `first_or_left + 1`.
+    first_or_left: u32,
+    tri_count: u32,
+}
+
+#[derive(Debug, Clone)]
+struct MeshBvh {
+    asset_id: String,
+    vert_count: usize,
+    index_count: usize,
+    nodes: Vec<BvhNode>,
+    tri_starts: Vec<u32>,
+}
+
+impl MeshBvh {
+    fn build(mesh: &FormMesh) -> Self {
+        let tri_total = mesh.indices.len() / 3;
+        let mut tri_starts: Vec<u32> = (0..tri_total as u32).map(|t| t * 3).collect();
+        let mut tri_centroids: Vec<Vec3> = Vec::with_capacity(tri_total);
+        for t in 0..tri_total {
+            let b = t * 3;
+            let (Some(v0), Some(v1), Some(v2)) = (
+                mesh.vertices.get(mesh.indices[b] as usize),
+                mesh.vertices.get(mesh.indices[b + 1] as usize),
+                mesh.vertices.get(mesh.indices[b + 2] as usize),
+            ) else {
+                tri_centroids.push(Vec3::ZERO);
+                continue;
+            };
+            let c = (Vec3::from_array(v0.position)
+                + Vec3::from_array(v1.position)
+                + Vec3::from_array(v2.position))
+                * (1.0 / 3.0);
+            tri_centroids.push(c);
+        }
+
+        let mut nodes = Vec::with_capacity((tri_total / 4).max(16));
+        if !tri_starts.is_empty() {
+            nodes.push(BvhNode {
+                min: [0.0; 3],
+                max: [0.0; 3],
+                first_or_left: 0,
+                tri_count: tri_starts.len() as u32,
+            });
+            Self::subdivide(0, 0, tri_starts.len(), mesh, &tri_centroids, &mut tri_starts, &mut nodes);
+        }
+        Self {
+            asset_id: mesh.asset_id.clone(),
+            vert_count: mesh.vertices.len(),
+            index_count: mesh.indices.len(),
+            nodes,
+            tri_starts,
+        }
+    }
+
+    fn bounds_of(
+        slice: &[u32],
+        mesh: &FormMesh,
+    ) -> ([f32; 3], [f32; 3]) {
+        let mut bmin = Vec3::splat(f32::INFINITY);
+        let mut bmax = Vec3::splat(f32::NEG_INFINITY);
+        for &idx_start in slice {
+            let b = idx_start as usize;
+            for k in 0..3 {
+                if let Some(v) = mesh.vertices.get(mesh.indices[b + k] as usize) {
+                    let p = Vec3::from_array(v.position);
+                    bmin = bmin.min(p);
+                    bmax = bmax.max(p);
+                }
+            }
+        }
+        (bmin.to_array(), bmax.to_array())
+    }
+
+    fn subdivide(
+        node_idx: usize,
+        start: usize,
+        end: usize,
+        mesh: &FormMesh,
+        centroids: &[Vec3],
+        tri_starts: &mut [u32],
+        nodes: &mut Vec<BvhNode>,
+    ) {
+        let count = end - start;
+        let (bmin, bmax) = Self::bounds_of(&tri_starts[start..end], mesh);
+        nodes[node_idx].min = bmin;
+        nodes[node_idx].max = bmax;
+
+        if count <= 8 {
+            nodes[node_idx].first_or_left = start as u32;
+            nodes[node_idx].tri_count = count as u32;
+            return;
+        }
+
+        let ext = Vec3::from_array(bmax) - Vec3::from_array(bmin);
+        let axis = if ext.x >= ext.y && ext.x >= ext.z {
+            0
+        } else if ext.y >= ext.z {
+            1
+        } else {
+            2
+        };
+
+        let mid = start + count / 2;
+        tri_starts[start..end].select_nth_unstable_by(mid - start, |&a, &b| {
+            let ca = centroids[(a / 3) as usize][axis];
+            let cb = centroids[(b / 3) as usize][axis];
+            ca.total_cmp(&cb)
+        });
+
+        let left_idx = nodes.len();
+        nodes.push(BvhNode {
+            min: [0.0; 3],
+            max: [0.0; 3],
+            first_or_left: 0,
+            tri_count: 0,
+        });
+        nodes.push(BvhNode {
+            min: [0.0; 3],
+            max: [0.0; 3],
+            first_or_left: 0,
+            tri_count: 0,
+        });
+        nodes[node_idx].first_or_left = left_idx as u32;
+        nodes[node_idx].tri_count = 0;
+
+        Self::subdivide(left_idx, start, mid, mesh, centroids, tri_starts, nodes);
+        Self::subdivide(left_idx + 1, mid, end, mesh, centroids, tri_starts, nodes);
+    }
+
+    #[inline]
+    fn ray_aabb_t(orig: Vec3, inv_dir: Vec3, bmin: [f32; 3], bmax: [f32; 3], max_t: f32) -> Option<f32> {
+        let mut tmin = 0.0_f32;
+        let mut tmax = max_t;
+        for a in 0..3 {
+            let t1 = (bmin[a] - orig[a]) * inv_dir[a];
+            let t2 = (bmax[a] - orig[a]) * inv_dir[a];
+            let lo = t1.min(t2);
+            let hi = t1.max(t2);
+            tmin = tmin.max(lo);
+            tmax = tmax.min(hi);
+            if tmax < tmin {
+                return None;
+            }
+        }
+        Some(tmin)
+    }
+
+    fn raycast(&self, mesh: &FormMesh, orig: Vec3, dir: Vec3) -> Option<(f32, Vec3)> {
+        if self.nodes.is_empty() {
+            return None;
+        }
+        let inv_dir = Vec3::new(
+            if dir.x.abs() > 1e-8 { 1.0 / dir.x } else { 1e8_f32.copysign(dir.x) },
+            if dir.y.abs() > 1e-8 { 1.0 / dir.y } else { 1e8_f32.copysign(dir.y) },
+            if dir.z.abs() > 1e-8 { 1.0 / dir.z } else { 1e8_f32.copysign(dir.z) },
+        );
+
+        let mut best_t = f32::INFINITY;
+        let mut best_n = Vec3::Y;
+        let mut hit = false;
+
+        let mut stack = [0usize; 64];
+        let mut sp = 0usize;
+        if Self::ray_aabb_t(orig, inv_dir, self.nodes[0].min, self.nodes[0].max, best_t).is_some() {
+            stack[0] = 0;
+            sp = 1;
+        }
+
+        while sp > 0 {
+            sp -= 1;
+            let node = &self.nodes[stack[sp]];
+            if node.tri_count > 0 {
+                let start = node.first_or_left as usize;
+                let end = start + node.tri_count as usize;
+                for &idx_start in &self.tri_starts[start..end] {
+                    let b = idx_start as usize;
+                    let (Some(vert0), Some(vert1), Some(vert2)) = (
+                        mesh.vertices.get(mesh.indices[b] as usize),
+                        mesh.vertices.get(mesh.indices[b + 1] as usize),
+                        mesh.vertices.get(mesh.indices[b + 2] as usize),
+                    ) else {
+                        continue;
+                    };
+                    let v0 = Vec3::from_array(vert0.position);
+                    let v1 = Vec3::from_array(vert1.position);
+                    let v2 = Vec3::from_array(vert2.position);
+                    if let Some((t, face_n)) = ray_triangle_intersect(orig, dir, v0, v1, v2) {
+                        if t < best_t {
+                            let avg_n = (Vec3::from_array(vert0.normal)
+                                + Vec3::from_array(vert1.normal)
+                                + Vec3::from_array(vert2.normal))
+                            .normalize_or_zero();
+                            best_t = t;
+                            best_n = if avg_n.length_squared() > 1e-6 { avg_n } else { face_n };
+                            hit = true;
+                        }
+                    }
+                }
+            } else {
+                let left = node.first_or_left as usize;
+                let right = left + 1;
+                let tl = Self::ray_aabb_t(orig, inv_dir, self.nodes[left].min, self.nodes[left].max, best_t);
+                let tr = Self::ray_aabb_t(orig, inv_dir, self.nodes[right].min, self.nodes[right].max, best_t);
+                match (tl, tr) {
+                    (Some(dl), Some(dr)) if sp + 2 <= stack.len() => {
+                        if dl < dr {
+                            stack[sp] = right;
+                            stack[sp + 1] = left;
+                        } else {
+                            stack[sp] = left;
+                            stack[sp + 1] = right;
+                        }
+                        sp += 2;
+                    }
+                    (Some(_), _) if sp + 1 <= stack.len() => {
+                        stack[sp] = left;
+                        sp += 1;
+                    }
+                    (_, Some(_)) if sp + 1 <= stack.len() => {
+                        stack[sp] = right;
+                        sp += 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        hit.then_some((best_t, best_n))
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct GizmoController {
     pub cursor_inside: bool,
     pub hovered_idx: Option<usize>,
@@ -66,6 +302,7 @@ pub struct GizmoController {
     target_opacities: [f32; MAX_LIGHTS],
     anim_elapsed_ms: f32,
     animating: bool,
+    cached_bvh: Option<MeshBvh>,
 }
 
 impl Default for GizmoController {
@@ -85,6 +322,7 @@ impl Default for GizmoController {
             target_opacities: [0.85; MAX_LIGHTS],
             anim_elapsed_ms: FADE_DURATION_MS,
             animating: false,
+            cached_bvh: None,
         }
     }
 }
@@ -326,8 +564,7 @@ impl GizmoController {
         if !state.ui.gizmos_visible || view_w <= 1.0 || view_h <= 1.0 {
             return Vec::new();
         }
-        let ctrl = StateController::new(state.clone());
-        let cam_u = ctrl.build_camera_uniforms(view_w as u32, view_h as u32, 1.0);
+        let cam_u = StateController::build_camera_uniforms_from(state, view_w as u32, view_h as u32, 1.0);
         let view_proj = Mat4::from_cols_array_2d(&cam_u.view_proj);
         let orbit_r = effective_orbit_radius(state);
 
@@ -383,8 +620,7 @@ impl GizmoController {
         }
         let orbit_r = effective_orbit_radius(state);
         let (right, up, cam_dir) = camera_basis(state.camera.yaw_deg, state.camera.pitch_deg);
-        let ctrl = StateController::new(state.clone());
-        let cam_u = ctrl.build_camera_uniforms(view_w as u32, view_h as u32, 1.0);
+        let cam_u = StateController::build_camera_uniforms_from(state, view_w as u32, view_h as u32, 1.0);
         let view_proj = Mat4::from_cols_array_2d(&cam_u.view_proj);
         let flip_h = state.camera.flip_h;
 
@@ -687,7 +923,7 @@ impl GizmoController {
         if view_w <= 1.0 || view_h <= 1.0 {
             return false;
         }
-        let cam_u = controller.build_camera_uniforms(view_w as u32, view_h as u32, 1.0);
+        let cam_u = StateController::build_camera_uniforms_from(controller.state(), view_w as u32, view_h as u32, 1.0);
         let inv_vp = Mat4::from_cols_array_2d(&cam_u.inv_view_proj);
         let cam_pos = Vec3::new(
             cam_u.camera_pos_fov[0],
@@ -714,33 +950,22 @@ impl GizmoController {
         let local_orig = inv_rot * ray_orig;
         let local_dir = (inv_rot * ray_dir).normalize_or_zero();
 
-        let mut best_hit: Option<(f32, Vec3)> = None;
-        for tri in mesh.indices.chunks_exact(3) {
-            let (Some(vert0), Some(vert1), Some(vert2)) = (
-                mesh.vertices.get(tri[0] as usize),
-                mesh.vertices.get(tri[1] as usize),
-                mesh.vertices.get(tri[2] as usize),
-            ) else {
-                continue;
-            };
-            let v0 = Vec3::from_array(vert0.position);
-            let v1 = Vec3::from_array(vert1.position);
-            let v2 = Vec3::from_array(vert2.position);
-            if let Some((t, face_n)) = ray_triangle_intersect(local_orig, local_dir, v0, v1, v2) {
-                if best_hit.is_none_or(|(bt, _)| t < bt) {
-                    let avg_n = (Vec3::from_array(vert0.normal)
-                        + Vec3::from_array(vert1.normal)
-                        + Vec3::from_array(vert2.normal))
-                    .normalize_or_zero();
-                    let n = if avg_n.length_squared() > 1e-6 {
-                        avg_n
-                    } else {
-                        face_n
-                    };
-                    best_hit = Some((t, n));
-                }
-            }
+        let bvh_matches = self.cached_bvh.as_ref().is_some_and(|b| {
+            b.asset_id == mesh.asset_id
+                && b.vert_count == mesh.vertices.len()
+                && b.index_count == mesh.indices.len()
+        });
+        if !bvh_matches {
+            self.cached_bvh = Some(MeshBvh::build(mesh));
         }
+
+        let mut best_hit = if ray_sphere_intersect(local_orig, local_dir, 0.95).is_some() {
+            self.cached_bvh
+                .as_ref()
+                .and_then(|bvh| bvh.raycast(mesh, local_orig, local_dir))
+        } else {
+            None
+        };
 
         if best_hit.is_none() {
             best_hit = ray_sphere_intersect(local_orig, local_dir, 0.5);
@@ -853,8 +1078,12 @@ impl GizmoController {
         info.kelvin = light.kelvin;
         info.intensity_pct = (light.intensity * 50.0).round().max(0.0) as u32;
 
-        let ctrl = StateController::new(state.clone());
-        let cam_u = ctrl.build_camera_uniforms(view_w.max(1.0) as u32, view_h.max(1.0) as u32, 1.0);
+        let cam_u = StateController::build_camera_uniforms_from(
+            state,
+            view_w.max(1.0) as u32,
+            view_h.max(1.0) as u32,
+            1.0,
+        );
         let view_proj = Mat4::from_cols_array_2d(&cam_u.view_proj);
         let orbit_r = effective_orbit_radius(state);
         let world_pos = spherical_to_dir(light.azimuth_deg, light.elevation_deg) * orbit_r;
@@ -950,7 +1179,7 @@ mod tests {
         let state = HeliodonState::default();
         assert!(!state.ui.gizmos_auto_hide);
         let orbit_r = effective_orbit_radius(&state);
-        assert!(orbit_r >= 0.64 && orbit_r <= 1.05);
+        assert!((0.64..=1.05).contains(&orbit_r));
 
         let mut gizmo = GizmoController::default();
         gizmo.pointer_leave(&state);

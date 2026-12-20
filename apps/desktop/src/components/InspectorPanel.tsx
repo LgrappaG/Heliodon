@@ -4,19 +4,24 @@ import {
   kelvinToSrgbHex,
   linearRgbToHex,
 } from "../lib/colorUtils";
-import type {
-  Euler3,
-  HdriSource,
-  HeliodonState,
-  LightEntry,
-  LightKind,
-  MaterialPreset,
-  MeshOptimizationReport,
-  PresetFile,
-  UserModelInfo,
-  ValueMode,
+import {
+  isHandAsset,
+  type Euler3,
+  type HandFingerIndex,
+  type HandPartSelection,
+  type HandPresetId,
+  type HdriSource,
+  type HeliodonState,
+  type LightEntry,
+  type LightKind,
+  type MaterialPreset,
+  type MeshOptimizationReport,
+  type PresetFile,
+  type UserModelInfo,
+  type ValueMode,
 } from "../types/heliodon";
 import { ColorSwatchInput } from "./ColorSwatchInput";
+import { HandPoseSection, type HandRigSubTab } from "./HandPoseSection";
 import {
   IconChevronDown,
   IconChevronRight,
@@ -39,6 +44,10 @@ export const BUILTIN_HEAD_MODELS = [
   { id: "model3", label: "Model 03 · Planar Bust Basic" },
   { id: "model4", label: "Model 04 · Portrait Bust" },
   { id: "model5", label: "Model 05 · Sculpted Head B" },
+] as const;
+
+export const BUILTIN_HAND_MODELS = [
+  { id: "hand_right", label: "Articulated Hand" },
 ] as const;
 
 export const PRIMITIVE_MODELS = [
@@ -105,11 +114,23 @@ interface InspectorPanelProps {
   importingMesh: boolean;
   lastMeshReport: MeshOptimizationReport | null;
   customHdriName: string | null;
+  selectedHandPart: HandPartSelection;
+  handRigSubTab: HandRigSubTab;
   onTabChange: (tab: InspectorTab) => void;
+  onHandRigSubTabChange: (tab: HandRigSubTab) => void;
+  onSelectHandPart: (part: HandPartSelection) => void;
+  onSetHandParam: (param: string, value: number, finger?: HandFingerIndex | null) => void;
+  onApplyHandPreset: (presetId: HandPresetId) => void;
+  onResetHandPose: () => void;
+  onHandGestureStart: () => void;
+  onHandGestureEnd: () => void;
   onSelectLight: (lightId: string) => void;
   onApplyClassic: (presetId: string) => void;
   onUpdateLight: (lightId: string, patch: Partial<LightEntry>) => void;
+  onToggleLightSolo: (lightIdx: number) => void;
   onRemoveLight: (lightId: string) => void;
+  onSliderDragStart: () => void;
+  onSliderDragEnd: () => void;
   onSelectMaterial: (preset: MaterialPreset) => void;
   onUpdateState: (updater: (prev: HeliodonState) => HeliodonState) => void;
   onSelectAsset: (assetId: string) => void;
@@ -149,7 +170,7 @@ export function resolveLightDisplayHex(light: LightEntry): string {
   return kelvinToSrgbHex(light.kelvin);
 }
 
-export const InspectorPanel: React.FC<InspectorPanelProps> = ({
+const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
   activeTab,
   state,
   selectedLightId,
@@ -158,11 +179,23 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   importingMesh,
   lastMeshReport,
   customHdriName,
+  selectedHandPart,
+  handRigSubTab,
   onTabChange,
+  onHandRigSubTabChange,
+  onSelectHandPart,
+  onSetHandParam,
+  onApplyHandPreset,
+  onResetHandPose,
+  onHandGestureStart,
+  onHandGestureEnd,
   onSelectLight,
   onApplyClassic,
   onUpdateLight,
+  onToggleLightSolo,
   onRemoveLight,
+  onSliderDragStart,
+  onSliderDragEnd,
   onSelectMaterial,
   onUpdateState,
   onSelectAsset,
@@ -182,12 +215,15 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   const [presetName, setPresetName] = useState("Portrait Study");
   const [materialAccordionOpen, setMaterialAccordionOpen] = useState(false);
   const [rigAccordionOpen, setRigAccordionOpen] = useState(false);
+  const [confirmDeleteModelId, setConfirmDeleteModelId] = useState<string | null>(null);
+  const [confirmDeletePresetId, setConfirmDeletePresetId] = useState<string | null>(null);
 
   const meshInputRef = useRef<HTMLInputElement | null>(null);
   const hdriInputRef = useRef<HTMLInputElement | null>(null);
   const presetInputRef = useRef<HTMLInputElement | null>(null);
 
   const isSimple = state.ui.mode === "simple";
+  const isHandActive = isHandAsset(state.asset.asset_id);
   const keyLight = state.lighting.lights[0];
   const selectedLight =
     state.lighting.lights.find((l) => l.id === selectedLightId) ?? keyLight;
@@ -258,6 +294,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
           <ColorSwatchInput
             value={swatchHex}
             ariaLabel="Light Color Swatch"
+            onDragStart={onSliderDragStart}
+            onDragEnd={onSliderDragEnd}
             onChange={(hex) =>
               onUpdateLight(light.id, {
                 color_mode: "rgb",
@@ -285,8 +323,11 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
             min={1800}
             max={12000}
             step={50}
+            defaultValue={5600}
             unit="K"
             highlight
+            onDragStart={onSliderDragStart}
+            onDragEnd={onSliderDragEnd}
             onChange={(v) =>
               onUpdateLight(light.id, {
                 color_mode: "kelvin",
@@ -380,6 +421,13 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                       </option>
                     ))}
                   </optgroup>
+                  <optgroup label="Hands &amp; Anatomy">
+                    {BUILTIN_HAND_MODELS.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.label}
+                      </option>
+                    ))}
+                  </optgroup>
                   <optgroup label="Geometric Primitives">
                     {PRIMITIVE_MODELS.map((m) => (
                       <option key={m.id} value={m.id}>
@@ -418,6 +466,20 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               )}
             </section>
 
+            {isHandActive && (
+              <HandPoseSection
+                variant="simple"
+                handPose={state.asset.hand_pose}
+                selectedPart={selectedHandPart}
+                onSelectPart={onSelectHandPart}
+                onSetParam={onSetHandParam}
+                onApplyPreset={onApplyHandPreset}
+                onResetPose={onResetHandPose}
+                onGestureStart={onHandGestureStart}
+                onGestureEnd={onHandGestureEnd}
+              />
+            )}
+
             <section className="inspector-section">
               <h2 className="section-label">Lighting Presets</h2>
               <div className="option-grid">
@@ -445,7 +507,10 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 min={0}
                 max={300}
                 step={5}
+                defaultValue={100}
                 unit="%"
+                onDragStart={onSliderDragStart}
+                onDragEnd={onSliderDragEnd}
                 onChange={(pct) =>
                   onUpdateLight(keyLight.id, { intensity: pct / 50 })
                 }
@@ -456,8 +521,11 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 min={-180}
                 max={180}
                 step={1}
+                defaultValue={35}
                 unit="°"
                 highlight
+                onDragStart={onSliderDragStart}
+                onDragEnd={onSliderDragEnd}
                 onChange={(v) => onUpdateLight(keyLight.id, { azimuth_deg: v })}
               />
               <ScrubSlider
@@ -466,7 +534,10 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 min={-90}
                 max={90}
                 step={1}
+                defaultValue={28}
                 unit="°"
+                onDragStart={onSliderDragStart}
+                onDragEnd={onSliderDragEnd}
                 onChange={(v) => onUpdateLight(keyLight.id, { elevation_deg: v })}
               />
               <label className="checkbox-row">
@@ -642,7 +713,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                               type="button"
                               className={`mini-toggle ${light.solo ? "is-active" : ""}`}
                               title="Solo this light"
-                              onClick={() => onUpdateLight(light.id, { solo: !light.solo })}
+                              onClick={() => onToggleLightSolo(idx)}
                             >
                               S
                             </button>
@@ -676,38 +747,41 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                     <button
                       type="button"
                       className="secondary-btn full-width"
-                      onClick={() =>
-                        onUpdateState((s) => {
-                          const nextIdx = s.lighting.lights.length;
-                          const kind: LightKind =
-                            nextIdx === 1 ? "fill" : nextIdx === 2 ? "rim" : "area";
-                          const newId = `${kind}_${Date.now() % 10000}`;
-                          const nextLight: LightEntry = {
-                            id: newId,
-                            kind,
-                            azimuth_deg: kind === "rim" ? -140 : kind === "fill" ? -55 : 110,
-                            elevation_deg: kind === "rim" ? 28 : 18,
-                            distance: 2.5,
-                            intensity: kind === "rim" ? 1.7 : 0.7,
-                            color_mode: "kelvin",
-                            kelvin: kind === "rim" ? 6500 : 5600,
-                            tint_rgb: [1, 1, 1],
-                            area_size: [1.2, 1.2],
-                            enabled: true,
-                            muted: false,
-                            solo: false,
-                            casts_shadow: false,
-                          };
-                          onSelectLight(newId);
-                          return {
-                            ...s,
-                            lighting: {
-                              ...s.lighting,
-                              lights: [...s.lighting.lights, nextLight],
-                            },
-                          };
-                        })
-                      }
+                      onClick={() => {
+                        const nextIdx = state.lighting.lights.length;
+                        if (nextIdx >= 4) return;
+                        const kind: LightKind =
+                          nextIdx === 1 ? "fill" : nextIdx === 2 ? "rim" : "area";
+                        const newId = `${kind}_${Date.now() % 10000}`;
+                        const nextLight: LightEntry = {
+                          id: newId,
+                          kind,
+                          azimuth_deg: kind === "rim" ? -140 : kind === "fill" ? -55 : 110,
+                          elevation_deg: kind === "rim" ? 28 : 18,
+                          distance: 2.5,
+                          intensity: kind === "rim" ? 1.7 : 0.7,
+                          color_mode: "kelvin",
+                          kelvin: kind === "rim" ? 6500 : 5600,
+                          tint_rgb: [1, 1, 1],
+                          area_size: [1.2, 1.2],
+                          enabled: true,
+                          muted: false,
+                          solo: false,
+                          casts_shadow: false,
+                        };
+                        onUpdateState((s) =>
+                          s.lighting.lights.length >= 4
+                            ? s
+                            : {
+                                ...s,
+                                lighting: {
+                                  ...s.lighting,
+                                  lights: [...s.lighting.lights, nextLight],
+                                },
+                              }
+                        );
+                        onSelectLight(newId);
+                      }}
                     >
                       <IconPlus size={13} />
                       <span>Add Light ({state.lighting.lights.length}/4)</span>
@@ -740,7 +814,10 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                     min={0}
                     max={300}
                     step={5}
+                    defaultValue={100}
                     unit="%"
+                    onDragStart={onSliderDragStart}
+                    onDragEnd={onSliderDragEnd}
                     onChange={(pct) =>
                       onUpdateLight(selectedLight.id, { intensity: pct / 50 })
                     }
@@ -751,7 +828,10 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                     min={5}
                     max={100}
                     step={1}
+                    defaultValue={40}
                     unit="%"
+                    onDragStart={onSliderDragStart}
+                    onDragEnd={onSliderDragEnd}
                     onChange={(pct) => {
                       const sz = (pct / 100) * 3;
                       onUpdateLight(selectedLight.id, { area_size: [sz, sz] });
@@ -763,7 +843,10 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                     min={-180}
                     max={180}
                     step={1}
+                    defaultValue={35}
                     unit="°"
+                    onDragStart={onSliderDragStart}
+                    onDragEnd={onSliderDragEnd}
                     onChange={(v) =>
                       onUpdateLight(selectedLight.id, { azimuth_deg: v })
                     }
@@ -774,11 +857,24 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                     min={-90}
                     max={90}
                     step={1}
+                    defaultValue={28}
                     unit="°"
+                    onDragStart={onSliderDragStart}
+                    onDragEnd={onSliderDragEnd}
                     onChange={(v) =>
                       onUpdateLight(selectedLight.id, { elevation_deg: v })
                     }
                   />
+                  <label className="checkbox-row">
+                    <input
+                      type="checkbox"
+                      checked={selectedLight.casts_shadow}
+                      onChange={(e) =>
+                        onUpdateLight(selectedLight.id, { casts_shadow: e.target.checked })
+                      }
+                    />
+                    <span>Casts Shadow</span>
+                  </label>
                   <label className="checkbox-row">
                     <input
                       type="checkbox"
@@ -838,6 +934,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                       <ColorSwatchInput
                         value={state.lighting.hemisphere.sky_hex}
                         ariaLabel="Hemisphere Sky Bounce Color"
+                        onDragStart={onSliderDragStart}
+                        onDragEnd={onSliderDragEnd}
                         onChange={(hex) =>
                           onUpdateState((s) => ({
                             ...s,
@@ -854,6 +952,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                       <ColorSwatchInput
                         value={state.lighting.hemisphere.ground_hex}
                         ariaLabel="Hemisphere Ground Bounce Color"
+                        onDragStart={onSliderDragStart}
+                        onDragEnd={onSliderDragEnd}
                         onChange={(hex) =>
                           onUpdateState((s) => ({
                             ...s,
@@ -872,7 +972,10 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                     min={0}
                     max={3}
                     step={0.05}
+                    defaultValue={0.5}
                     decimals={2}
+                    onDragStart={onSliderDragStart}
+                    onDragEnd={onSliderDragEnd}
                     onChange={(v) =>
                       onUpdateState((s) => ({
                         ...s,
@@ -918,7 +1021,10 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                         min={-180}
                         max={180}
                         step={1}
+                        defaultValue={0}
                         unit="°"
+                        onDragStart={onSliderDragStart}
+                        onDragEnd={onSliderDragEnd}
                         onChange={(v) =>
                           onUpdateState((s) => ({
                             ...s,
@@ -935,7 +1041,10 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                         min={-90}
                         max={90}
                         step={1}
+                        defaultValue={25}
                         unit="°"
+                        onDragStart={onSliderDragStart}
+                        onDragEnd={onSliderDragEnd}
                         onChange={(v) =>
                           onUpdateState((s) => ({
                             ...s,
@@ -952,7 +1061,10 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                         min={0.1}
                         max={3}
                         step={0.05}
+                        defaultValue={1.0}
                         decimals={2}
+                        onDragStart={onSliderDragStart}
+                        onDragEnd={onSliderDragEnd}
                         onChange={(v) =>
                           onUpdateState((s) => ({
                             ...s,
@@ -966,12 +1078,35 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                     </>
                   )}
                   <ScrubSlider
+                    label="HDRI Intensity"
+                    value={state.lighting.hdri.intensity}
+                    min={0}
+                    max={2}
+                    step={0.02}
+                    defaultValue={0.45}
+                    decimals={2}
+                    onDragStart={onSliderDragStart}
+                    onDragEnd={onSliderDragEnd}
+                    onChange={(v) =>
+                      onUpdateState((s) => ({
+                        ...s,
+                        lighting: {
+                          ...s.lighting,
+                          hdri: { ...s.lighting.hdri, intensity: v },
+                        },
+                      }))
+                    }
+                  />
+                  <ScrubSlider
                     label="HDRI Rotation"
                     value={state.lighting.hdri.rotation_deg}
                     min={0}
                     max={360}
                     step={1}
+                    defaultValue={0}
                     unit="°"
+                    onDragStart={onSliderDragStart}
+                    onDragEnd={onSliderDragEnd}
                     onChange={(v) =>
                       onUpdateState((s) => ({
                         ...s,
@@ -988,7 +1123,10 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                     min={-0.5}
                     max={0.5}
                     step={0.01}
+                    defaultValue={0}
                     decimals={2}
+                    onDragStart={onSliderDragStart}
+                    onDragEnd={onSliderDragEnd}
                     onChange={(v) =>
                       onUpdateState((s) => ({
                         ...s,
@@ -996,11 +1134,59 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                       }))
                     }
                   />
+                  <ScrubSlider
+                    label="Squint Blur"
+                    value={state.value_study.squint_amount}
+                    min={0.1}
+                    max={1}
+                    step={0.02}
+                    defaultValue={0.5}
+                    decimals={2}
+                    onDragStart={onSliderDragStart}
+                    onDragEnd={onSliderDragEnd}
+                    onChange={(v) =>
+                      onUpdateState((s) => ({
+                        ...s,
+                        value_study: { ...s.value_study, squint_amount: v },
+                      }))
+                    }
+                  />
+                  <div className="section-row-between">
+                    <span className="control-label">Tonemap</span>
+                    <div className="seg-group" role="group" aria-label="Tonemap Curve">
+                      <button
+                        type="button"
+                        className={`seg-btn ${state.value_study.tonemap === "agx" ? "is-active" : ""}`}
+                        onClick={() =>
+                          onUpdateState((s) => ({
+                            ...s,
+                            value_study: { ...s.value_study, tonemap: "agx" },
+                          }))
+                        }
+                      >
+                        AgX
+                      </button>
+                      <button
+                        type="button"
+                        className={`seg-btn ${state.value_study.tonemap === "neutral" ? "is-active" : ""}`}
+                        onClick={() =>
+                          onUpdateState((s) => ({
+                            ...s,
+                            value_study: { ...s.value_study, tonemap: "neutral" },
+                          }))
+                        }
+                      >
+                        Neutral
+                      </button>
+                    </div>
+                  </div>
                   <div className="color-field">
                     <span className="control-label">Terminator Line</span>
                     <ColorSwatchInput
                       value={state.value_study.terminator_color_hex}
                       ariaLabel="Terminator Overlay Color"
+                      onDragStart={onSliderDragStart}
+                      onDragEnd={onSliderDragEnd}
                       onChange={(hex) =>
                         onUpdateState((s) => ({
                           ...s,
@@ -1088,7 +1274,10 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                         min={0.04}
                         max={1}
                         step={0.02}
+                        defaultValue={0.62}
                         decimals={2}
+                        onDragStart={onSliderDragStart}
+                        onDragEnd={onSliderDragEnd}
                         onChange={(v) =>
                           onUpdateState((s) => ({
                             ...s,
@@ -1111,30 +1300,94 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                       ) : (
                         <IconChevronRight size={13} />
                       )}
-                      <span>Head Rig Quick Trim</span>
+                      <span>{isHandActive ? "Hand Rig Quick Trim" : "Head Rig Quick Trim"}</span>
                     </span>
-                    <span className="accordion-meta tnum">{state.camera.focal_length_mm}mm</span>
+                    <span className="accordion-meta tnum">
+                      {isHandActive
+                        ? `${state.asset.hand_pose.mirror_left ? "L" : "R"} · ${Math.round(
+                            state.asset.hand_pose.curl * 100
+                          )}%`
+                        : `${state.camera.focal_length_mm}mm`}
+                    </span>
                   </button>
                   {rigAccordionOpen && (
                     <div className="accordion-body">
-                      <ScrubSlider
-                        label="Head Yaw"
-                        value={state.asset.rig_pose_deg.head.yaw}
-                        min={-65}
-                        max={65}
-                        step={1}
-                        unit="°"
-                        onChange={(v) => updateHeadPose({ yaw: v })}
-                      />
-                      <ScrubSlider
-                        label="Head Pitch"
-                        value={state.asset.rig_pose_deg.head.pitch}
-                        min={-45}
-                        max={45}
-                        step={1}
-                        unit="°"
-                        onChange={(v) => updateHeadPose({ pitch: v })}
-                      />
+                      {isHandActive ? (
+                        <>
+                          <div className="section-row-between">
+                            <span className="control-label">Laterality</span>
+                            <div className="seg-group" role="group" aria-label="Hand Laterality">
+                              <button
+                                type="button"
+                                className={`seg-btn ${
+                                  state.asset.hand_pose.mirror_left ? "is-active" : ""
+                                }`}
+                                onClick={() => onSetHandParam("mirror_left", 1)}
+                              >
+                                L
+                              </button>
+                              <button
+                                type="button"
+                                className={`seg-btn ${
+                                  !state.asset.hand_pose.mirror_left ? "is-active" : ""
+                                }`}
+                                onClick={() => onSetHandParam("mirror_left", 0)}
+                              >
+                                R
+                              </button>
+                            </div>
+                          </div>
+                          <ScrubSlider
+                            label="Curl"
+                            value={Math.round(state.asset.hand_pose.curl * 100)}
+                            min={0}
+                            max={100}
+                            step={1}
+                            unit="%"
+                            onDragStart={onHandGestureStart}
+                            onDragEnd={onHandGestureEnd}
+                            onChange={(pct) => onSetHandParam("curl", pct / 100)}
+                          />
+                          <ScrubSlider
+                            label="Spread"
+                            value={Math.round(state.asset.hand_pose.spread * 100)}
+                            min={-100}
+                            max={100}
+                            step={1}
+                            unit="%"
+                            onDragStart={onHandGestureStart}
+                            onDragEnd={onHandGestureEnd}
+                            onChange={(pct) => onSetHandParam("spread", pct / 100)}
+                          />
+                        </>
+                      ) : (
+                        <>
+                          <ScrubSlider
+                            label="Head Yaw"
+                            value={state.asset.rig_pose_deg.head.yaw}
+                            min={-65}
+                            max={65}
+                            step={1}
+                            defaultValue={0}
+                            unit="°"
+                            onDragStart={onSliderDragStart}
+                            onDragEnd={onSliderDragEnd}
+                            onChange={(v) => updateHeadPose({ yaw: v })}
+                          />
+                          <ScrubSlider
+                            label="Head Pitch"
+                            value={state.asset.rig_pose_deg.head.pitch}
+                            min={-45}
+                            max={45}
+                            step={1}
+                            defaultValue={0}
+                            unit="°"
+                            onDragStart={onSliderDragStart}
+                            onDragEnd={onSliderDragEnd}
+                            onChange={(v) => updateHeadPose({ pitch: v })}
+                          />
+                        </>
+                      )}
                     </div>
                   )}
                 </div>
@@ -1167,6 +1420,24 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   </div>
                   <div className="model-stack">
                     {BUILTIN_HEAD_MODELS.map((m) => (
+                      <button
+                        key={m.id}
+                        type="button"
+                        className={`model-row-btn ${
+                          state.asset.asset_id === m.id ? "is-active" : ""
+                        }`}
+                        onClick={() => onSelectAsset(m.id)}
+                      >
+                        <span>{m.label}</span>
+                      </button>
+                    ))}
+                  </div>
+                </section>
+
+                <section className="inspector-section">
+                  <h2 className="section-label">Hands &amp; Anatomy (1)</h2>
+                  <div className="model-stack">
+                    {BUILTIN_HAND_MODELS.map((m) => (
                       <button
                         key={m.id}
                         type="button"
@@ -1241,15 +1512,37 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                           >
                             {model.filename}
                           </button>
-                          <button
-                            type="button"
-                            className="mini-toggle"
-                            title="Delete imported model"
-                            aria-label={`Delete ${model.filename}`}
-                            onClick={() => onDeleteUserModel(model.assetId)}
-                          >
-                            <IconTrash size={12} />
-                          </button>
+                          {confirmDeleteModelId === model.assetId ? (
+                            <div className="row gap-xs">
+                              <button
+                                type="button"
+                                className="btn-xs btn-secondary"
+                                onClick={() => setConfirmDeleteModelId(null)}
+                              >
+                                Cancel
+                              </button>
+                              <button
+                                type="button"
+                                className="btn-xs btn-danger"
+                                onClick={() => {
+                                  setConfirmDeleteModelId(null);
+                                  onDeleteUserModel(model.assetId);
+                                }}
+                              >
+                                Confirm
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              className="mini-toggle"
+                              title="Delete imported model"
+                              aria-label={`Delete ${model.filename}`}
+                              onClick={() => setConfirmDeleteModelId(model.assetId)}
+                            >
+                              <IconTrash size={12} />
+                            </button>
+                          )}
                         </div>
                       ))}
                     </div>
@@ -1264,7 +1557,10 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                     min={-180}
                     max={180}
                     step={1}
+                    defaultValue={0}
                     unit="°"
+                    onDragStart={onSliderDragStart}
+                    onDragEnd={onSliderDragEnd}
                     onChange={(v) => updateTurntable({ yaw: v })}
                   />
                   <ScrubSlider
@@ -1273,7 +1569,10 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                     min={-90}
                     max={90}
                     step={1}
+                    defaultValue={0}
                     unit="°"
+                    onDragStart={onSliderDragStart}
+                    onDragEnd={onSliderDragEnd}
                     onChange={(v) => updateTurntable({ pitch: v })}
                   />
                   <ScrubSlider
@@ -1282,7 +1581,10 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                     min={-180}
                     max={180}
                     step={1}
+                    defaultValue={0}
                     unit="°"
+                    onDragStart={onSliderDragStart}
+                    onDragEnd={onSliderDragEnd}
                     onChange={(v) => updateTurntable({ roll: v })}
                   />
                 </section>
@@ -1335,6 +1637,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                     <ColorSwatchInput
                       value={state.material.albedo_srgb}
                       ariaLabel="Material Albedo Color"
+                      onDragStart={onSliderDragStart}
+                      onDragEnd={onSliderDragEnd}
                       onChange={(hex) =>
                         onUpdateState((s) => ({
                           ...s,
@@ -1365,6 +1669,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                     <ColorSwatchInput
                       value={state.material.sss_scatter_hex}
                       ariaLabel="Skin SSS Scatter Tint"
+                      onDragStart={onSliderDragStart}
+                      onDragEnd={onSliderDragEnd}
                       onChange={(hex) =>
                         onUpdateState((s) => ({
                           ...s,
@@ -1383,7 +1689,10 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                     min={0.04}
                     max={1}
                     step={0.02}
+                    defaultValue={0.62}
                     decimals={2}
+                    onDragStart={onSliderDragStart}
+                    onDragEnd={onSliderDragEnd}
                     onChange={(v) =>
                       onUpdateState((s) => ({
                         ...s,
@@ -1397,7 +1706,10 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                     min={0}
                     max={1}
                     step={0.02}
+                    defaultValue={0}
                     decimals={2}
+                    onDragStart={onSliderDragStart}
+                    onDragEnd={onSliderDragEnd}
                     onChange={(v) =>
                       onUpdateState((s) => ({
                         ...s,
@@ -1411,7 +1723,10 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                     min={0}
                     max={1}
                     step={0.02}
+                    defaultValue={0}
                     decimals={2}
+                    onDragStart={onSliderDragStart}
+                    onDragEnd={onSliderDragEnd}
                     onChange={(v) =>
                       onUpdateState((s) => ({
                         ...s,
@@ -1425,7 +1740,10 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                     min={0}
                     max={1}
                     step={0.02}
+                    defaultValue={0.25}
                     decimals={2}
+                    onDragStart={onSliderDragStart}
+                    onDragEnd={onSliderDragEnd}
                     onChange={(v) =>
                       onUpdateState((s) => ({
                         ...s,
@@ -1439,6 +1757,22 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
 
             {activeTab === "rig" && (
               <>
+                {isHandActive && (
+                  <HandPoseSection
+                    variant="advanced"
+                    handPose={state.asset.hand_pose}
+                    selectedPart={selectedHandPart}
+                    subTab={handRigSubTab}
+                    onSubTabChange={onHandRigSubTabChange}
+                    onSelectPart={onSelectHandPart}
+                    onSetParam={onSetHandParam}
+                    onApplyPreset={onApplyHandPreset}
+                    onResetPose={onResetHandPose}
+                    onGestureStart={onHandGestureStart}
+                    onGestureEnd={onHandGestureEnd}
+                  />
+                )}
+
                 <section className="inspector-section">
                   <div className="section-row-between">
                     <h2 className="section-label">Camera Slots (1–3)</h2>
@@ -1562,8 +1896,11 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                     min={-3}
                     max={3}
                     step={0.1}
+                    defaultValue={0}
                     decimals={1}
                     unit=" EV"
+                    onDragStart={onSliderDragStart}
+                    onDragEnd={onSliderDragEnd}
                     onChange={(v) =>
                       onUpdateState((s) => ({
                         ...s,
@@ -1575,10 +1912,13 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                     label="Camera Distance"
                     value={state.camera.distance}
                     min={1.5}
-                    max={14}
+                    max={18}
                     step={0.1}
+                    defaultValue={4.0}
                     decimals={1}
                     unit="m"
+                    onDragStart={onSliderDragStart}
+                    onDragEnd={onSliderDragEnd}
                     onChange={(v) =>
                       onUpdateState((s) => ({
                         ...s,
@@ -1588,43 +1928,54 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   />
                 </section>
 
-                <section className="inspector-section">
-                  <h2 className="section-label">Head Rig Pose</h2>
-                  <ScrubSlider
-                    label="Head Yaw"
-                    value={state.asset.rig_pose_deg.head.yaw}
-                    min={-75}
-                    max={75}
-                    step={1}
-                    unit="°"
-                    onChange={(v) => updateHeadPose({ yaw: v })}
-                  />
-                  <ScrubSlider
-                    label="Head Pitch"
-                    value={state.asset.rig_pose_deg.head.pitch}
-                    min={-50}
-                    max={50}
-                    step={1}
-                    unit="°"
-                    onChange={(v) => updateHeadPose({ pitch: v })}
-                  />
-                  <ScrubSlider
-                    label="Head Roll"
-                    value={state.asset.rig_pose_deg.head.roll}
-                    min={-45}
-                    max={45}
-                    step={1}
-                    unit="°"
-                    onChange={(v) => updateHeadPose({ roll: v })}
-                  />
-                  <button
-                    type="button"
-                    className="secondary-btn full-width"
-                    onClick={() => updateHeadPose({ yaw: 0, pitch: 0, roll: 0 })}
-                  >
-                    Reset Head Pose
-                  </button>
-                </section>
+                {!isHandActive && (
+                  <section className="inspector-section">
+                    <h2 className="section-label">Head Rig Pose</h2>
+                    <ScrubSlider
+                      label="Head Yaw"
+                      value={state.asset.rig_pose_deg.head.yaw}
+                      min={-75}
+                      max={75}
+                      step={1}
+                      defaultValue={0}
+                      unit="°"
+                      onDragStart={onSliderDragStart}
+                      onDragEnd={onSliderDragEnd}
+                      onChange={(v) => updateHeadPose({ yaw: v })}
+                    />
+                    <ScrubSlider
+                      label="Head Pitch"
+                      value={state.asset.rig_pose_deg.head.pitch}
+                      min={-50}
+                      max={50}
+                      step={1}
+                      defaultValue={0}
+                      unit="°"
+                      onDragStart={onSliderDragStart}
+                      onDragEnd={onSliderDragEnd}
+                      onChange={(v) => updateHeadPose({ pitch: v })}
+                    />
+                    <ScrubSlider
+                      label="Head Roll"
+                      value={state.asset.rig_pose_deg.head.roll}
+                      min={-45}
+                      max={45}
+                      step={1}
+                      defaultValue={0}
+                      unit="°"
+                      onDragStart={onSliderDragStart}
+                      onDragEnd={onSliderDragEnd}
+                      onChange={(v) => updateHeadPose({ roll: v })}
+                    />
+                    <button
+                      type="button"
+                      className="secondary-btn full-width"
+                      onClick={() => updateHeadPose({ yaw: 0, pitch: 0, roll: 0 })}
+                    >
+                      Reset Head Pose
+                    </button>
+                  </section>
+                )}
               </>
             )}
 
@@ -1725,14 +2076,36 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                         >
                           {p.name}
                         </button>
-                        <button
-                          type="button"
-                          className="mini-toggle"
-                          aria-label={`Delete ${p.name}`}
-                          onClick={() => onDeletePreset(p.id)}
-                        >
-                          <IconTrash size={12} />
-                        </button>
+                        {confirmDeletePresetId === p.id ? (
+                          <div className="row gap-xs">
+                            <button
+                              type="button"
+                              className="btn-xs btn-secondary"
+                              onClick={() => setConfirmDeletePresetId(null)}
+                            >
+                              Cancel
+                            </button>
+                            <button
+                              type="button"
+                              className="btn-xs btn-danger"
+                              onClick={() => {
+                                setConfirmDeletePresetId(null);
+                                onDeletePreset(p.id);
+                              }}
+                            >
+                              Confirm
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            className="mini-toggle"
+                            aria-label={`Delete ${p.name}`}
+                            onClick={() => setConfirmDeletePresetId(p.id)}
+                          >
+                            <IconTrash size={12} />
+                          </button>
+                        )}
                       </div>
                     ))
                   )}
@@ -1745,3 +2118,5 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
     </aside>
   );
 };
+
+export const InspectorPanel = React.memo(InspectorPanelInner);

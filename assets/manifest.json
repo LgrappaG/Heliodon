@@ -33,6 +33,12 @@
       "label": "Model 05 · Sculpted Head B",
       "relative_path": "builtin/model5.glb",
       "rig_tier": "static_turntable"
+    },
+    {
+      "asset_id": "hand_right",
+      "label": "Articulated Hand",
+      "relative_path": "builtin/hand_right.glb",
+      "rig_tier": "skinned_64"
     }
   ],
   "procedural_primitives": [

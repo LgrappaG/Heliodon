@@ -47,6 +47,7 @@ const POST_OVERLAY_TERMINATOR: u32             = 1u;
 const POST_OVERLAY_CALIBRATED_GRAY_FRAME: u32  = 2u;
 const POST_OVERLAY_CALIBRATED_GRAY_BG: u32     = 4u;
 const POST_OVERLAY_FLIP_H: u32                 = 8u;
+const POST_OVERLAY_GIZMOS_ACTIVE: u32        = 16u;
 
 // Gizmo state flags (GizmoLightGpu.kind_state.y)
 const GIZMO_STATE_SELECTED: u32   = 1u;
@@ -59,6 +60,9 @@ const GIZMO_STATE_SHOW_GAUGE: u32 = 32u;
 // Rig tier (SkinningUniforms.skin_meta.y)
 const RIG_TIER_STATIC_TURNTABLE: u32 = 0u;
 const RIG_TIER_SKINNED_64: u32       = 1u;
+
+// Skinning flags (SkinningUniforms.skin_meta.z)
+const SKIN_FLAG_MIRROR_X: u32 = 1u;
 
 // Total size: 256 bytes (16 * 16)
 struct CameraUniforms {
@@ -110,10 +114,16 @@ struct PostProcessUniforms {
     resolution_info: vec4<f32>,         // offset 64 (16B): x=w_px, y=h_px, z=1/w_px, w=1/h_px
 };
 
-// Total size: 4112 bytes (64*64 + 16)
+// Total size: 32 bytes (2 * 16)
+struct DualQuat {
+    real: vec4<f32>, // offset 0  (16B): unit rotation quaternion (x, y, z, w)
+    dual: vec4<f32>, // offset 16 (16B): 0.5 * quat_mul(vec4(tx, ty, tz, 0.0), real)
+};
+
+// Total size: 2064 bytes (64*32 + 16)
 struct SkinningUniforms {
-    joint_matrices: array<mat4x4<f32>, 64>, // offset 0    (4096B)
-    skin_meta: vec4<u32>,                   // offset 4096 (16B): x=joint_count, y=rig_tier, z=reserved0, w=reserved1
+    joint_dual_quats: array<DualQuat, 64>, // offset 0    (2048B)
+    skin_meta: vec4<u32>,                  // offset 2048 (16B): x=joint_count, y=rig_tier, z=flags(SKIN_FLAG_*), w=reserved1
 };
 
 // Total size: 64 bytes (4 * 16)
@@ -170,29 +180,97 @@ struct FragmentOut {
     @location(1) terminator_mask: f32,
 };
 
-fn compute_skin_matrix(indices: vec4<u32>, weights: vec4<f32>) -> mat4x4<f32> {
+struct SkinnedVertex {
+    pos: vec3<f32>,
+    normal: vec3<f32>,
+    tangent: vec4<f32>,
+};
+
+fn skin_dual_quat(
+    pos: vec3<f32>,
+    normal: vec3<f32>,
+    tangent: vec4<f32>,
+    joints: vec4<u32>,
+    weights: vec4<f32>,
+) -> SkinnedVertex {
+    var qr: vec4<f32>;
+    var qd: vec4<f32>;
+
     if (skinning.skin_meta.y == RIG_TIER_SKINNED_64) {
-        let m0 = skinning.joint_matrices[min(indices.x, 63u)] * weights.x;
-        let m1 = skinning.joint_matrices[min(indices.y, 63u)] * weights.y;
-        let m2 = skinning.joint_matrices[min(indices.z, 63u)] * weights.z;
-        let m3 = skinning.joint_matrices[min(indices.w, 63u)] * weights.w;
-        return m0 + m1 + m2 + m3;
+        let dq0 = skinning.joint_dual_quats[min(joints.x, 63u)];
+        let dq1 = skinning.joint_dual_quats[min(joints.y, 63u)];
+        let dq2 = skinning.joint_dual_quats[min(joints.z, 63u)];
+        let dq3 = skinning.joint_dual_quats[min(joints.w, 63u)];
+
+        // Mandatory antipodal hemisphere check: pick first active influence as reference.
+        var ref_real = dq0.real;
+        if (weights.x > 0.0) {
+            ref_real = dq0.real;
+        } else if (weights.y > 0.0) {
+            ref_real = dq1.real;
+        } else if (weights.z > 0.0) {
+            ref_real = dq2.real;
+        } else if (weights.w > 0.0) {
+            ref_real = dq3.real;
+        }
+
+        let s0 = select(1.0, -1.0, dot(ref_real, dq0.real) < 0.0);
+        let s1 = select(1.0, -1.0, dot(ref_real, dq1.real) < 0.0);
+        let s2 = select(1.0, -1.0, dot(ref_real, dq2.real) < 0.0);
+        let s3 = select(1.0, -1.0, dot(ref_real, dq3.real) < 0.0);
+
+        let b_real = dq0.real * (weights.x * s0)
+                   + dq1.real * (weights.y * s1)
+                   + dq2.real * (weights.z * s2)
+                   + dq3.real * (weights.w * s3);
+        let b_dual = dq0.dual * (weights.x * s0)
+                   + dq1.dual * (weights.y * s1)
+                   + dq2.dual * (weights.z * s2)
+                   + dq3.dual * (weights.w * s3);
+
+        let len_r = length(b_real);
+        let valid = len_r > 1e-6;
+        let inv_len = 1.0 / max(len_r, 1e-6);
+        qr = select(vec4<f32>(0.0, 0.0, 0.0, 1.0), b_real * inv_len, valid);
+        qd = select(vec4<f32>(0.0, 0.0, 0.0, 0.0), b_dual * inv_len, valid);
+    } else {
+        let dq0 = skinning.joint_dual_quats[0];
+        let len_r = length(dq0.real);
+        let valid = len_r > 1e-6;
+        let inv_len = 1.0 / max(len_r, 1e-6);
+        qr = select(vec4<f32>(0.0, 0.0, 0.0, 1.0), dq0.real * inv_len, valid);
+        qd = select(vec4<f32>(0.0, 0.0, 0.0, 0.0), dq0.dual * inv_len, valid);
     }
-    return skinning.joint_matrices[0];
+
+    let v_rot = pos + 2.0 * cross(qr.xyz, cross(qr.xyz, pos) + qr.w * pos);
+    let t_vec = 2.0 * (qr.w * qd.xyz - qd.w * qr.xyz + cross(qr.xyz, qd.xyz));
+    var skinned_pos = v_rot + t_vec;
+
+    let n_rot = normal + 2.0 * cross(qr.xyz, cross(qr.xyz, normal) + qr.w * normal);
+    var skinned_normal = normalize(select(vec3<f32>(0.0, 1.0, 0.0), n_rot, length(n_rot) > 1e-6));
+
+    let tg_rot = tangent.xyz + 2.0 * cross(qr.xyz, cross(qr.xyz, tangent.xyz) + qr.w * tangent.xyz);
+    var skinned_tangent = normalize(select(vec3<f32>(1.0, 0.0, 0.0), tg_rot, length(tg_rot) > 1e-6));
+
+    // Post-skinning X reflection for mirror_left (never baked into rigid DualQuats).
+    if ((skinning.skin_meta.z & SKIN_FLAG_MIRROR_X) != 0u) {
+        skinned_pos = vec3<f32>(-skinned_pos.x, skinned_pos.y, skinned_pos.z);
+        skinned_normal = vec3<f32>(-skinned_normal.x, skinned_normal.y, skinned_normal.z);
+        skinned_tangent = vec3<f32>(-skinned_tangent.x, skinned_tangent.y, skinned_tangent.z);
+    }
+
+    return SkinnedVertex(skinned_pos, skinned_normal, vec4<f32>(skinned_tangent, tangent.w));
 }
 
 @vertex
 fn vs_main(in: VertexInput) -> VertexOutput {
-    let model_mat = compute_skin_matrix(in.joint_indices, in.joint_weights);
-    let world_pos = (model_mat * vec4<f32>(in.position, 1.0)).xyz;
-    let world_normal = normalize((model_mat * vec4<f32>(in.normal, 0.0)).xyz);
-    let world_tangent = normalize((model_mat * vec4<f32>(in.tangent.xyz, 0.0)).xyz);
+    let skinned = skin_dual_quat(in.position, in.normal, in.tangent, in.joint_indices, in.joint_weights);
 
     var out: VertexOutput;
-    out.clip_pos = camera.view_proj * vec4<f32>(world_pos, 1.0);
-    out.world_pos = world_pos;
-    out.world_normal = world_normal;
-    out.world_tangent = world_tangent;
+    out.clip_pos = camera.view_proj * vec4<f32>(skinned.pos, 1.0);
+    out.world_pos = skinned.pos;
+    out.world_normal = skinned.normal;
+    out.world_tangent = skinned.tangent.xyz;
     out.uv = in.uv;
     return out;
 }
@@ -205,27 +283,56 @@ fn dir_to_equirect_uv(dir: vec3<f32>, rot_rad: f32) -> vec2<f32> {
     return vec2<f32>(u, v);
 }
 
-fn sample_hdri_lod(dir: vec3<f32>, lod: f32) -> vec3<f32> {
-    let uv = dir_to_equirect_uv(normalize(dir), light_rig.hdri_params.x);
+fn sample_hdri_lod(unit_dir: vec3<f32>, lod: f32) -> vec3<f32> {
+    let uv = dir_to_equirect_uv(unit_dir, light_rig.hdri_params.x);
     let raw = textureSampleLevel(hdri_tex, hdri_sampler, uv, lod).rgb;
     let tier_scale = select(1.0, 4.0, light_rig.rig_counts.w == 2u);
     return raw * tier_scale * light_rig.hdri_params.y;
 }
 
-fn sample_irradiance(dir: vec3<f32>) -> vec3<f32> {
-    let uv = dir_to_equirect_uv(normalize(dir), light_rig.hdri_params.x);
+fn sample_irradiance(unit_dir: vec3<f32>) -> vec3<f32> {
+    let uv = dir_to_equirect_uv(unit_dir, light_rig.hdri_params.x);
     let raw = textureSampleLevel(irrad_tex, hdri_sampler, uv, 0.0).rgb;
     let tier_scale = select(1.0, 4.0, light_rig.rig_counts.w == 2u);
     return raw * tier_scale * light_rig.hdri_params.y;
 }
 
-// 16-tap Interleaved Gradient Noise (IGN) rotated Vogel disk PCF in uniform control flow.
+const VOGEL_PCF_16: array<vec2<f32>, 16> = array<vec2<f32>, 16>(
+    vec2<f32>(0.1767767, 0.0000000),
+    vec2<f32>(-0.2257722, 0.2068258),
+    vec2<f32>(0.0345580, -0.3937712),
+    vec2<f32>(0.2845713, 0.3711727),
+    vec2<f32>(-0.5222232, -0.0923739),
+    vec2<f32>(0.4946953, -0.3146848),
+    vec2<f32>(-0.1654658, 0.6155250),
+    vec2<f32>(-0.3155616, -0.6075943),
+    vec2<f32>(0.6846422, 0.2500301),
+    vec2<f32>(-0.7122560, 0.2940091),
+    vec2<f32>(0.3433543, -0.7337287),
+    vec2<f32>(0.2537305, 0.8089319),
+    vec2<f32>(-0.7647461, -0.4431856),
+    vec2<f32>(0.8971339, -0.1972327),
+    vec2<f32>(-0.5475066, 0.7787725),
+    vec2<f32>(-0.1264872, -0.9760896),
+);
+
+// 16-tap Interleaved Gradient Noise (IGN) rotated Vogel disk PCF.
 fn sample_key_shadow(
     world_pos: vec3<f32>,
     face_n: vec3<f32>,
     key_dir: vec3<f32>,
     frag_xy: vec2<f32>,
+    solo_idx: u32,
 ) -> f32 {
+    let key_flags = light_rig.lights[0].flags_and_meta.y;
+    let key_active = (key_flags & LIGHT_FLAG_ENABLED) != 0u
+        && (key_flags & LIGHT_FLAG_MUTED) == 0u
+        && (key_flags & LIGHT_FLAG_CASTS_SHADOW) != 0u
+        && (solo_idx >= MAX_LIGHTS || solo_idx == 0u);
+    if (!key_active) {
+        return 1.0;
+    }
+
     let ndotl_geo = max(dot(face_n, key_dir), 0.0);
     let sin_theta = sqrt(max(1.0 - ndotl_geo * ndotl_geo, 0.0));
     let normal_off = light_rig.shadow_params.y * (0.20 + 0.80 * sin_theta);
@@ -233,25 +340,26 @@ fn sample_key_shadow(
     let shadow_clip = light_rig.key_light_view_proj * vec4<f32>(biased_pos, 1.0);
     let ndc = shadow_clip.xyz / max(shadow_clip.w, 1e-5);
     let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || ndc.z < 0.0 || ndc.z > 1.0) {
+        return 1.0;
+    }
     let depth_bias = mix(0.0018, 0.0006, ndotl_geo);
     let depth_ref = clamp(ndc.z - depth_bias, 0.0, 1.0);
     let texel = light_rig.shadow_params.z / max(light_rig.shadow_params.x, 1.0);
 
     let ign = fract(52.9829189 * fract(dot(frag_xy, vec2<f32>(0.06711056, 0.00583715))));
     let rot = ign * TAU;
+    let cr = cos(rot) * texel;
+    let sr = sin(rot) * texel;
 
     var acc = 0.0;
     for (var i: u32 = 0u; i < 16u; i = i + 1u) {
-        let fi = f32(i);
-        let r = sqrt((fi + 0.5) / 16.0);
-        let angle = fi * 2.3999632 + rot;
-        let offset = vec2<f32>(cos(angle), sin(angle)) * (r * texel);
+        let p = VOGEL_PCF_16[i];
+        let offset = vec2<f32>(p.x * cr - p.y * sr, p.x * sr + p.y * cr);
         let sample_uv = clamp(uv + offset, vec2<f32>(0.001), vec2<f32>(0.999));
-        acc = acc + textureSampleCompare(shadow_map, shadow_sampler, sample_uv, depth_ref);
+        acc = acc + textureSampleCompareLevel(shadow_map, shadow_sampler, sample_uv, depth_ref);
     }
-    let pcf = acc / 16.0;
-    let in_bounds = uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0 && ndc.z >= 0.0 && ndc.z <= 1.0;
-    return select(1.0, pcf, in_bounds);
+    return acc * (1.0 / 16.0);
 }
 
 // Analytical soft-edge rectangular shadow blocker / gobo card between subject and key light.
@@ -305,12 +413,16 @@ fn geometry_smith(ndotv: f32, ndotl: f32, roughness: f32) -> f32 {
 }
 
 fn fresnel_schlick(cos_theta: f32, f0: vec3<f32>) -> vec3<f32> {
-    return f0 + (vec3<f32>(1.0) - f0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
+    let x = clamp(1.0 - cos_theta, 0.0, 1.0);
+    let x2 = x * x;
+    return f0 + (vec3<f32>(1.0) - f0) * (x2 * x2 * x);
 }
 
 fn fresnel_schlick_roughness(cos_theta: f32, f0: vec3<f32>, roughness: f32) -> vec3<f32> {
     let max_r = max(vec3<f32>(1.0 - roughness), f0);
-    return f0 + (max_r - f0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
+    let x = clamp(1.0 - cos_theta, 0.0, 1.0);
+    let x2 = x * x;
+    return f0 + (max_r - f0) * (x2 * x2 * x);
 }
 
 fn env_brdf_approx(f0: vec3<f32>, roughness: f32, ndotv: f32) -> vec3<f32> {
@@ -358,32 +470,37 @@ fn fs_main(in: VertexOutput) -> FragmentOut {
     let fresnel_rim_w = clamp(material.surface_params.w, 0.0, 1.0);
     let preset = material.material_flags.x;
 
-    // Uniform-control-flow derivatives, shadow map compare, and Penner SSS LUT sample.
+    let active_count = min(light_rig.rig_counts.x, MAX_LIGHTS);
+    let solo_idx = light_rig.rig_counts.y;
+    let solo_active = solo_idx < MAX_LIGHTS;
+
+    // Uniform-control-flow derivative for Terminator mask, plus gated Penner SSS LUT & shadow compare.
     let key_dir = normalize(light_rig.lights[0].position_or_dir.xyz);
     let ndotl_key_raw = dot(n, key_dir);
     let ndotl_fw = fwidth(ndotl_key_raw);
-    let curvature = clamp(length(fwidth(n)) / max(length(fwidth(in.world_pos)), 0.001) * 0.35 * material.surface_params.z, 0.05, 0.98);
-    let sss_lut_key = textureSample(sss_lut_tex, linear_sampler, vec2<f32>(clamp(ndotl_key_raw * 0.5 + 0.5, 0.0, 1.0), curvature)).rgb;
-    let shadow_map_key = sample_key_shadow(in.world_pos, face_n, key_dir, in.clip_pos.xy);
+    var sss_lut_key = vec3<f32>(0.0);
+    if (preset == MATERIAL_PRESET_SKIN_SSS) {
+        let curvature = clamp(length(fwidth(n)) / max(length(fwidth(in.world_pos)), 0.001) * 0.35 * material.surface_params.z, 0.05, 0.98);
+        sss_lut_key = textureSampleLevel(
+            sss_lut_tex,
+            linear_sampler,
+            vec2<f32>(clamp(ndotl_key_raw * 0.5 + 0.5, 0.0, 1.0), curvature),
+            0.0,
+        ).rgb;
+    }
+    let shadow_map_key = sample_key_shadow(in.world_pos, face_n, key_dir, in.clip_pos.xy, solo_idx);
     let blocker_key = sample_shadow_blocker(in.world_pos, key_dir);
     let raw_key_shadow = min(shadow_map_key, blocker_key);
 
     let f0 = mix(vec3<f32>(0.04), albedo, metallic);
     var lo = vec3<f32>(0.0);
 
-    let active_count = min(light_rig.rig_counts.x, MAX_LIGHTS);
-    let solo_idx = light_rig.rig_counts.y;
-
-    for (var i: u32 = 0u; i < MAX_LIGHTS; i = i + 1u) {
-        if (i >= active_count) {
-            continue;
-        }
+    for (var i: u32 = 0u; i < active_count; i = i + 1u) {
         let light = light_rig.lights[i];
         let kind = light.flags_and_meta.x;
         let flags = light.flags_and_meta.y;
         let is_enabled = (flags & LIGHT_FLAG_ENABLED) != 0u;
         let is_muted = (flags & LIGHT_FLAG_MUTED) != 0u;
-        let solo_active = solo_idx < MAX_LIGHTS;
         if (!is_enabled || is_muted || (solo_active && i != solo_idx)) {
             continue;
         }
@@ -428,6 +545,9 @@ fn fs_main(in: VertexOutput) -> FragmentOut {
         let ndotl_raw = dot(n, l_dir_diff);
         let ndotl_diff = max(ndotl_raw, 0.0);
         let ndotl_spec = max(dot(n, l_dir_spec), 0.0);
+        if (ndotl_diff <= 0.0 && ndotl_spec <= 0.0 && preset != MATERIAL_PRESET_SKIN_SSS) {
+            continue;
+        }
         let hv = v + l_dir_spec;
         let h = select(n, normalize(hv), dot(hv, hv) > 1e-6);
         let ndoth = max(dot(n, h), 0.0);
@@ -472,22 +592,31 @@ fn fs_main(in: VertexOutput) -> FragmentOut {
     }
 
     // HDRI IBL: pre-convolved SH diffuse irradiance + mip-prefiltered GGX specular with EnvBRDF.
-    let irrad = sample_irradiance(n);
-    let max_mip = f32(max(textureNumLevels(hdri_tex), 1u) - 1u);
-    let refl = sample_hdri_lod(reflect(-v, n), roughness * max_mip);
     let f_env = fresnel_schlick_roughness(ndotv, f0, roughness);
-    let env_brdf = env_brdf_approx(f0, roughness, ndotv);
     let kd_env = (vec3<f32>(1.0) - f_env) * (1.0 - metallic);
-    let shadow_tint = mix(vec3<f32>(1.0), light_rig.canvas_shadow_tint.xyz + vec3<f32>(0.25), light_rig.canvas_shadow_tint.w);
-    let env_diffuse = kd_env * albedo * irrad * shadow_tint;
-    let env_spec_scale = select(1.0, 0.35, preset == MATERIAL_PRESET_MATTE_CLAY);
-    let env_spec = refl * env_brdf * env_spec_scale;
+    var irrad = vec3<f32>(0.0);
+    var env_diffuse = vec3<f32>(0.0);
+    var env_spec = vec3<f32>(0.0);
+    if (light_rig.hdri_params.y > 0.0) {
+        irrad = sample_irradiance(n);
+        let max_mip = f32(max(textureNumLevels(hdri_tex), 1u) - 1u);
+        let refl_dir = normalize(reflect(-v, n));
+        let refl = sample_hdri_lod(refl_dir, roughness * max_mip);
+        let env_brdf = env_brdf_approx(f0, roughness, ndotv);
+        let shadow_tint = mix(vec3<f32>(1.0), light_rig.canvas_shadow_tint.xyz + vec3<f32>(0.25), light_rig.canvas_shadow_tint.w);
+        env_diffuse = kd_env * albedo * irrad * shadow_tint;
+        let env_spec_scale = select(1.0, 0.35, preset == MATERIAL_PRESET_MATTE_CLAY);
+        env_spec = refl * env_brdf * env_spec_scale;
+    }
     let ambient_floor = albedo * light_rig.hdri_params.z;
 
     // Optional Schlick rim Fresnel highlight
-    let rim_pow = max(material.sss_scatter_color.w, 1.5);
-    let rim_factor = pow(max(1.0 - ndotv, 1e-4), rim_pow) * fresnel_rim_w * select(0.35, 1.25, preset == MATERIAL_PRESET_FRESNEL);
-    let fresnel_rim = irrad * rim_factor;
+    var fresnel_rim = vec3<f32>(0.0);
+    if (fresnel_rim_w > 0.0) {
+        let rim_pow = max(material.sss_scatter_color.w, 1.5);
+        let rim_factor = pow(max(1.0 - ndotv, 1e-4), rim_pow) * fresnel_rim_w * select(0.35, 1.25, preset == MATERIAL_PRESET_FRESNEL);
+        fresnel_rim = irrad * rim_factor;
+    }
 
     // Sky/Ground Hemisphere Bounce Light (zero light-slot cost)
     var hemi_bounce = vec3<f32>(0.0);

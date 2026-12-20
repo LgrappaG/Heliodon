@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
 from pathlib import Path
 
 try:
@@ -34,6 +35,7 @@ QBrush = QtGui.QBrush
 QColor = QtGui.QColor
 QFont = QtGui.QFont
 QFontDatabase = QtGui.QFontDatabase
+QGuiApplication = QtGui.QGuiApplication
 QIcon = QtGui.QIcon
 QImage = QtGui.QImage
 QPainter = QtGui.QPainter
@@ -49,6 +51,7 @@ QComboBox = QtWidgets.QComboBox
 QDockWidget = QtWidgets.QDockWidget
 QFileDialog = QtWidgets.QFileDialog
 QFrame = QtWidgets.QFrame
+QGraphicsOpacityEffect = QtWidgets.QGraphicsOpacityEffect
 QGridLayout = QtWidgets.QGridLayout
 QHBoxLayout = QtWidgets.QHBoxLayout
 QLabel = QtWidgets.QLabel
@@ -66,6 +69,8 @@ QWidget = QtWidgets.QWidget
 
 if IS_PYQT6:
     IMAGE_FORMAT_RGBA8888 = QImage.Format.Format_RGBA8888
+    IMAGE_FORMAT_ARGB32 = QImage.Format.Format_ARGB32
+    COMP_DEST_IN = QPainter.CompositionMode.CompositionMode_DestinationIn
     ALIGN_CENTER = Qt.AlignmentFlag.AlignCenter
     ALIGN_LEFT = Qt.AlignmentFlag.AlignLeft
     ALIGN_RIGHT = Qt.AlignmentFlag.AlignRight
@@ -91,6 +96,7 @@ if IS_PYQT6:
     WA_TRANSLUCENT_BG = Qt.WidgetAttribute.WA_TranslucentBackground
     WIN_FRAMELESS = Qt.WindowType.FramelessWindowHint
     WIN_TOOL = Qt.WindowType.Tool
+    WIN_TRANSPARENT_INPUT = Qt.WindowType.WindowTransparentForInput
     IODEVICE_WRITE_ONLY = QtCore.QIODevice.OpenModeFlag.WriteOnly
     CLICK_FOCUS = Qt.FocusPolicy.ClickFocus
     STRONG_FOCUS = Qt.FocusPolicy.StrongFocus
@@ -109,6 +115,7 @@ if IS_PYQT6:
     KEY_UP = Qt.Key.Key_Up
     KEY_DOWN = Qt.Key.Key_Down
     KEY_F2 = Qt.Key.Key_F2
+    KEY_SPACE = Qt.Key.Key_Space
     KEY_G = Qt.Key.Key_G
     KEY_M = Qt.Key.Key_M
     KEY_I = Qt.Key.Key_I
@@ -137,6 +144,8 @@ if IS_PYQT6:
     FONT_WEIGHT_SEMIBOLD = QFont.Weight.DemiBold
 else:
     IMAGE_FORMAT_RGBA8888 = QImage.Format_RGBA8888
+    IMAGE_FORMAT_ARGB32 = QImage.Format_ARGB32
+    COMP_DEST_IN = QPainter.CompositionMode_DestinationIn
     ALIGN_CENTER = Qt.AlignCenter
     ALIGN_LEFT = Qt.AlignLeft
     ALIGN_RIGHT = Qt.AlignRight
@@ -162,6 +171,7 @@ else:
     WA_TRANSLUCENT_BG = Qt.WA_TranslucentBackground
     WIN_FRAMELESS = Qt.FramelessWindowHint
     WIN_TOOL = Qt.Tool
+    WIN_TRANSPARENT_INPUT = Qt.WindowTransparentForInput
     IODEVICE_WRITE_ONLY = QtCore.QIODevice.WriteOnly
     CLICK_FOCUS = Qt.ClickFocus
     STRONG_FOCUS = Qt.StrongFocus
@@ -180,6 +190,7 @@ else:
     KEY_UP = Qt.Key_Up
     KEY_DOWN = Qt.Key_Down
     KEY_F2 = Qt.Key_F2
+    KEY_SPACE = Qt.Key_Space
     KEY_G = Qt.Key_G
     KEY_M = Qt.Key_M
     KEY_I = Qt.Key_I
@@ -265,6 +276,7 @@ def text_width(fm: object, txt: str) -> int:
     return int(fm.width(txt))
 
 
+@lru_cache(maxsize=64)
 def make_inter_font(pixel_size: int, weight: int = FONT_WEIGHT_MEDIUM, tabular: bool = False) -> QFont:
     """Builds an Inter QFont with crisp pixel sizing and best-effort tabular-nums."""
     font = QFont("Inter")

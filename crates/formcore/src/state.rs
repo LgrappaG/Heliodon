@@ -1,14 +1,15 @@
 //! Cross-platform Heliodon state schema (`contracts/state_schema.json`) and GPU uniform builders.
 
 use glam::camera::rh::{proj::directx, view::look_at_mat4};
-use glam::{EulerRot, Mat4, Vec3};
+use glam::{EulerRot, Vec3};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::capability::TierConfig;
 use crate::color::{hex_to_linear_rgb, kelvin_to_linear_rgb, srgb_u8_to_hex};
+use crate::hand_rig::HandPoseState;
 use crate::uniforms::{
-    CameraUniforms, LightGpu, LightRigUniforms, MaterialUniforms, PostProcessUniforms,
+    CameraUniforms, DualQuat, LightGpu, LightRigUniforms, MaterialUniforms, PostProcessUniforms,
     SkinningUniforms, IDENTITY_MAT4, LIGHT_FLAG_CASTS_SHADOW, LIGHT_FLAG_ENABLED, LIGHT_FLAG_MUTED,
     LIGHT_FLAG_SOLO, LIGHT_KIND_AREA, LIGHT_KIND_FILL, LIGHT_KIND_KEY, LIGHT_KIND_POINT,
     LIGHT_KIND_RIM, MATERIAL_FLAG_PLANAR_SHADING, MATERIAL_PRESET_CUSTOM,
@@ -309,6 +310,8 @@ pub struct AssetState {
     pub turntable_deg: TurntableDeg,
     pub rig_pose_deg: RigPoseDeg,
     #[serde(default)]
+    pub hand_pose: HandPoseState,
+    #[serde(default)]
     pub ground_plane_enabled: bool,
 }
 
@@ -519,6 +522,7 @@ impl Default for HeliodonState {
                 asset_id: "proc_sphere".to_string(),
                 turntable_deg: TurntableDeg::default(),
                 rig_pose_deg: RigPoseDeg::default(),
+                hand_pose: HandPoseState::default(),
                 ground_plane_enabled: false,
             },
             camera: CameraState {
@@ -638,6 +642,166 @@ fn check_range(val: f32, min: f32, max: f32, field: &str) -> Result<(), StateErr
     Ok(())
 }
 
+fn check_range_idx(
+    val: f32,
+    min: f32,
+    max: f32,
+    prefix: &str,
+    idx: usize,
+    suffix: &str,
+) -> Result<(), StateError> {
+    if !val.is_finite() || val < min || val > max {
+        return Err(StateError::Validation(format!(
+            "{prefix}[{idx}].{suffix} must be within [{min}, {max}], got {val}"
+        )));
+    }
+    Ok(())
+}
+
+fn check_range_named(
+    val: f32,
+    min: f32,
+    max: f32,
+    prefix: &str,
+    name: &str,
+    suffix: &str,
+) -> Result<(), StateError> {
+    if !val.is_finite() || val < min || val > max {
+        return Err(StateError::Validation(format!(
+            "{prefix}.{name}.{suffix} must be within [{min}, {max}], got {val}"
+        )));
+    }
+    Ok(())
+}
+
+impl CameraState {
+    pub fn validate(&self) -> Result<(), StateError> {
+        if !self.yaw_deg.is_finite() {
+            return Err(StateError::Validation("camera.yaw_deg must be finite".into()));
+        }
+        check_range(self.pitch_deg, -89.0, 89.0, "camera.pitch_deg")?;
+        if !self.distance.is_finite() || self.distance <= 0.1 || self.distance > 50.0 {
+            return Err(StateError::Validation(format!(
+                "camera.distance must be in (0.1, 50.0], got {}",
+                self.distance
+            )));
+        }
+        if !matches!(self.focal_length_mm, 24 | 35 | 50 | 85 | 135) {
+            return Err(StateError::Validation(format!(
+                "camera.focal_length_mm must be 24|35|50|85|135, got {}",
+                self.focal_length_mm
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl LightingState {
+    pub fn validate(&self) -> Result<(), StateError> {
+        check_range(self.exposure_ev, -6.0, 6.0, "lighting.exposure_ev")?;
+        check_range(self.hdri.rotation_deg, 0.0, 360.0, "lighting.hdri.rotation_deg")?;
+        check_range(self.hdri.intensity, 0.0, 5.0, "lighting.hdri.intensity")?;
+
+        if self.lights.is_empty() || self.lights.len() > MAX_LIGHTS {
+            return Err(StateError::Validation(format!(
+                "lighting.lights length must be 1..={MAX_LIGHTS}, got {}",
+                self.lights.len()
+            )));
+        }
+        for (i, l) in self.lighting_lights_iter().enumerate() {
+            if l.id.trim().is_empty() {
+                return Err(StateError::Validation(format!("lights[{i}].id cannot be empty")));
+            }
+            check_range_idx(l.azimuth_deg, -180.0, 180.0, "lights", i, "azimuth_deg")?;
+            check_range_idx(l.elevation_deg, -90.0, 90.0, "lights", i, "elevation_deg")?;
+            if !l.distance.is_finite() || l.distance <= 0.1 || l.distance > 50.0 {
+                return Err(StateError::Validation(format!(
+                    "lights[{i}].distance must be in (0.1, 50.0]"
+                )));
+            }
+            check_range_idx(l.intensity, 0.0, 20.0, "lights", i, "intensity")?;
+            if !(1800..=12000).contains(&l.kelvin) {
+                return Err(StateError::Validation(format!(
+                    "lights[{i}].kelvin must be 1800..=12000, got {}",
+                    l.kelvin
+                )));
+            }
+            for ch in l.tint_rgb {
+                check_range_idx(ch, 0.0, 1.0, "lights", i, "tint_rgb")?;
+            }
+            for dim in l.area_size {
+                if !dim.is_finite() || dim <= 0.0 || dim > 20.0 {
+                    return Err(StateError::Validation(format!(
+                        "lights[{i}].area_size must be in (0.0, 20.0]"
+                    )));
+                }
+            }
+        }
+
+        validate_hex_6(&self.hemisphere.sky_hex, "lighting.hemisphere.sky_hex")?;
+        validate_hex_6(&self.hemisphere.ground_hex, "lighting.hemisphere.ground_hex")?;
+        check_range(
+            self.hemisphere.intensity,
+            0.0,
+            3.0,
+            "lighting.hemisphere.intensity",
+        )?;
+        check_range(
+            self.shadow_blocker.azimuth_deg,
+            -180.0,
+            180.0,
+            "lighting.shadow_blocker.azimuth_deg",
+        )?;
+        check_range(
+            self.shadow_blocker.elevation_deg,
+            -90.0,
+            90.0,
+            "lighting.shadow_blocker.elevation_deg",
+        )?;
+        check_range(
+            self.shadow_blocker.size,
+            0.1,
+            3.0,
+            "lighting.shadow_blocker.size",
+        )?;
+        Ok(())
+    }
+
+    #[inline]
+    fn lighting_lights_iter(&self) -> std::slice::Iter<'_, LightEntry> {
+        self.lights.iter()
+    }
+}
+
+impl MaterialState {
+    pub fn validate(&self) -> Result<(), StateError> {
+        validate_hex_6(&self.albedo_srgb, "material.albedo_srgb")?;
+        validate_hex_6(&self.sss_scatter_hex, "material.sss_scatter_hex")?;
+        check_range(self.roughness, 0.04, 1.0, "material.roughness")?;
+        check_range(self.metallic, 0.0, 1.0, "material.metallic")?;
+        check_range(self.sss_weight, 0.0, 1.0, "material.sss_weight")?;
+        check_range(self.fresnel_rim_weight, 0.0, 1.0, "material.fresnel_rim_weight")?;
+        Ok(())
+    }
+}
+
+impl ValueStudyState {
+    pub fn validate(&self) -> Result<(), StateError> {
+        check_range(
+            self.notan_threshold_bias,
+            -0.5,
+            0.5,
+            "value_study.notan_threshold_bias",
+        )?;
+        validate_hex_6(
+            &self.terminator_color_hex,
+            "value_study.terminator_color_hex",
+        )?;
+        check_range(self.squint_amount, 0.0, 1.0, "value_study.squint_amount")?;
+        Ok(())
+    }
+}
+
 impl HeliodonState {
     pub fn from_json_str(json: &str) -> Result<Self, StateError> {
         let state: Self =
@@ -684,113 +848,15 @@ impl HeliodonState {
             ("shoulder_l", self.asset.rig_pose_deg.shoulder_l),
             ("shoulder_r", self.asset.rig_pose_deg.shoulder_r),
         ] {
-            check_range(e.yaw, -180.0, 180.0, &format!("rig_pose_deg.{name}.yaw"))?;
-            check_range(e.pitch, -180.0, 180.0, &format!("rig_pose_deg.{name}.pitch"))?;
-            check_range(e.roll, -180.0, 180.0, &format!("rig_pose_deg.{name}.roll"))?;
+            check_range_named(e.yaw, -180.0, 180.0, "rig_pose_deg", name, "yaw")?;
+            check_range_named(e.pitch, -180.0, 180.0, "rig_pose_deg", name, "pitch")?;
+            check_range_named(e.roll, -180.0, 180.0, "rig_pose_deg", name, "roll")?;
         }
-
-        if !self.camera.yaw_deg.is_finite() {
-            return Err(StateError::Validation("camera.yaw_deg must be finite".into()));
-        }
-        check_range(self.camera.pitch_deg, -89.0, 89.0, "camera.pitch_deg")?;
-        if !self.camera.distance.is_finite() || self.camera.distance <= 0.1 || self.camera.distance > 50.0 {
-            return Err(StateError::Validation(format!(
-                "camera.distance must be in (0.1, 50.0], got {}",
-                self.camera.distance
-            )));
-        }
-        if !matches!(self.camera.focal_length_mm, 24 | 35 | 50 | 85 | 135) {
-            return Err(StateError::Validation(format!(
-                "camera.focal_length_mm must be 24|35|50|85|135, got {}",
-                self.camera.focal_length_mm
-            )));
-        }
-
-        check_range(self.lighting.exposure_ev, -6.0, 6.0, "lighting.exposure_ev")?;
-        check_range(self.lighting.hdri.rotation_deg, 0.0, 360.0, "lighting.hdri.rotation_deg")?;
-        check_range(self.lighting.hdri.intensity, 0.0, 5.0, "lighting.hdri.intensity")?;
-
-        if self.lighting.lights.is_empty() || self.lighting.lights.len() > MAX_LIGHTS {
-            return Err(StateError::Validation(format!(
-                "lighting.lights length must be 1..={MAX_LIGHTS}, got {}",
-                self.lighting.lights.len()
-            )));
-        }
-        for (i, l) in self.lighting.lights.iter().enumerate() {
-            if l.id.trim().is_empty() {
-                return Err(StateError::Validation(format!("lights[{i}].id cannot be empty")));
-            }
-            check_range(l.azimuth_deg, -180.0, 180.0, &format!("lights[{i}].azimuth_deg"))?;
-            check_range(l.elevation_deg, -90.0, 90.0, &format!("lights[{i}].elevation_deg"))?;
-            if !l.distance.is_finite() || l.distance <= 0.1 || l.distance > 50.0 {
-                return Err(StateError::Validation(format!(
-                    "lights[{i}].distance must be in (0.1, 50.0]"
-                )));
-            }
-            check_range(l.intensity, 0.0, 20.0, &format!("lights[{i}].intensity"))?;
-            if !(1800..=12000).contains(&l.kelvin) {
-                return Err(StateError::Validation(format!(
-                    "lights[{i}].kelvin must be 1800..=12000, got {}",
-                    l.kelvin
-                )));
-            }
-            for ch in l.tint_rgb {
-                check_range(ch, 0.0, 1.0, &format!("lights[{i}].tint_rgb"))?;
-            }
-            for dim in l.area_size {
-                if !dim.is_finite() || dim <= 0.0 || dim > 20.0 {
-                    return Err(StateError::Validation(format!(
-                        "lights[{i}].area_size must be in (0.0, 20.0]"
-                    )));
-                }
-            }
-        }
-
-        validate_hex_6(&self.lighting.hemisphere.sky_hex, "lighting.hemisphere.sky_hex")?;
-        validate_hex_6(&self.lighting.hemisphere.ground_hex, "lighting.hemisphere.ground_hex")?;
-        check_range(
-            self.lighting.hemisphere.intensity,
-            0.0,
-            3.0,
-            "lighting.hemisphere.intensity",
-        )?;
-        check_range(
-            self.lighting.shadow_blocker.azimuth_deg,
-            -180.0,
-            180.0,
-            "lighting.shadow_blocker.azimuth_deg",
-        )?;
-        check_range(
-            self.lighting.shadow_blocker.elevation_deg,
-            -90.0,
-            90.0,
-            "lighting.shadow_blocker.elevation_deg",
-        )?;
-        check_range(
-            self.lighting.shadow_blocker.size,
-            0.1,
-            3.0,
-            "lighting.shadow_blocker.size",
-        )?;
-
-        validate_hex_6(&self.material.albedo_srgb, "material.albedo_srgb")?;
-        validate_hex_6(&self.material.sss_scatter_hex, "material.sss_scatter_hex")?;
-        check_range(self.material.roughness, 0.04, 1.0, "material.roughness")?;
-        check_range(self.material.metallic, 0.0, 1.0, "material.metallic")?;
-        check_range(self.material.sss_weight, 0.0, 1.0, "material.sss_weight")?;
-        check_range(self.material.fresnel_rim_weight, 0.0, 1.0, "material.fresnel_rim_weight")?;
-
-        check_range(
-            self.value_study.notan_threshold_bias,
-            -0.5,
-            0.5,
-            "value_study.notan_threshold_bias",
-        )?;
-        validate_hex_6(
-            &self.value_study.terminator_color_hex,
-            "value_study.terminator_color_hex",
-        )?;
-        check_range(self.value_study.squint_amount, 0.0, 1.0, "value_study.squint_amount")?;
+        self.asset.hand_pose.validate()?;
+        self.camera.validate()?;
+        self.lighting.validate()?;
+        self.material.validate()?;
+        self.value_study.validate()?;
 
         validate_hex_6(&self.canvas_sample.key_hex, "canvas_sample.key_hex")?;
         validate_hex_6(&self.canvas_sample.mid_hex, "canvas_sample.mid_hex")?;
@@ -1096,10 +1162,19 @@ impl StateController {
     }
 
     pub fn build_camera_uniforms(&self, width: u32, height: u32, dpr: f32) -> CameraUniforms {
+        Self::build_camera_uniforms_from(&self.state, width, height, dpr)
+    }
+
+    pub fn build_camera_uniforms_from(
+        state: &HeliodonState,
+        width: u32,
+        height: u32,
+        dpr: f32,
+    ) -> CameraUniforms {
         let w = width.max(1) as f32;
         let h = height.max(1) as f32;
         let aspect = w / h;
-        let cam = &self.state.camera;
+        let cam = &state.camera;
 
         let target = Vec3::from_array(cam.target);
         let dir = spherical_to_dir(cam.yaw_deg, cam.pitch_deg);
@@ -1126,7 +1201,7 @@ impl StateController {
 
         let view_proj = proj * view;
         let inv_view_proj = view_proj.inverse();
-        let tt = &self.state.asset.turntable_deg;
+        let tt = &state.asset.turntable_deg;
 
         CameraUniforms {
             view_proj: view_proj.to_cols_array_2d(),
@@ -1145,7 +1220,14 @@ impl StateController {
     }
 
     pub fn build_light_rig_uniforms(&self, tier_config: &TierConfig) -> LightRigUniforms {
-        let lighting = &self.state.lighting;
+        Self::build_light_rig_uniforms_from(&self.state, tier_config)
+    }
+
+    pub fn build_light_rig_uniforms_from(
+        state: &HeliodonState,
+        tier_config: &TierConfig,
+    ) -> LightRigUniforms {
+        let lighting = &state.lighting;
         let mut lights_gpu = [LightGpu::default(); MAX_LIGHTS];
         let mut solo_idx = u32::MAX;
 
@@ -1203,7 +1285,7 @@ impl StateController {
             .unwrap_or_else(|| spherical_to_dir(45.0, 42.0));
         let shadow_up = if key_dir.y.abs() > 0.98 { Vec3::Z } else { Vec3::Y };
         let (frustum_half, shadow_dist, shadow_near, shadow_far) =
-            if self.state.asset.ground_plane_enabled {
+            if state.asset.ground_plane_enabled {
                 (1.50_f32, 2.4_f32, 0.2_f32, 4.6_f32)
             } else {
                 (0.62_f32, 2.0_f32, 0.5_f32, 3.5_f32)
@@ -1220,10 +1302,10 @@ impl StateController {
         let key_light_view_proj = (shadow_proj * shadow_view).to_cols_array_2d();
 
         let (key_tint, shadow_tint) =
-            if self.state.canvas_sample.active && self.state.canvas_sample.auto_apply {
-                let k = hex_to_linear_rgb(&self.state.canvas_sample.key_hex)
+            if state.canvas_sample.active && state.canvas_sample.auto_apply {
+                let k = hex_to_linear_rgb(&state.canvas_sample.key_hex)
                     .unwrap_or([1.0, 1.0, 1.0]);
-                let s = hex_to_linear_rgb(&self.state.canvas_sample.shadow_hex)
+                let s = hex_to_linear_rgb(&state.canvas_sample.shadow_hex)
                     .unwrap_or([0.05, 0.05, 0.06]);
                 ([k[0], k[1], k[2], 0.35], [s[0], s[1], s[2], 0.25])
             } else {
@@ -1281,7 +1363,11 @@ impl StateController {
     }
 
     pub fn build_material_uniforms(&self) -> MaterialUniforms {
-        let m = &self.state.material;
+        Self::build_material_uniforms_from(&self.state)
+    }
+
+    pub fn build_material_uniforms_from(state: &HeliodonState) -> MaterialUniforms {
+        let m = &state.material;
         let albedo = hex_to_linear_rgb(&m.albedo_srgb).unwrap_or([0.55, 0.49, 0.42]);
         let sss_scatter = hex_to_linear_rgb(&m.sss_scatter_hex).unwrap_or([0.88, 0.24, 0.14]);
         let sss_weight = match m.preset {
@@ -1317,15 +1403,34 @@ impl StateController {
         transparent_bg: bool,
         output_needs_srgb_encode: bool,
     ) -> PostProcessUniforms {
-        let ui = &self.state.ui;
-        let vs = &self.state.value_study;
+        Self::build_post_process_uniforms_from(
+            &self.state,
+            width,
+            height,
+            transparent_bg,
+            output_needs_srgb_encode,
+        )
+    }
+
+    pub fn build_post_process_uniforms_from(
+        state: &HeliodonState,
+        width: u32,
+        height: u32,
+        transparent_bg: bool,
+        output_needs_srgb_encode: bool,
+    ) -> PostProcessUniforms {
+        const CALIBRATED_GRAY_LINEAR: [f32; 3] = [0.215_860_5, 0.215_860_5, 0.215_860_5];
+        const DARK_STUDIO_LINEAR: [f32; 3] = [0.012_286_487, 0.013_702_083, 0.017_641_955];
+
+        let ui = &state.ui;
+        let vs = &state.value_study;
 
         let use_calibrated_gray =
             ui.calibrated_gray_backdrop || matches!(ui.theme, Theme::EditorialLight);
         let backdrop_rgb = if use_calibrated_gray {
-            hex_to_linear_rgb("#808080").unwrap_or([0.21586, 0.21586, 0.21586])
+            CALIBRATED_GRAY_LINEAR
         } else {
-            hex_to_linear_rgb("#1D1F24").unwrap_or([0.01229, 0.01370, 0.01764])
+            DARK_STUDIO_LINEAR
         };
 
         let term_rgb = hex_to_linear_rgb(&vs.terminator_color_hex)
@@ -1341,7 +1446,7 @@ impl StateController {
         if use_calibrated_gray {
             overlay_flags |= POST_OVERLAY_CALIBRATED_GRAY_BG;
         }
-        if self.state.camera.flip_h {
+        if state.camera.flip_h {
             overlay_flags |= POST_OVERLAY_FLIP_H;
         }
 
@@ -1369,15 +1474,21 @@ impl StateController {
     }
 
     pub fn build_skinning_uniforms(&self) -> SkinningUniforms {
+        Self::build_skinning_uniforms_from(&self.state)
+    }
+
+    pub fn build_skinning_uniforms_from(state: &HeliodonState) -> SkinningUniforms {
         let mut out = SkinningUniforms::default();
-        let tt = &self.state.asset.turntable_deg;
+        let tt = &state.asset.turntable_deg;
         let rot = glam::Quat::from_euler(
             EulerRot::YXZ,
             tt.yaw.to_radians(),
             tt.pitch.to_radians(),
             tt.roll.to_radians(),
-        );
-        out.joint_matrices[0] = Mat4::from_quat(rot).to_cols_array_2d();
+        )
+        .normalize();
+        out.joint_dual_quats[0] =
+            DualQuat::from_rotation_translation(rot.to_array(), [0.0, 0.0, 0.0]);
         out.skin_meta = [1, RIG_TIER_STATIC_TURNTABLE, 0, 0];
         out
     }

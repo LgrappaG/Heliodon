@@ -618,6 +618,40 @@ class FormCoreBridge:
     def set_viewport_transparent(self, transparent: bool) -> None:
         self._check(self._lib.fc_set_viewport_transparent(self._ctx, bool(transparent)))
 
+    def poll_frame_zero_copy(self) -> tuple[int, int, int, int, memoryview] | None:
+        """Polls mailbox and returns `(frame_seq, w, h, stride, memoryview)` without copying bytes."""
+        if not self._ctx.value:
+            return None
+        info = FcFrameInfo()
+        status = FcStatus.ERR_BUFFER_TOO_SMALL
+        for _ in range(3):
+            status = self._lib.fc_poll_frame_rgba8(
+                self._ctx,
+                self._poll_buf,
+                len(self._poll_buf),
+                ctypes.byref(info),
+            )
+            if status != FcStatus.ERR_BUFFER_TOO_SMALL:
+                break
+            needed = max(int(info.stride_bytes) * int(info.height_px), 4)
+            self._poll_buf = (c_uint8 * needed)()
+        self._check(status)
+        if not info.has_new_frame:
+            return None
+        needed = int(info.stride_bytes) * int(info.height_px)
+        if needed < 0 or needed > len(self._poll_buf):
+            raise FormCoreError(
+                FcStatus.ERR_BUFFER_TOO_SMALL,
+                f"frame payload {needed} exceeds buffer {len(self._poll_buf)}",
+            )
+        return (
+            int(info.frame_seq),
+            int(info.width_px),
+            int(info.height_px),
+            int(info.stride_bytes),
+            memoryview(self._poll_buf)[:needed],
+        )
+
     def poll_frame_rgba8(self) -> PolledFrame | None:
         if not self._ctx.value:
             return None

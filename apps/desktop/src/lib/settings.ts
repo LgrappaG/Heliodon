@@ -10,6 +10,13 @@ export type ShortcutAction =
   | "flipH"
   | "toggleEyedropper"
   | "soloLight"
+  | "valueCycle"
+  | "toggleSquint"
+  | "toggleTerminator"
+  | "togglePlanar"
+  | "toggleCameraLock"
+  | "toggleOrtho"
+  | "abCompare"
   | "copyPng"
   | "undo"
   | "redo"
@@ -26,13 +33,20 @@ export interface ShortcutMeta {
 
 export const SHORTCUT_META: ShortcutMeta[] = [
   { action: "toggleGizmos", label: "Toggle Light Gizmos", defaultKey: "G" },
-  { action: "toggleCompactLight", label: "Compact Light Drawer", defaultKey: "L" },
+  { action: "toggleCompactLight", label: "Compact Light Drawer", defaultKey: "K" },
   { action: "resetCamera", label: "Reset Camera", defaultKey: "R" },
   { action: "toggleCompact", label: "Toggle Compact Mode", defaultKey: "Ctrl+Shift+M" },
   { action: "togglePin", label: "Pin Window on Top", defaultKey: "Ctrl+Shift+P" },
   { action: "flipH", label: "Flip Horizontal", defaultKey: "M" },
   { action: "toggleEyedropper", label: "Eyedropper Probe", defaultKey: "I" },
   { action: "soloLight", label: "Solo Selected Light", defaultKey: "S" },
+  { action: "valueCycle", label: "Cycle Value / Notan (Shift: 3T)", defaultKey: "V" },
+  { action: "toggleSquint", label: "Toggle Squint Blur", defaultKey: "Q" },
+  { action: "toggleTerminator", label: "Toggle Terminator", defaultKey: "T" },
+  { action: "togglePlanar", label: "Toggle Planar Shading", defaultKey: "P" },
+  { action: "toggleCameraLock", label: "Toggle Camera Lock", defaultKey: "L" },
+  { action: "toggleOrtho", label: "Toggle Persp / Ortho", defaultKey: "O" },
+  { action: "abCompare", label: "A/B Compare (Shift: Save A)", defaultKey: "\\" },
   { action: "copyPng", label: "Copy PNG to Clipboard", defaultKey: "Ctrl+C" },
   { action: "undo", label: "Undo", defaultKey: "Ctrl+Z" },
   { action: "redo", label: "Redo", defaultKey: "Ctrl+Y" },
@@ -45,6 +59,7 @@ export const SHORTCUT_META: ShortcutMeta[] = [
 export type ShortcutMap = Record<ShortcutAction, string>;
 
 export type RenderResolutionCap = 1280 | 1600 | 1920 | 4096;
+export type QualityPreset = "high_quality" | "high_performance";
 
 export interface AppSettings {
   theme: ThemeMode;
@@ -54,22 +69,31 @@ export interface AppSettings {
   liveSyncEnabled: boolean;
   autoOptimizeModels: boolean;
   maxModelTris: 20000 | 35000 | 45000 | 60000;
+  qualityPreset: QualityPreset;
   renderResolutionCap: RenderResolutionCap;
   lowMemoryMode: boolean;
   invertOrbitX: boolean;
+  onboardingDismissed?: boolean;
   shortcuts: ShortcutMap;
 }
 
 export function createDefaultShortcuts(): ShortcutMap {
   return {
     toggleGizmos: "G",
-    toggleCompactLight: "L",
+    toggleCompactLight: "K",
     resetCamera: "R",
     toggleCompact: "Ctrl+Shift+M",
     togglePin: "Ctrl+Shift+P",
     flipH: "M",
     toggleEyedropper: "I",
     soloLight: "S",
+    valueCycle: "V",
+    toggleSquint: "Q",
+    toggleTerminator: "T",
+    togglePlanar: "P",
+    toggleCameraLock: "L",
+    toggleOrtho: "O",
+    abCompare: "\\",
     copyPng: "Ctrl+C",
     undo: "Ctrl+Z",
     redo: "Ctrl+Y",
@@ -89,9 +113,11 @@ export function createDefaultSettings(): AppSettings {
     liveSyncEnabled: false,
     autoOptimizeModels: true,
     maxModelTris: 45000,
+    qualityPreset: "high_quality",
     renderResolutionCap: 1920,
     lowMemoryMode: false,
     invertOrbitX: false,
+    onboardingDismissed: false,
     shortcuts: createDefaultShortcuts(),
   };
 }
@@ -111,6 +137,12 @@ export function normalizeSettings(raw: Partial<AppSettings> | null | undefined):
     resCap === 1280 || resCap === 1600 || resCap === 1920 || resCap === 4096
       ? resCap
       : def.renderResolutionCap;
+  const validQualityPreset: QualityPreset =
+    raw.qualityPreset === "high_performance" || raw.qualityPreset === "high_quality"
+      ? raw.qualityPreset
+      : raw.lowMemoryMode === true
+        ? "high_performance"
+        : "high_quality";
   return {
     theme: raw.theme === "editorial_light" ? "editorial_light" : "dark_studio",
     defaultMode: raw.defaultMode === "advanced" ? "advanced" : "simple",
@@ -125,11 +157,16 @@ export function normalizeSettings(raw: Partial<AppSettings> | null | undefined):
     autoOptimizeModels:
       typeof raw.autoOptimizeModels === "boolean" ? raw.autoOptimizeModels : def.autoOptimizeModels,
     maxModelTris: validBudget,
+    qualityPreset: validQualityPreset,
     renderResolutionCap: validResCap,
     lowMemoryMode:
       typeof raw.lowMemoryMode === "boolean" ? raw.lowMemoryMode : def.lowMemoryMode,
     invertOrbitX:
       typeof raw.invertOrbitX === "boolean" ? raw.invertOrbitX : def.invertOrbitX,
+    onboardingDismissed:
+      typeof raw.onboardingDismissed === "boolean"
+        ? raw.onboardingDismissed
+        : def.onboardingDismissed,
     shortcuts: {
       ...def.shortcuts,
       ...(raw.shortcuts && typeof raw.shortcuts === "object" ? raw.shortcuts : {}),

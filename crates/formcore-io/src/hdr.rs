@@ -1,5 +1,7 @@
 //! Pure-Rust Radiance RGBE (`.hdr`) parser for custom IBL environments.
 
+use std::sync::OnceLock;
+
 use crate::IoError;
 
 #[derive(Debug, Clone)]
@@ -9,11 +11,23 @@ pub struct HdrImage {
     pub rgba32f: Vec<[f32; 4]>,
 }
 
+fn rgbe_exp_lut() -> &'static [f32; 256] {
+    static LUT: OnceLock<[f32; 256]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut table = [0.0_f32; 256];
+        for (e, slot) in table.iter_mut().enumerate().skip(1) {
+            *slot = (2.0_f32).powi((e as i32) - (128 + 8));
+        }
+        table
+    })
+}
+
+#[inline]
 fn rgbe_to_linear(r: u8, g: u8, b: u8, e: u8) -> [f32; 4] {
     if e == 0 {
         return [0.0, 0.0, 0.0, 1.0];
     }
-    let scale = (2.0_f32).powi((e as i32) - (128 + 8));
+    let scale = rgbe_exp_lut()[e as usize];
     [r as f32 * scale, g as f32 * scale, b as f32 * scale, 1.0]
 }
 

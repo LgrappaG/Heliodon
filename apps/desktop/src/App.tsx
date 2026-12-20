@@ -1,7 +1,13 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { InspectorPanel, type InspectorTab } from "./components/InspectorPanel";
+import type { HandRigSubTab } from "./components/HandPoseSection";
 import { SettingsModal } from "./components/SettingsModal";
-import { ViewportCanvas } from "./components/ViewportCanvas";
+import {
+  ViewportCanvas,
+  type CameraAnglePreset,
+  type FingerDragVisual,
+  type ViewportPointerDownResult,
+} from "./components/ViewportCanvas";
 import {
   arcballRotateLightDir,
   directSphereLightDir,
@@ -9,6 +15,7 @@ import {
   drawAnalyticalFallback,
   effectiveOrbitRadius,
   pickPixelFromCanvas,
+  pickPixelFromRgbaBuffer,
   projectLightToGizmo,
   sphericalToDir,
   type FallbackGizmoVisual,
@@ -41,28 +48,35 @@ import {
   nativeGizmoPointerLeave,
   nativeGizmoPointerMove,
   nativeGizmoPointerUp,
-  nativeGizmoProjectedPoints,
   nativeGizmoScrollIntensity,
   nativeGizmoTickFade,
+  nativeViewportOverlays,
   parseImportedPresetsJson,
   pollSessionSync,
   renderNativePreviewRgba8,
   savePresetAtomic,
-  selectAssetNative,
   setRenderQuality,
   setWindowAlwaysOnTop,
   setWindowCompactMode,
   setWindowOpacity as setNativeWindowOpacity,
+  solveThumbIkDrag,
   startWindowDrag,
   startWindowResizeSE,
   trimIdleMemory,
   writeSessionSync,
 } from "./lib/tauriBridge";
 import {
+  applyHandPresetLocal,
   createDefaultState,
+  isHandAsset,
   normalizeLegacyState,
+  resetHandPoseLocal,
   updateLightById,
   type GizmoHoverInfo,
+  type HandFingerIndex,
+  type HandPartSelection,
+  type HandPoseState,
+  type HandPresetId,
   type HeliodonState,
   type LightEntry,
   type LightKind,
@@ -70,6 +84,7 @@ import {
   type MeshOptimizationReport,
   type PickedPixel,
   type PresetFile,
+  type ProjectedFingerCapsule,
   type ProjectedGizmoPoint,
   type ThemeMode,
   type UserModelInfo,
@@ -128,12 +143,13 @@ const IDLE_TRIM_DELAY_MS = 12_000;
 function computeRenderDimensions(
   cssW: number,
   cssH: number,
-  cap: RenderResolutionCap
+  cap: RenderResolutionCap,
+  highQuality: boolean
 ): { targetW: number; targetH: number; dpr: number } {
   const safeW = Math.max(64, cssW || 640);
   const safeH = Math.max(64, cssH || 480);
   const rawDpr = window.devicePixelRatio || 1;
-  const maxDpr = cap >= 4096 ? 2 : 1.5;
+  const maxDpr = highQuality || cap >= 4096 ? 2 : 1.5;
   const baseDpr = Math.max(1, Math.min(maxDpr, rawDpr));
 
   let targetW = Math.max(64, Math.floor(safeW * baseDpr));
@@ -160,10 +176,148 @@ function bumpState(prev: HeliodonState, next: HeliodonState): HeliodonState {
   };
 }
 
+function clampVal(v: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, v));
+}
+
+function hoverInfoEqual(a: GizmoHoverInfo | null, b: GizmoHoverInfo | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  if (
+    a.hoveredLightIdx !== b.hoveredLightIdx ||
+    a.selectedLightIdx !== b.selectedLightIdx ||
+    a.draggingLightIdx !== b.draggingLightIdx ||
+    a.kind !== b.kind ||
+    a.kelvin !== b.kelvin ||
+    a.intensityPct !== b.intensityPct ||
+    a.occluded !== b.occluded ||
+    a.visible !== b.visible
+  ) {
+    return false;
+  }
+  if (a.hoveredLightIdx < 0 && a.draggingLightIdx < 0) {
+    return true;
+  }
+  return Math.abs(a.screenX - b.screenX) < 0.5 && Math.abs(a.screenY - b.screenY) < 0.5;
+}
+
+const QUICK_CAMERA_ANGLES: Readonly<
+  Record<CameraAnglePreset, { yaw_deg: number; pitch_deg: number; label: string }>
+> = {
+  front: { yaw_deg: 0, pitch_deg: 0, label: "Front" },
+  three_quarter: { yaw_deg: 32, pitch_deg: 10, label: "3/4" },
+  left: { yaw_deg: -90, pitch_deg: 0, label: "Left" },
+  right: { yaw_deg: 90, pitch_deg: 0, label: "Right" },
+  top: { yaw_deg: 0, pitch_deg: 75, label: "Top" },
+  low: { yaw_deg: 0, pitch_deg: -30, label: "Low" },
+};
+
+function applyHandParamLocal(
+  pose: HandPoseState,
+  param: string,
+  value: number,
+  finger: HandFingerIndex | null = null
+): HandPoseState {
+  if (!Number.isFinite(value)) return pose;
+  const lim = pose.anatomical_limits;
+  if (finger === null) {
+    switch (param) {
+      case "curl":
+        return { ...pose, curl: clampVal(value, lim ? 0 : -1.5, lim ? 1 : 2.0) };
+      case "spread":
+        return { ...pose, spread: clampVal(value, lim ? -1 : -2.5, lim ? 1 : 2.5) };
+      case "thumb_opposition":
+        return { ...pose, thumb_opposition: clampVal(value, lim ? 0 : -1.5, lim ? 1 : 2.0) };
+      case "palm_cup":
+        return { ...pose, palm_cup: clampVal(value, lim ? 0 : -1.5, lim ? 1 : 2.0) };
+      case "wrist_tilt":
+        return { ...pose, wrist_tilt: clampVal(value, lim ? -75 : -175, lim ? 75 : 175) };
+      case "wrist_turn":
+        return { ...pose, wrist_turn: clampVal(value, lim ? -30 : -175, lim ? 30 : 175) };
+      case "wrist_roll":
+        return { ...pose, wrist_roll: clampVal(value, lim ? -90 : -175, lim ? 90 : 175) };
+      case "mirror_left":
+        return { ...pose, mirror_left: value >= 0.5 };
+      case "anatomical_limits":
+        return { ...pose, anatomical_limits: value >= 0.5 };
+      default:
+        return pose;
+    }
+  }
+
+  const nextFingers = [...pose.fingers] as HandPoseState["fingers"];
+  const cur = { ...nextFingers[finger] };
+  switch (param) {
+    case "curl":
+      cur.curl = clampVal(value, lim ? -1 : -2.5, lim ? 1.2 : 2.5);
+      break;
+    case "splay": {
+      const m = finger === 0 ? 25 : 20;
+      cur.splay = clampVal(value, lim ? -m : -175, lim ? m : 175);
+      break;
+    }
+    case "twist": {
+      cur.twist = clampVal(
+        value,
+        lim ? (finger === 0 ? -25 : -12) : -175,
+        lim ? (finger === 0 ? 30 : 12) : 175
+      );
+      break;
+    }
+    case "mcp_deg":
+      cur.mcp_deg = clampVal(
+        value,
+        lim ? (finger === 0 ? -15 : -40) : -175,
+        lim ? (finger === 0 ? 38 : 95) : 175
+      );
+      break;
+    case "pip_deg":
+      cur.pip_deg = clampVal(
+        value,
+        lim ? (finger === 0 ? -15 : -20) : -175,
+        lim ? (finger === 0 ? 55 : 110) : 175
+      );
+      break;
+    case "dip_deg":
+      cur.dip_deg = clampVal(
+        value,
+        lim ? (finger === 0 ? -15 : -20) : -175,
+        lim ? (finger === 0 ? 70 : 85) : 175
+      );
+      break;
+    case "pinned":
+      cur.pinned = value >= 0.5;
+      break;
+    default:
+      return pose;
+  }
+  nextFingers[finger] = cur;
+  return { ...pose, fingers: nextFingers };
+}
+
+function pointToSegmentDist(
+  px: number,
+  py: number,
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number
+): number {
+  const vx = bx - ax;
+  const vy = by - ay;
+  const lenSq = vx * vx + vy * vy;
+  if (lenSq <= 1e-4) return Math.hypot(px - ax, py - ay);
+  const t = Math.max(0, Math.min(1, ((px - ax) * vx + (py - ay) * vy) / lenSq));
+  return Math.hypot(px - (ax + vx * t), py - (ay + vy * t));
+}
+
 export const App: React.FC = () => {
   const [state, setState] = useState<HeliodonState>(() => createDefaultState());
   const [settings, setSettings] = useState<AppSettings>(() => createDefaultSettings());
   const [activeTab, setActiveTab] = useState<InspectorTab>("lighting");
+  const [selectedHandPart, setSelectedHandPart] = useState<HandPartSelection>(1);
+  const [handRigSubTab, setHandRigSubTab] = useState<HandRigSubTab>("macros");
+  const [fingerDragVisual, setFingerDragVisual] = useState<FingerDragVisual | null>(null);
   const [selectedLightId, setSelectedLightId] = useState<string>("key_1");
   const [presets, setPresets] = useState<PresetFile[]>([]);
   const [userModels, setUserModels] = useState<UserModelInfo[]>([]);
@@ -179,6 +333,8 @@ export const App: React.FC = () => {
   const [eyedropperActive, setEyedropperActive] = useState(false);
   const [pickedPixel, setPickedPixel] = useState<PickedPixel | null>(null);
   const [hoverInfo, setHoverInfo] = useState<GizmoHoverInfo | null>(null);
+  const [abActive, setAbActive] = useState(false);
+  const [abHasSnapshot, setAbHasSnapshot] = useState(false);
   const [undoCounts, setUndoCounts] = useState<{ undo: number; redo: number }>({
     undo: 0,
     redo: 0,
@@ -190,6 +346,8 @@ export const App: React.FC = () => {
   const settingsRef = useRef<AppSettings>(settings);
   const windowOpacityRef = useRef<number>(windowOpacity);
   const selectedLightIdRef = useRef<string>(selectedLightId);
+  const activeTabRef = useRef<InspectorTab>(activeTab);
+  const handRigSubTabRef = useRef<HandRigSubTab>(handRigSubTab);
   const compactModeRef = useRef<boolean>(compactMode);
   const pinnedOnTopRef = useRef<boolean>(pinnedOnTop);
 
@@ -200,10 +358,55 @@ export const App: React.FC = () => {
   const toastTimerRef = useRef<number | null>(null);
   const idleTrimTimerRef = useRef<number | null>(null);
   const idleTrimmedRef = useRef<boolean>(false);
+  const lastFrameRef = useRef<{ rgba: Uint8ClampedArray; width: number; height: number } | null>(
+    null
+  );
+  const interactiveScaleRef = useRef<number>(1.0);
+  const settleTimerRef = useRef<number | null>(null);
+  const sliderGestureActiveRef = useRef<boolean>(false);
+  const sliderBaselineRef = useRef<HeliodonState | null>(null);
+  const wheelUndoTimerRef = useRef<number | null>(null);
+  const sessionSyncTimerRef = useRef<number | null>(null);
+  const settingsSaveTimerRef = useRef<number | null>(null);
+  const abSnapshotRef = useRef<{
+    lighting: HeliodonState["lighting"];
+    material: HeliodonState["material"];
+    value_study: HeliodonState["value_study"];
+    camera: HeliodonState["camera"];
+  } | null>(null);
 
   const undoStackRef = useRef<HeliodonState[]>([]);
   const redoStackRef = useRef<HeliodonState[]>([]);
   const gestureActiveRef = useRef<boolean>(false);
+  const poseGestureBaselineRef = useRef<HeliodonState | null>(null);
+  const projectedFingersRef = useRef<ProjectedFingerCapsule[]>([]);
+  const activeFingerDragRef = useRef<{
+    finger: HandFingerIndex;
+    anchorX: number;
+    anchorY: number;
+  } | null>(null);
+  const thumbIkDragRef = useRef<{
+    active: boolean;
+    anchorDepth: number | null;
+    depthOffset: number;
+    shiftAnchor: { x: number; y: number } | null;
+    inFlight: boolean;
+    pending: {
+      cursorX: number;
+      cursorY: number;
+      viewW: number;
+      viewH: number;
+      shiftHeld: boolean;
+      depthOffset: number;
+    } | null;
+  }>({
+    active: false,
+    anchorDepth: null,
+    depthOffset: 0,
+    shiftAnchor: null,
+    inFlight: false,
+    pending: null,
+  });
 
   const fallbackGizmoRef = useRef<FallbackGizmoVisual>({
     cursorInside: true,
@@ -232,6 +435,14 @@ export const App: React.FC = () => {
   useEffect(() => {
     selectedLightIdRef.current = selectedLightId;
   }, [selectedLightId]);
+
+  useEffect(() => {
+    activeTabRef.current = activeTab;
+  }, [activeTab]);
+
+  useEffect(() => {
+    handRigSubTabRef.current = handRigSubTab;
+  }, [handRigSubTab]);
 
   useEffect(() => {
     compactModeRef.current = compactMode;
@@ -266,11 +477,12 @@ export const App: React.FC = () => {
     const rect = canvasRef.current?.getBoundingClientRect();
     const w = Math.max(64, rect?.width || 640);
     const h = Math.max(64, rect?.height || 480);
-    void nativeGizmoProjectedPoints(st, w, h)
-      .then((pts) => {
-        if (pts) {
-          projectedPointsRef.current = pts;
-        }
+    const includeHand = isHandAsset(st.asset.asset_id);
+    void nativeViewportOverlays(st, w, h, includeHand)
+      .then((payload) => {
+        if (!payload) return;
+        projectedPointsRef.current = payload.gizmoPoints;
+        projectedFingersRef.current = includeHand ? payload.handFingers : [];
       })
       .catch(() => {});
   }, []);
@@ -297,6 +509,20 @@ export const App: React.FC = () => {
     }, IDLE_TRIM_DELAY_MS);
   }, []);
 
+  const setHoverInfoSafe = useCallback((next: GizmoHoverInfo | null) => {
+    setHoverInfo((prev) => (hoverInfoEqual(prev, next) ? prev : next));
+  }, []);
+
+  const scheduleSaveSettings = useCallback((next: AppSettings) => {
+    if (settingsSaveTimerRef.current !== null) {
+      window.clearTimeout(settingsSaveTimerRef.current);
+    }
+    settingsSaveTimerRef.current = window.setTimeout(() => {
+      settingsSaveTimerRef.current = null;
+      void saveAppSettings(next);
+    }, 200);
+  }, []);
+
   // Event-driven dirty renderer (strictly ZERO 60Hz RAF loop when idle!)
   const scheduleRender = useCallback(() => {
     cancelIdleTrim();
@@ -313,9 +539,12 @@ export const App: React.FC = () => {
         if (isTauriRuntime()) {
           void nativeGizmoTickFade(stateRef.current, dt)
             .then((stillAnimating) => {
+              const wasAnimating = fadeAnimatingRef.current;
               fadeAnimatingRef.current = stillAnimating;
-              dirtyRef.current = true;
-              scheduleRender();
+              if (stillAnimating || wasAnimating) {
+                dirtyRef.current = true;
+                scheduleRender();
+              }
             })
             .catch(() => {
               fadeAnimatingRef.current = false;
@@ -336,11 +565,17 @@ export const App: React.FC = () => {
       if (rect.width <= 0 || rect.height <= 0) {
         return;
       }
-      const { targetW, targetH, dpr } = computeRenderDimensions(
+      const { targetW: baseW, targetH: baseH, dpr: baseDpr } = computeRenderDimensions(
         rect.width,
         rect.height,
-        settingsRef.current.renderResolutionCap
+        settingsRef.current.renderResolutionCap,
+        settingsRef.current.qualityPreset === "high_quality"
       );
+      const scale = interactiveScaleRef.current;
+      const targetW = scale < 0.99 ? Math.max(128, Math.round(baseW * scale)) : baseW;
+      const targetH = scale < 0.99 ? Math.max(128, Math.round(baseH * scale)) : baseH;
+      const dpr = baseDpr * (targetW / Math.max(1, baseW));
+
       const snapshot = stateRef.current;
       dirtyRef.current = false;
 
@@ -351,7 +586,12 @@ export const App: React.FC = () => {
             if (!frame) {
               return;
             }
-            const ctx = canvas.getContext("2d", { willReadFrequently: true });
+            lastFrameRef.current = {
+              rgba: frame.rgba,
+              width: frame.width,
+              height: frame.height,
+            };
+            const ctx = canvas.getContext("2d");
             if (ctx) {
               if (canvas.width !== frame.width || canvas.height !== frame.height) {
                 canvas.width = frame.width;
@@ -362,6 +602,7 @@ export const App: React.FC = () => {
             refreshProjectedPoints(snapshot);
           })
           .catch(() => {
+            lastFrameRef.current = null;
             if (canvas.width !== targetW || canvas.height !== targetH) {
               canvas.width = targetW;
               canvas.height = targetH;
@@ -377,6 +618,7 @@ export const App: React.FC = () => {
             }
           });
       } else {
+        lastFrameRef.current = null;
         if (canvas.width !== targetW || canvas.height !== targetH) {
           canvas.width = targetW;
           canvas.height = targetH;
@@ -385,6 +627,32 @@ export const App: React.FC = () => {
       }
     });
   }, [cancelIdleTrim, refreshProjectedPoints, scheduleIdleTrim]);
+
+  const enterInteractiveScale = useCallback(() => {
+    if (settleTimerRef.current !== null) {
+      window.clearTimeout(settleTimerRef.current);
+      settleTimerRef.current = null;
+    }
+    interactiveScaleRef.current =
+      settingsRef.current.qualityPreset === "high_performance" ? 0.65 : 1.0;
+  }, []);
+
+  const scheduleFullResSettle = useCallback(
+    (delayMs = 120) => {
+      if (settleTimerRef.current !== null) {
+        window.clearTimeout(settleTimerRef.current);
+      }
+      settleTimerRef.current = window.setTimeout(() => {
+        settleTimerRef.current = null;
+        if (interactiveScaleRef.current < 0.99) {
+          interactiveScaleRef.current = 1.0;
+          dirtyRef.current = true;
+          scheduleRender();
+        }
+      }, delayMs);
+    },
+    [scheduleRender]
+  );
 
   const commitState = useCallback(
     (updater: (prev: HeliodonState) => HeliodonState, pushUndo = true) => {
@@ -453,7 +721,8 @@ export const App: React.FC = () => {
       settingsRef.current = loaded;
       setWindowOpacity(loaded.compactOpacity);
       if (isTauriRuntime()) {
-        void setRenderQuality(!loaded.lowMemoryMode)
+        const shadowMapSize = loaded.qualityPreset === "high_performance" ? 1024 : 2048;
+        void setRenderQuality(!loaded.lowMemoryMode, shadowMapSize)
           .then(() => {
             dirtyRef.current = true;
             scheduleRender();
@@ -525,9 +794,28 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     if (!state.sync_meta.live_sync_enabled) {
+      if (sessionSyncTimerRef.current !== null) {
+        window.clearTimeout(sessionSyncTimerRef.current);
+        sessionSyncTimerRef.current = null;
+      }
       return;
     }
-    void writeSessionSync(state).catch(() => {});
+    if (gestureActiveRef.current || sliderGestureActiveRef.current) {
+      return;
+    }
+    if (sessionSyncTimerRef.current !== null) {
+      window.clearTimeout(sessionSyncTimerRef.current);
+    }
+    sessionSyncTimerRef.current = window.setTimeout(() => {
+      sessionSyncTimerRef.current = null;
+      void writeSessionSync(stateRef.current).catch(() => {});
+    }, 120);
+    return () => {
+      if (sessionSyncTimerRef.current !== null) {
+        window.clearTimeout(sessionSyncTimerRef.current);
+        sessionSyncTimerRef.current = null;
+      }
+    };
   }, [state]);
 
   useEffect(() => {
@@ -758,6 +1046,96 @@ export const App: React.FC = () => {
     [commitState]
   );
 
+  const handleClearSoloMute = useCallback(() => {
+    commitState((s) => ({
+      ...s,
+      lighting: {
+        ...s.lighting,
+        lights: s.lighting.lights.map((l) => ({ ...l, solo: false, muted: false })),
+      },
+    }));
+  }, [commitState]);
+
+  const handleApplyCameraAngle = useCallback(
+    (angle: CameraAnglePreset) => {
+      if (stateRef.current.camera.locked) {
+        showToast("Camera is locked (press L to unlock)");
+        return;
+      }
+      const spec = QUICK_CAMERA_ANGLES[angle];
+      commitState((s) => ({
+        ...s,
+        camera: {
+          ...s.camera,
+          yaw_deg: spec.yaw_deg,
+          pitch_deg: spec.pitch_deg,
+        },
+      }));
+      showToast(`Camera: ${spec.label}`);
+    },
+    [commitState, showToast]
+  );
+
+  const handleToggleAbCompare = useCallback(
+    (storeOnly: boolean) => {
+      const st = stateRef.current;
+      const captureSnap = (cur: HeliodonState) => ({
+        lighting: structuredClone(cur.lighting),
+        material: structuredClone(cur.material),
+        value_study: structuredClone(cur.value_study),
+        camera: structuredClone(cur.camera),
+      });
+      if (storeOnly || !abSnapshotRef.current) {
+        abSnapshotRef.current = captureSnap(st);
+        setAbHasSnapshot(true);
+        setAbActive(false);
+        showToast(storeOnly ? "Saved Snapshot A" : "Saved Snapshot A (press \\ to compare)");
+        return;
+      }
+      const saved = abSnapshotRef.current;
+      abSnapshotRef.current = captureSnap(st);
+      setAbHasSnapshot(true);
+      setAbActive((prev) => {
+        const next = !prev;
+        showToast(next ? "Showing Snapshot A" : "Showing Live B");
+        return next;
+      });
+      commitState((s) => ({
+        ...s,
+        lighting: saved.lighting,
+        material: saved.material,
+        value_study: saved.value_study,
+        camera: saved.camera,
+      }));
+    },
+    [commitState, showToast]
+  );
+
+  const handleSliderDragStart = useCallback(() => {
+    if (sliderBaselineRef.current === null) {
+      sliderBaselineRef.current = stateRef.current;
+    }
+    sliderGestureActiveRef.current = true;
+    gestureActiveRef.current = true;
+    enterInteractiveScale();
+  }, [enterInteractiveScale]);
+
+  const handleSliderDragEnd = useCallback(() => {
+    sliderGestureActiveRef.current = false;
+    gestureActiveRef.current = false;
+    const baseline = sliderBaselineRef.current;
+    sliderBaselineRef.current = null;
+    if (baseline && stateRef.current !== baseline) {
+      undoStackRef.current = [...undoStackRef.current.slice(-(MAX_UNDO_STEPS - 1)), baseline];
+      redoStackRef.current = [];
+      syncUndoCounts();
+    }
+    if (stateRef.current.sync_meta.live_sync_enabled) {
+      void writeSessionSync(stateRef.current).catch(() => {});
+    }
+    scheduleFullResSettle(120);
+  }, [scheduleFullResSettle, syncUndoCounts]);
+
   // Global Remappable Hotkeys + Windows Alt-Menu Focus-Steal Prevention
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -776,6 +1154,24 @@ export const App: React.FC = () => {
       if (matchesShortcut(e, sc.openSettings)) {
         e.preventDefault();
         setSettingsOpen(true);
+      } else if (
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        !e.shiftKey &&
+        isHandAsset(stateRef.current.asset.asset_id) &&
+        stateRef.current.ui.mode === "advanced" &&
+        activeTabRef.current === "rig" &&
+        handRigSubTabRef.current === "fingers" &&
+        (e.key === "0" || (e.key >= "1" && e.key <= "5"))
+      ) {
+        e.preventDefault();
+        if (e.key === "0") {
+          setSelectedHandPart("wrist");
+        } else {
+          setSelectedHandPart((Number(e.key) - 1) as HandFingerIndex);
+        }
+        setHandRigSubTab("fingers");
       } else if (matchesShortcut(e, sc.copyPng)) {
         e.preventDefault();
         handleCopyPngClipboard();
@@ -823,6 +1219,63 @@ export const App: React.FC = () => {
           (l) => l.id === selectedLightIdRef.current
         );
         if (idx >= 0) handleToggleLightSolo(idx);
+      } else if (matchesShortcut(e, sc.valueCycle, true)) {
+        e.preventDefault();
+        if (e.shiftKey) {
+          commitState((s) => ({
+            ...s,
+            value_study: {
+              ...s.value_study,
+              value_mode: s.value_study.value_mode === "notan_3t" ? "off" : "notan_3t",
+            },
+          }));
+        } else {
+          const cycle: ValueMode[] = ["off", "oklab", "notan_2t", "notan_3t", "notan_5t"];
+          commitState((s) => {
+            const cur = s.value_study.value_mode;
+            const next = cycle[(cycle.indexOf(cur) + 1) % cycle.length];
+            return { ...s, value_study: { ...s.value_study, value_mode: next } };
+          });
+        }
+      } else if (matchesShortcut(e, sc.toggleSquint)) {
+        e.preventDefault();
+        commitState((s) => ({
+          ...s,
+          value_study: { ...s.value_study, squint_enabled: !s.value_study.squint_enabled },
+        }));
+      } else if (matchesShortcut(e, sc.toggleTerminator)) {
+        e.preventDefault();
+        commitState((s) => ({
+          ...s,
+          value_study: {
+            ...s.value_study,
+            terminator_enabled: !s.value_study.terminator_enabled,
+          },
+        }));
+      } else if (matchesShortcut(e, sc.togglePlanar)) {
+        e.preventDefault();
+        commitState((s) => ({
+          ...s,
+          material: { ...s.material, planar_shading: !s.material.planar_shading },
+        }));
+      } else if (matchesShortcut(e, sc.toggleCameraLock)) {
+        e.preventDefault();
+        commitState((s) => ({
+          ...s,
+          camera: { ...s.camera, locked: !s.camera.locked },
+        }));
+      } else if (matchesShortcut(e, sc.toggleOrtho)) {
+        e.preventDefault();
+        commitState((s) => ({
+          ...s,
+          camera: {
+            ...s.camera,
+            projection: s.camera.projection === "ortho" ? "perspective" : "ortho",
+          },
+        }));
+      } else if (matchesShortcut(e, sc.abCompare, true)) {
+        e.preventDefault();
+        handleToggleAbCompare(e.shiftKey);
       } else if (matchesShortcut(e, sc.slot1, true)) {
         e.preventDefault();
         handleCameraSlot(0, e.shiftKey);
@@ -852,6 +1305,7 @@ export const App: React.FC = () => {
     handleCopyPngClipboard,
     handleRedo,
     handleResetCamera,
+    handleToggleAbCompare,
     handleToggleCompact,
     handleToggleLightSolo,
     handleTogglePin,
@@ -932,7 +1386,7 @@ export const App: React.FC = () => {
     const fg = fallbackGizmoRef.current;
     const idx = fg.draggingLightIdx >= 0 ? fg.draggingLightIdx : fg.hoveredLightIdx;
     if (idx < 0 || !st.lighting.lights[idx]) {
-      setHoverInfo(null);
+      setHoverInfoSafe(null);
       return;
     }
     const l = st.lighting.lights[idx];
@@ -949,7 +1403,7 @@ export const App: React.FC = () => {
       orbitR,
       st.camera.flip_h
     );
-    setHoverInfo({
+    setHoverInfoSafe({
       hoveredLightIdx: fg.hoveredLightIdx,
       selectedLightIdx: fg.selectedLightIdx,
       draggingLightIdx: fg.draggingLightIdx,
@@ -961,7 +1415,7 @@ export const App: React.FC = () => {
       occluded: p.occluded,
       visible: st.ui.gizmos_visible,
     });
-  }, []);
+  }, [setHoverInfoSafe]);
 
   const handleViewportEnter = useCallback(() => {
     fallbackGizmoRef.current.cursorInside = true;
@@ -987,7 +1441,7 @@ export const App: React.FC = () => {
   const handleViewportLeave = useCallback(() => {
     fallbackGizmoRef.current.cursorInside = false;
     fallbackGizmoRef.current.hoveredLightIdx = -1;
-    setHoverInfo(null);
+    setHoverInfoSafe(null);
     if (isTauriRuntime()) {
       const rect = canvasRef.current?.getBoundingClientRect();
       void nativeGizmoPointerLeave(
@@ -1005,7 +1459,7 @@ export const App: React.FC = () => {
       dirtyRef.current = true;
       scheduleRender();
     }
-  }, [scheduleRender]);
+  }, [scheduleRender, setHoverInfoSafe]);
 
   const handleViewportPointerDown = useCallback(
     (
@@ -1016,8 +1470,9 @@ export const App: React.FC = () => {
       button: number,
       shiftHeld: boolean,
       altHeld: boolean,
-      ctrlHeld: boolean
-    ): "gizmo" | "camera" | "pan" | "locked" => {
+      ctrlHeld: boolean,
+      spaceHeld: boolean
+    ): ViewportPointerDownResult => {
       const st = stateRef.current;
       lastDragPtRef.current = { x: xLogical, y: yLogical };
       const hitIdx = hitTestGizmo(xLogical, yLogical, viewW, viewH);
@@ -1026,11 +1481,72 @@ export const App: React.FC = () => {
         Math.min(st.lighting.lights.length - 1, fallbackGizmoRef.current.selectedLightIdx)
       );
 
+      if (button === 2) {
+        if (hitIdx >= 0) {
+          fallbackGizmoRef.current.selectedLightIdx = hitIdx;
+          if (st.lighting.lights[hitIdx]) {
+            setSelectedLightId(st.lighting.lights[hitIdx].id);
+          }
+          if (isTauriRuntime()) {
+            void nativeGizmoPointerDown(
+              st,
+              xLogical,
+              yLogical,
+              viewW,
+              viewH,
+              2,
+              shiftHeld,
+              altHeld,
+              ctrlHeld,
+              hitIdx
+            )
+              .then((res) => {
+                if (res) {
+                  fallbackGizmoRef.current.selectedLightIdx = res.hoverInfo.selectedLightIdx;
+                  setHoverInfoSafe(res.hoverInfo);
+                }
+              })
+              .catch(() => {});
+          } else {
+            updateFallbackHoverInfo(viewW, viewH);
+          }
+          return { mode: "gizmo", lightIdx: hitIdx };
+        }
+        return { mode: "locked" };
+      }
+
+      if (button === 1 || (button === 0 && (spaceHeld || (shiftHeld && hitIdx < 0 && !altHeld && !ctrlHeld)))) {
+        if (st.camera.locked) {
+          showToast("Camera is locked (press L to unlock)");
+          return { mode: "locked" };
+        }
+        undoStackRef.current = [...undoStackRef.current.slice(-(MAX_UNDO_STEPS - 1)), st];
+        redoStackRef.current = [];
+        syncUndoCounts();
+        gestureActiveRef.current = true;
+        enterInteractiveScale();
+        return { mode: "pan" };
+      }
+
+      if (button === 0 && ctrlHeld && !altHeld && hitIdx < 0) {
+        if (st.camera.locked) {
+          showToast("Camera is locked (press L to unlock)");
+          return { mode: "locked" };
+        }
+        undoStackRef.current = [...undoStackRef.current.slice(-(MAX_UNDO_STEPS - 1)), st];
+        redoStackRef.current = [];
+        syncUndoCounts();
+        gestureActiveRef.current = true;
+        enterInteractiveScale();
+        return { mode: "zoom" };
+      }
+
       if (button === 0 && ((ctrlHeld && altHeld) || altHeld || hitIdx >= 0)) {
         undoStackRef.current = [...undoStackRef.current.slice(-(MAX_UNDO_STEPS - 1)), st];
         redoStackRef.current = [];
         syncUndoCounts();
         gestureActiveRef.current = true;
+        enterInteractiveScale();
 
         if (isTauriRuntime()) {
           void nativeGizmoPointerDown(
@@ -1049,7 +1565,7 @@ export const App: React.FC = () => {
               if (!res) return;
               fallbackGizmoRef.current.draggingLightIdx = res.hitLight;
               fallbackGizmoRef.current.selectedLightIdx = res.hoverInfo.selectedLightIdx;
-              setHoverInfo(res.hoverInfo);
+              setHoverInfoSafe(res.hoverInfo);
               if (res.stateJson) applyNativeGizmoJson(res.stateJson);
               if (res.animating) fadeAnimatingRef.current = true;
               if (res.changed) {
@@ -1058,7 +1574,7 @@ export const App: React.FC = () => {
               }
             })
             .catch(() => {});
-          return "gizmo";
+          return { mode: "gizmo", lightIdx: hitIdx >= 0 ? hitIdx : selectedIdx };
         }
 
         const idx =
@@ -1104,33 +1620,110 @@ export const App: React.FC = () => {
           updateFallbackHoverInfo(viewW, viewH);
           dirtyRef.current = true;
           scheduleRender();
-          return "gizmo";
+          return { mode: "gizmo", lightIdx: idx };
         }
       }
 
-      if (button === 2) {
-        if (hitIdx >= 0) {
-          fallbackGizmoRef.current.selectedLightIdx = hitIdx;
-          setSelectedLightId(st.lighting.lights[hitIdx].id);
-          updateFallbackHoverInfo(viewW, viewH);
-          return "gizmo";
+      if (button === 0 && isHandAsset(st.asset.asset_id) && !altHeld && !(ctrlHeld && altHeld)) {
+        let bestFinger: HandFingerIndex | null = null;
+        let bestScore = Infinity;
+        for (const cap of projectedFingersRef.current) {
+          for (let i = 0; i + 1 < cap.points.length; i++) {
+            const [ax, ay] = cap.points[i];
+            const [bx, by] = cap.points[i + 1];
+            const d = pointToSegmentDist(xLogical, yLogical, ax, ay, bx, by);
+            if (d <= 16 && d + cap.depth * 0.5 < bestScore) {
+              bestScore = d + cap.depth * 0.5;
+              bestFinger = cap.finger;
+            }
+          }
+        }
+        if (bestFinger !== null) {
+          setSelectedHandPart(bestFinger);
+          setHandRigSubTab("fingers");
+          poseGestureBaselineRef.current = st;
+          gestureActiveRef.current = true;
+          enterInteractiveScale();
+          activeFingerDragRef.current = {
+            finger: bestFinger,
+            anchorX: xLogical,
+            anchorY: yLogical,
+          };
+          const fOv = st.asset.hand_pose.fingers[bestFinger];
+          if (bestFinger === 0 && isTauriRuntime()) {
+            thumbIkDragRef.current = {
+              active: true,
+              anchorDepth: null,
+              depthOffset: 0,
+              shiftAnchor: shiftHeld ? { x: xLogical, y: yLogical } : null,
+              inFlight: false,
+              pending: null,
+            };
+            setFingerDragVisual({
+              finger: 0,
+              anchorX: xLogical,
+              anchorY: yLogical,
+              targetX: xLogical,
+              targetY: yLogical,
+              mode: "ik",
+              readout: shiftHeld ? "IK · Depth" : "IK · Thumb",
+              progress01: 0,
+            });
+          } else if (shiftHeld) {
+            if (bestFinger === 0) {
+              const oppPct = Math.round(st.asset.hand_pose.thumb_opposition * 100);
+              setFingerDragVisual({
+                finger: bestFinger,
+                anchorX: xLogical,
+                anchorY: yLogical,
+                mode: "opposition",
+                readout: `Opp ${oppPct}%`,
+                progress01: Math.max(0, Math.min(1, st.asset.hand_pose.thumb_opposition)),
+              });
+            } else {
+              setFingerDragVisual({
+                finger: bestFinger,
+                anchorX: xLogical,
+                anchorY: yLogical,
+                mode: "splay",
+                readout: `Splay ${Math.round(fOv.splay)}°`,
+                progress01: Math.max(0, Math.min(1, (fOv.splay + 20) / 40)),
+              });
+            }
+          } else {
+            const curlPct = Math.round(fOv.curl * 100);
+            setFingerDragVisual({
+              finger: bestFinger,
+              anchorX: xLogical,
+              anchorY: yLogical,
+              mode: "curl",
+              readout: `Curl ${curlPct}%`,
+              progress01: Math.max(0, Math.min(1, (fOv.curl + 1) / 2.2)),
+            });
+          }
+          return { mode: "finger" };
         }
       }
 
       if (st.camera.locked) {
-        return "locked";
+        showToast("Camera is locked (press L to unlock)");
+        return { mode: "locked" };
       }
       undoStackRef.current = [...undoStackRef.current.slice(-(MAX_UNDO_STEPS - 1)), st];
       redoStackRef.current = [];
       syncUndoCounts();
       gestureActiveRef.current = true;
-      return "camera";
+      enterInteractiveScale();
+      return { mode: "camera" };
     },
     [
       applyNativeGizmoJson,
       commitState,
+      enterInteractiveScale,
       hitTestGizmo,
       scheduleRender,
+      setHoverInfoSafe,
+      showToast,
       syncUndoCounts,
       updateFallbackHoverInfo,
     ]
@@ -1159,7 +1752,7 @@ export const App: React.FC = () => {
         fallbackGizmoRef.current.hoveredLightIdx = res.hoverInfo.hoveredLightIdx;
         fallbackGizmoRef.current.draggingLightIdx = res.hoverInfo.draggingLightIdx;
         fallbackGizmoRef.current.selectedLightIdx = res.hoverInfo.selectedLightIdx;
-        setHoverInfo(res.hoverInfo);
+        setHoverInfoSafe(res.hoverInfo);
         if (res.stateJson) applyNativeGizmoJson(res.stateJson);
         if (res.animating) fadeAnimatingRef.current = true;
         if (res.changed) {
@@ -1174,7 +1767,7 @@ export const App: React.FC = () => {
           moveRafRef.current = window.requestAnimationFrame(flushNativePointerMove);
         }
       });
-  }, [applyNativeGizmoJson, scheduleRender]);
+  }, [applyNativeGizmoJson, scheduleRender, setHoverInfoSafe]);
 
   const handleViewportPointerMove = useCallback(
     (
@@ -1275,28 +1868,276 @@ export const App: React.FC = () => {
     [commitState, flushNativePointerMove, hitTestGizmo, scheduleRender, updateFallbackHoverInfo]
   );
 
+  const beginPoseGesture = useCallback(() => {
+    if (poseGestureBaselineRef.current === null) {
+      poseGestureBaselineRef.current = stateRef.current;
+      gestureActiveRef.current = true;
+    }
+  }, []);
+
+  const endPoseGesture = useCallback(() => {
+    gestureActiveRef.current = false;
+    const baseline = poseGestureBaselineRef.current;
+    poseGestureBaselineRef.current = null;
+    if (baseline) {
+      const changed =
+        JSON.stringify(baseline.asset.hand_pose) !==
+        JSON.stringify(stateRef.current.asset.hand_pose);
+      if (changed) {
+        undoStackRef.current = [...undoStackRef.current.slice(-(MAX_UNDO_STEPS - 1)), baseline];
+        redoStackRef.current = [];
+        syncUndoCounts();
+      }
+    }
+  }, [syncUndoCounts]);
+
+  const handleSetHandParam = useCallback(
+    (param: string, value: number, finger: HandFingerIndex | null = null) => {
+      const isDiscrete =
+        !gestureActiveRef.current &&
+        (param === "mirror_left" || param === "anatomical_limits" || param === "pinned");
+      commitState(
+        (s) => ({
+          ...s,
+          asset: {
+            ...s.asset,
+            hand_pose: applyHandParamLocal(s.asset.hand_pose, param, value, finger),
+          },
+        }),
+        isDiscrete
+      );
+    },
+    [commitState]
+  );
+
+  const handleApplyHandPreset = useCallback(
+    (presetId: HandPresetId) => {
+      commitState((s) => ({
+        ...s,
+        asset: {
+          ...s.asset,
+          hand_pose: applyHandPresetLocal(s.asset.hand_pose, presetId),
+        },
+      }));
+    },
+    [commitState]
+  );
+
+  const handleResetHandPose = useCallback(() => {
+    commitState((s) => ({
+      ...s,
+      asset: {
+        ...s.asset,
+        hand_pose: resetHandPoseLocal(s.asset.hand_pose),
+      },
+    }));
+    showToast("Reset hand pose");
+  }, [commitState, showToast]);
+
+  const flushThumbIk = useCallback(() => {
+    const ik = thumbIkDragRef.current;
+    if (!ik.active || ik.inFlight || !ik.pending) {
+      return;
+    }
+    const req = ik.pending;
+    ik.pending = null;
+    ik.inFlight = true;
+    const dragAnchor = activeFingerDragRef.current;
+
+    void solveThumbIkDrag(
+      stateRef.current,
+      req.cursorX,
+      req.cursorY,
+      req.viewW,
+      req.viewH,
+      req.shiftHeld,
+      req.depthOffset,
+      ik.anchorDepth
+    )
+      .then((res) => {
+        if (!res || !thumbIkDragRef.current.active) {
+          return;
+        }
+        if (thumbIkDragRef.current.anchorDepth === null) {
+          thumbIkDragRef.current.anchorDepth = res.tipViewDepth;
+        }
+        const parsed = normalizeLegacyState(JSON.parse(res.stateJson) as HeliodonState);
+        commitState(
+          (s) => ({
+            ...s,
+            asset: {
+              ...s.asset,
+              hand_pose: parsed.asset.hand_pose,
+            },
+          }),
+          false
+        );
+        const snapNames = ["Thumb", "Index", "Middle", "Ring", "Pinky"] as const;
+        const readout =
+          res.snappedFinger !== null
+            ? `Pinch · ${snapNames[res.snappedFinger]}`
+            : req.shiftHeld
+              ? "IK · Depth"
+              : "IK · Thumb";
+        setFingerDragVisual({
+          finger: 0,
+          anchorX: dragAnchor?.anchorX ?? req.cursorX,
+          anchorY: dragAnchor?.anchorY ?? req.cursorY,
+          targetX: res.targetScreen[0],
+          targetY: res.targetScreen[1],
+          snapped: res.snappedFinger !== null,
+          mode: "ik",
+          readout,
+          progress01: 0,
+        });
+      })
+      .catch(() => {})
+      .finally(() => {
+        thumbIkDragRef.current.inFlight = false;
+        if (thumbIkDragRef.current.active && thumbIkDragRef.current.pending) {
+          flushThumbIk();
+        }
+      });
+  }, [commitState]);
+
+  const handleFingerDragMove = useCallback(
+    (
+      dxPx: number,
+      dyPx: number,
+      xLogical: number,
+      yLogical: number,
+      viewW: number,
+      viewH: number,
+      shiftHeld: boolean
+    ) => {
+      const drag = activeFingerDragRef.current;
+      if (!drag) return;
+
+      if (drag.finger === 0 && isTauriRuntime()) {
+        const ik = thumbIkDragRef.current;
+        ik.active = true;
+        let cursorX = xLogical;
+        let cursorY = yLogical;
+        if (shiftHeld) {
+          if (!ik.shiftAnchor) {
+            ik.shiftAnchor = { x: xLogical, y: yLogical };
+          }
+          ik.depthOffset += dyPx * 0.0045;
+          cursorX = ik.shiftAnchor.x;
+          cursorY = ik.shiftAnchor.y;
+        } else {
+          ik.shiftAnchor = null;
+        }
+        ik.pending = {
+          cursorX,
+          cursorY,
+          viewW,
+          viewH,
+          shiftHeld,
+          depthOffset: ik.depthOffset,
+        };
+        flushThumbIk();
+        return;
+      }
+
+      const curPose = stateRef.current.asset.hand_pose;
+      if (shiftHeld) {
+        if (drag.finger === 0) {
+          const nextOpp = applyHandParamLocal(
+            curPose,
+            "thumb_opposition",
+            curPose.thumb_opposition + dxPx * 0.005,
+            null
+          );
+          commitState(
+            (s) => ({ ...s, asset: { ...s.asset, hand_pose: nextOpp } }),
+            false
+          );
+          setFingerDragVisual({
+            finger: drag.finger,
+            anchorX: drag.anchorX,
+            anchorY: drag.anchorY,
+            mode: "opposition",
+            readout: `Opp ${Math.round(nextOpp.thumb_opposition * 100)}%`,
+            progress01: Math.max(0, Math.min(1, nextOpp.thumb_opposition)),
+          });
+        } else {
+          const nextSplay = applyHandParamLocal(
+            curPose,
+            "splay",
+            curPose.fingers[drag.finger].splay + dxPx * 0.22,
+            drag.finger
+          );
+          const splayDeg = nextSplay.fingers[drag.finger].splay;
+          commitState(
+            (s) => ({ ...s, asset: { ...s.asset, hand_pose: nextSplay } }),
+            false
+          );
+          setFingerDragVisual({
+            finger: drag.finger,
+            anchorX: drag.anchorX,
+            anchorY: drag.anchorY,
+            mode: "splay",
+            readout: `Splay ${Math.round(splayDeg)}°`,
+            progress01: Math.max(0, Math.min(1, (splayDeg + 20) / 40)),
+          });
+        }
+      } else {
+        const nextCurl = applyHandParamLocal(
+          curPose,
+          "curl",
+          curPose.fingers[drag.finger].curl + dyPx * 0.006,
+          drag.finger
+        );
+        const curlVal = nextCurl.fingers[drag.finger].curl;
+        commitState(
+          (s) => ({ ...s, asset: { ...s.asset, hand_pose: nextCurl } }),
+          false
+        );
+        setFingerDragVisual({
+          finger: drag.finger,
+          anchorX: drag.anchorX,
+          anchorY: drag.anchorY,
+          mode: "curl",
+          readout: `Curl ${Math.round(curlVal * 100)}%`,
+          progress01: Math.max(0, Math.min(1, (curlVal + 1) / 2.2)),
+        });
+      }
+    },
+    [commitState, flushThumbIk]
+  );
+
   const handleViewportPointerUp = useCallback(() => {
+    const wasGizmoOrFinger =
+      fallbackGizmoRef.current.draggingLightIdx >= 0 || activeFingerDragRef.current !== null;
+    activeFingerDragRef.current = null;
+    thumbIkDragRef.current.active = false;
+    thumbIkDragRef.current.pending = null;
+    thumbIkDragRef.current.shiftAnchor = null;
+    setFingerDragVisual(null);
+    endPoseGesture();
     gestureActiveRef.current = false;
     fallbackGizmoRef.current.draggingLightIdx = -1;
     fallbackGizmoRef.current.scrollGaugeActive = false;
     fallbackDragAltRef.current = false;
     lastDragPtRef.current = null;
     pendingMoveRef.current = null;
-    if (isTauriRuntime()) {
+    if (stateRef.current.sync_meta.live_sync_enabled) {
+      void writeSessionSync(stateRef.current).catch(() => {});
+    }
+    if (wasGizmoOrFinger && isTauriRuntime()) {
       const rect = canvasRef.current?.getBoundingClientRect();
       void nativeGizmoPointerUp(stateRef.current, rect?.width || 640, rect?.height || 480)
         .then((res) => {
-          if (res) setHoverInfo(res.hoverInfo);
+          if (res) setHoverInfoSafe(res.hoverInfo);
           if (res?.animating) fadeAnimatingRef.current = true;
           dirtyRef.current = true;
           scheduleRender();
         })
         .catch(() => {});
-    } else {
-      dirtyRef.current = true;
-      scheduleRender();
     }
-  }, [scheduleRender]);
+    scheduleFullResSettle(120);
+  }, [endPoseGesture, scheduleFullResSettle, scheduleRender, setHoverInfoSafe]);
 
   const handleViewportWheel = useCallback(
     (deltaY: number, xLogical: number, yLogical: number, viewW: number, viewH: number) => {
@@ -1312,7 +2153,7 @@ export const App: React.FC = () => {
           void nativeGizmoScrollIntensity(stateRef.current, steps, viewW, viewH)
             .then((res) => {
               if (res?.stateJson) applyNativeGizmoJson(res.stateJson);
-              if (res) setHoverInfo(res.hoverInfo);
+              if (res) setHoverInfoSafe(res.hoverInfo);
             })
             .catch(() => {});
         } else {
@@ -1329,28 +2170,67 @@ export const App: React.FC = () => {
         return;
       }
 
-      if (stateRef.current.camera.locked) return;
-      commitState((s) => ({
-        ...s,
-        camera: {
-          ...s.camera,
-          distance: Math.max(1.5, Math.min(18, s.camera.distance - steps * 0.4)),
-        },
-      }));
+      if (stateRef.current.camera.locked) {
+        showToast("Camera is locked (press L to unlock)");
+        return;
+      }
+      if (wheelUndoTimerRef.current === null) {
+        const snapshot = stateRef.current;
+        undoStackRef.current = [...undoStackRef.current.slice(-(MAX_UNDO_STEPS - 1)), snapshot];
+        redoStackRef.current = [];
+        syncUndoCounts();
+      } else {
+        window.clearTimeout(wheelUndoTimerRef.current);
+      }
+      wheelUndoTimerRef.current = window.setTimeout(() => {
+        wheelUndoTimerRef.current = null;
+      }, 350);
+
+      enterInteractiveScale();
+      const clampedDelta = Math.max(-180, Math.min(180, deltaY));
+      const factor = Math.pow(0.9985, -clampedDelta);
+      commitState(
+        (s) => ({
+          ...s,
+          camera: {
+            ...s.camera,
+            distance: Math.max(1.5, Math.min(18, s.camera.distance * factor)),
+          },
+        }),
+        false
+      );
+      scheduleFullResSettle(120);
     },
-    [applyNativeGizmoJson, commitState, hitTestGizmo, updateFallbackHoverInfo]
+    [
+      applyNativeGizmoJson,
+      commitState,
+      enterInteractiveScale,
+      hitTestGizmo,
+      scheduleFullResSettle,
+      setHoverInfoSafe,
+      showToast,
+      syncUndoCounts,
+      updateFallbackHoverInfo,
+    ]
   );
 
   const handlePickPixelAt = useCallback(
     (xLogical: number, yLogical: number, viewW: number, viewH: number, commit = false) => {
       const c = canvasRef.current;
-      if (!c) return;
-      const sx = Math.floor((xLogical / Math.max(1, viewW)) * c.width);
-      const sy = Math.floor((yLogical / Math.max(1, viewH)) * c.height);
+      const cached = lastFrameRef.current;
+      const targetW = cached?.width ?? c?.width ?? 0;
+      const targetH = cached?.height ?? c?.height ?? 0;
+      if (targetW <= 0 || targetH <= 0) return;
+      const sx = Math.floor((xLogical / Math.max(1, viewW)) * targetW);
+      const sy = Math.floor((yLogical / Math.max(1, viewH)) * targetH);
       if (commit) {
         setEyedropperActive(false);
       }
-      const px = pickPixelFromCanvas(c, sx, sy);
+      const px = cached
+        ? pickPixelFromRgbaBuffer(cached.rgba, cached.width, cached.height, sx, sy)
+        : c
+          ? pickPixelFromCanvas(c, sx, sy)
+          : null;
       if (px) {
         setPickedPixel(px);
         if (commit) showToast(`Picked ${px.hex}`);
@@ -1359,62 +2239,69 @@ export const App: React.FC = () => {
     [showToast]
   );
 
-  const handleApplyClassic = (presetId: string) => {
-    const spec = CLASSIC_KEY_RIG[presetId];
-    if (!spec) return;
-    commitState((s) => ({
-      ...s,
-      lighting: {
-        ...s.lighting,
-        active_preset_id: presetId,
-        lights: s.lighting.lights.map((l, i) =>
-          i === 0
-            ? { ...l, ...spec, color_mode: "kelvin", tint_rgb: [1, 1, 1] }
-            : l
-        ),
-      },
-    }));
-  };
-
-  const handleUpdateLight = (lightId: string, patch: Partial<LightEntry>) => {
-    commitState((s) => updateLightById(s, lightId, patch));
-  };
-
-  const handleRemoveLight = (lightId: string) => {
-    commitState((s) => {
-      if (s.lighting.lights.length <= 1) return s;
-      return {
+  const handleApplyClassic = useCallback(
+    (presetId: string) => {
+      const spec = CLASSIC_KEY_RIG[presetId];
+      if (!spec) return;
+      commitState((s) => ({
         ...s,
         lighting: {
           ...s.lighting,
-          lights: s.lighting.lights.filter((l) => l.id !== lightId),
+          active_preset_id: presetId,
+          lights: s.lighting.lights.map((l, i) =>
+            i === 0
+              ? { ...l, ...spec, color_mode: "kelvin", tint_rgb: [1, 1, 1] }
+              : l
+          ),
         },
-      };
-    });
-  };
+      }));
+    },
+    [commitState]
+  );
 
-  const handleSelectMaterial = (preset: MaterialPreset) => {
-    const defaults = MATERIAL_DEFAULTS[preset];
-    commitState((s) => ({
-      ...s,
-      material: { ...s.material, preset, ...defaults },
-    }));
-  };
+  const handleUpdateLight = useCallback(
+    (lightId: string, patch: Partial<LightEntry>) => {
+      commitState((s) => updateLightById(s, lightId, patch));
+    },
+    [commitState]
+  );
 
-  const handleSelectAsset = (assetId: string) => {
-    commitState((s) => ({
-      ...s,
-      asset: { ...s.asset, asset_id: assetId },
-    }));
-    if (isTauriRuntime()) {
-      void selectAssetNative(assetId)
-        .then(() => {
-          dirtyRef.current = true;
-          scheduleRender();
-        })
-        .catch(() => {});
-    }
-  };
+  const handleRemoveLight = useCallback(
+    (lightId: string) => {
+      commitState((s) => {
+        if (s.lighting.lights.length <= 1) return s;
+        return {
+          ...s,
+          lighting: {
+            ...s.lighting,
+            lights: s.lighting.lights.filter((l) => l.id !== lightId),
+          },
+        };
+      });
+    },
+    [commitState]
+  );
+
+  const handleSelectMaterial = useCallback(
+    (preset: MaterialPreset) => {
+      const defaults = MATERIAL_DEFAULTS[preset];
+      commitState((s) => ({
+        ...s,
+        material: { ...s.material, preset, ...defaults },
+      }));
+    },
+    [commitState]
+  );
+
+  const handleSelectAsset = useCallback(
+    (assetId: string) => {
+      commitState((s) => ({
+        ...s,
+        asset: { ...s.asset, asset_id: assetId },
+      }));
+    },
+    [commitState]
+  );
 
   const handleImportMeshFile = (file: File) => {
     const curSettings = settingsRef.current;
@@ -1514,7 +2401,11 @@ export const App: React.FC = () => {
         commitState((s) =>
           normalizeLegacyState({
             ...s,
-            asset: { ...s.asset, asset_id: p.asset_id },
+            asset: {
+              ...s.asset,
+              asset_id: p.asset_id,
+              hand_pose: p.hand_pose ?? s.asset.hand_pose,
+            },
             lighting: p.lighting,
             material: p.material,
             camera: p.camera ?? s.camera,
@@ -1558,7 +2449,11 @@ export const App: React.FC = () => {
         for (const p of imported) {
           const tempState: HeliodonState = normalizeLegacyState({
             ...stateRef.current,
-            asset: { ...stateRef.current.asset, asset_id: p.asset_id },
+            asset: {
+              ...stateRef.current.asset,
+              asset_id: p.asset_id,
+              hand_pose: p.hand_pose ?? stateRef.current.asset.hand_pose,
+            },
             lighting: p.lighting,
             material: p.material,
             camera: p.camera ?? stateRef.current.camera,
@@ -1575,54 +2470,124 @@ export const App: React.FC = () => {
       });
   };
 
-  const handleUpdateSettings = (patch: Partial<AppSettings>) => {
-    const next = { ...settingsRef.current, ...patch };
-    settingsRef.current = next;
-    setSettings(next);
-    void saveAppSettings(next);
+  const handleUpdateSettings = useCallback(
+    (patch: Partial<AppSettings>) => {
+      const next = { ...settingsRef.current, ...patch };
+      settingsRef.current = next;
+      setSettings(next);
+      scheduleSaveSettings(next);
 
-    if (patch.theme !== undefined || patch.gizmosAlwaysVisible !== undefined || patch.liveSyncEnabled !== undefined) {
+      if (patch.theme !== undefined || patch.gizmosAlwaysVisible !== undefined || patch.liveSyncEnabled !== undefined) {
+        commitState(
+          (s) => ({
+            ...s,
+            ui: {
+              ...s.ui,
+              theme: patch.theme ?? s.ui.theme,
+              gizmos_auto_hide:
+                patch.gizmosAlwaysVisible !== undefined
+                  ? !patch.gizmosAlwaysVisible
+                  : s.ui.gizmos_auto_hide,
+            },
+            sync_meta: {
+              ...s.sync_meta,
+              live_sync_enabled:
+                patch.liveSyncEnabled !== undefined
+                  ? patch.liveSyncEnabled
+                  : s.sync_meta.live_sync_enabled,
+            },
+          }),
+          false
+        );
+      }
+      if (patch.qualityPreset !== undefined && next.qualityPreset !== "high_performance") {
+        if (settleTimerRef.current !== null) {
+          window.clearTimeout(settleTimerRef.current);
+          settleTimerRef.current = null;
+        }
+        interactiveScaleRef.current = 1.0;
+      }
+      if ((patch.qualityPreset !== undefined || patch.lowMemoryMode !== undefined) && isTauriRuntime()) {
+        const shadowMapSize = next.qualityPreset === "high_performance" ? 1024 : 2048;
+        void setRenderQuality(!next.lowMemoryMode, shadowMapSize)
+          .then(() => {
+            dirtyRef.current = true;
+            scheduleRender();
+          })
+          .catch(() => {});
+      }
+      if (patch.qualityPreset !== undefined || patch.renderResolutionCap !== undefined) {
+        dirtyRef.current = true;
+        scheduleRender();
+      }
+      if (patch.compactOpacity !== undefined) {
+        setWindowOpacity(patch.compactOpacity);
+        if (compactModeRef.current) {
+          void setNativeWindowOpacity(patch.compactOpacity).catch(() => {});
+        }
+      }
+    },
+    [commitState, scheduleRender, scheduleSaveSettings]
+  );
+
+  const handleOrbitCamera = useCallback(
+    (dxPx: number, dyPx: number) =>
+      commitState(
+        (s) => {
+          const { deltaYawDeg, deltaPitchDeg } = computeCameraOrbitDeltaDeg(
+            dxPx,
+            dyPx,
+            s.camera.flip_h,
+            settingsRef.current.invertOrbitX
+          );
+          return {
+            ...s,
+            camera: {
+              ...s.camera,
+              yaw_deg: s.camera.yaw_deg + deltaYawDeg,
+              pitch_deg: Math.max(-85, Math.min(85, s.camera.pitch_deg + deltaPitchDeg)),
+            },
+          };
+        },
+        false
+      ),
+    [commitState]
+  );
+
+  const handlePanCamera = useCallback(
+    (dx: number, dy: number) =>
       commitState(
         (s) => ({
           ...s,
-          ui: {
-            ...s.ui,
-            theme: patch.theme ?? s.ui.theme,
-            gizmos_auto_hide:
-              patch.gizmosAlwaysVisible !== undefined
-                ? !patch.gizmosAlwaysVisible
-                : s.ui.gizmos_auto_hide,
-          },
-          sync_meta: {
-            ...s.sync_meta,
-            live_sync_enabled:
-              patch.liveSyncEnabled !== undefined
-                ? patch.liveSyncEnabled
-                : s.sync_meta.live_sync_enabled,
+          camera: {
+            ...s.camera,
+            target: [
+              Math.max(-2, Math.min(2, s.camera.target[0] + dx)),
+              Math.max(-2, Math.min(2, s.camera.target[1] + dy)),
+              s.camera.target[2],
+            ],
           },
         }),
         false
-      );
-    }
-    if (patch.lowMemoryMode !== undefined && isTauriRuntime()) {
-      void setRenderQuality(!patch.lowMemoryMode)
-        .then(() => {
-          dirtyRef.current = true;
-          scheduleRender();
-        })
-        .catch(() => {});
-    }
-    if (patch.renderResolutionCap !== undefined) {
-      dirtyRef.current = true;
-      scheduleRender();
-    }
-    if (patch.compactOpacity !== undefined) {
-      setWindowOpacity(patch.compactOpacity);
-      if (compactModeRef.current) {
-        void setNativeWindowOpacity(patch.compactOpacity).catch(() => {});
-      }
-    }
-  };
+      ),
+    [commitState]
+  );
+
+  const handleDismissOnboarding = useCallback(() => {
+    handleUpdateSettings({ onboardingDismissed: true });
+  }, [handleUpdateSettings]);
+
+  const handleWindowOpacityChange = useCallback(
+    (op: number) => {
+      setWindowOpacity(op);
+      const next = { ...settingsRef.current, compactOpacity: op };
+      settingsRef.current = next;
+      setSettings(next);
+      scheduleSaveSettings(next);
+      void setNativeWindowOpacity(op).catch(() => {});
+    },
+    [scheduleSaveSettings]
+  );
 
   const handleUpdateShortcut = (action: ShortcutAction, binding: string) => {
     const next: AppSettings = {
@@ -1666,55 +2631,29 @@ export const App: React.FC = () => {
         pickedPixel={pickedPixel}
         canUndo={undoCounts.undo > 0}
         canRedo={undoCounts.redo > 0}
+        abActive={abActive}
+        abHasSnapshot={abHasSnapshot}
+        onboardingDismissed={Boolean(settings.onboardingDismissed)}
+        shortcuts={settings.shortcuts}
         hoverInfo={hoverInfo}
+        fingerDragVisual={fingerDragVisual}
         onViewportPointerEnter={handleViewportEnter}
         onViewportPointerLeave={handleViewportLeave}
         onViewportPointerMove={handleViewportPointerMove}
         onViewportPointerDown={handleViewportPointerDown}
         onViewportPointerUp={handleViewportPointerUp}
+        onFingerDragMove={handleFingerDragMove}
         onViewportWheel={handleViewportWheel}
-        onOrbitCamera={(dxPx, dyPx) =>
-          commitState(
-            (s) => {
-              const { deltaYawDeg, deltaPitchDeg } = computeCameraOrbitDeltaDeg(
-                dxPx,
-                dyPx,
-                s.camera.flip_h,
-                settingsRef.current.invertOrbitX
-              );
-              return {
-                ...s,
-                camera: {
-                  ...s.camera,
-                  yaw_deg: s.camera.yaw_deg + deltaYawDeg,
-                  pitch_deg: Math.max(-85, Math.min(85, s.camera.pitch_deg + deltaPitchDeg)),
-                },
-              };
-            },
-            false
-          )
-        }
-        onPanCamera={(dx, dy) =>
-          commitState(
-            (s) => ({
-              ...s,
-              camera: {
-                ...s.camera,
-                target: [
-                  Math.max(-2, Math.min(2, s.camera.target[0] + dx)),
-                  Math.max(-2, Math.min(2, s.camera.target[1] + dy)),
-                  s.camera.target[2],
-                ],
-              },
-            }),
-            false
-          )
-        }
+        onOrbitCamera={handleOrbitCamera}
+        onPanCamera={handlePanCamera}
+        onSliderDragStart={handleSliderDragStart}
+        onSliderDragEnd={handleSliderDragEnd}
         onSelectLight={setSelectedLightId}
         onUpdateLight={handleUpdateLight}
         onApplyClassic={handleApplyClassic}
         onToggleLightSolo={handleToggleLightSolo}
         onToggleLightMute={handleToggleLightMute}
+        onClearSoloMute={handleClearSoloMute}
         onSetLightKind={handleSetLightKind}
         onPickPixelAt={(x, y, w, h) => handlePickPixelAt(x, y, w, h, false)}
         onCommitPickedPixel={(x, y, w, h) => handlePickPixelAt(x, y, w, h, true)}
@@ -1807,6 +2746,8 @@ export const App: React.FC = () => {
         onUndo={handleUndo}
         onRedo={handleRedo}
         onCameraSlotClick={handleCameraSlot}
+        onApplyCameraAngle={handleApplyCameraAngle}
+        onToggleAbCompare={handleToggleAbCompare}
         onCycleFocalLength={() =>
           commitState((s) => {
             const idx = FOCAL_CYCLE.indexOf(s.camera.focal_length_mm);
@@ -1818,15 +2759,10 @@ export const App: React.FC = () => {
           commitState((s) => ({ ...s, camera: { ...s.camera, projection } }))
         }
         onResetCamera={handleResetCamera}
+        onDismissOnboarding={handleDismissOnboarding}
         onTogglePin={handleTogglePin}
         onToggleCompact={handleToggleCompact}
-        onWindowOpacityChange={(op) => {
-          setWindowOpacity(op);
-          const next = { ...settingsRef.current, compactOpacity: op };
-          setSettings(next);
-          void saveAppSettings(next);
-          void setNativeWindowOpacity(op).catch(() => {});
-        }}
+        onWindowOpacityChange={handleWindowOpacityChange}
         onStartWindowDrag={() => {
           void startWindowDrag().catch(() => {});
         }}
@@ -1848,11 +2784,23 @@ export const App: React.FC = () => {
           importingMesh={importingMesh}
           lastMeshReport={lastMeshReport}
           customHdriName={customHdriName}
+          selectedHandPart={selectedHandPart}
+          handRigSubTab={handRigSubTab}
           onTabChange={setActiveTab}
+          onHandRigSubTabChange={setHandRigSubTab}
+          onSelectHandPart={setSelectedHandPart}
+          onSetHandParam={handleSetHandParam}
+          onApplyHandPreset={handleApplyHandPreset}
+          onResetHandPose={handleResetHandPose}
+          onHandGestureStart={beginPoseGesture}
+          onHandGestureEnd={endPoseGesture}
           onSelectLight={setSelectedLightId}
           onApplyClassic={handleApplyClassic}
           onUpdateLight={handleUpdateLight}
+          onToggleLightSolo={handleToggleLightSolo}
           onRemoveLight={handleRemoveLight}
+          onSliderDragStart={handleSliderDragStart}
+          onSliderDragEnd={handleSliderDragEnd}
           onSelectMaterial={handleSelectMaterial}
           onUpdateState={commitState}
           onSelectAsset={handleSelectAsset}

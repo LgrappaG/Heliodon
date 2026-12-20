@@ -10,10 +10,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::procedural::generate_procedural;
+use crate::hand_rig::HandPoseState;
 use crate::state::{
-    CameraState, HeliodonState, LightingState, MaterialState, SourceApp, StateError,
-    ValueStudyState,
+    is_valid_logical_asset_id, CameraState, HeliodonState, LightingState, MaterialState, SourceApp,
+    StateError, ValueStudyState,
 };
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -104,6 +104,8 @@ pub struct PresetFile {
     pub camera: Option<CameraState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value_study: Option<ValueStudyState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hand_pose: Option<HandPoseState>,
 }
 
 impl PresetFile {
@@ -136,6 +138,11 @@ impl PresetFile {
             material: state.material.clone(),
             camera: Some(state.camera.clone()),
             value_study: Some(state.value_study.clone()),
+            hand_pose: if state.asset.asset_id == "hand_right" {
+                Some(state.asset.hand_pose.clone())
+            } else {
+                None
+            },
         };
         preset.validate()?;
         Ok(preset)
@@ -164,18 +171,24 @@ impl PresetFile {
             return Err(StorageError::Validation("asset_id cannot be empty".into()));
         }
 
-        // Leverage HeliodonState validator for lighting, material, camera, and value_study sub-objects.
-        let mut probe = HeliodonState::default();
-        probe.asset.asset_id = self.asset_id.clone();
-        probe.lighting = self.lighting.clone();
-        probe.material = self.material.clone();
+        if !is_valid_logical_asset_id(&self.asset_id) {
+            return Err(StorageError::Validation(format!(
+                "preset asset_id must match [A-Za-z0-9_-]{{1,128}}, got '{}'",
+                self.asset_id
+            )));
+        }
+
+        self.lighting.validate()?;
+        self.material.validate()?;
         if let Some(ref cam) = self.camera {
-            probe.camera = cam.clone();
+            cam.validate()?;
         }
         if let Some(ref vs) = self.value_study {
-            probe.value_study = vs.clone();
+            vs.validate()?;
         }
-        probe.validate()?;
+        if let Some(ref hp) = self.hand_pose {
+            hp.validate()?;
+        }
         Ok(())
     }
 }
@@ -255,8 +268,23 @@ pub fn resolve_asset_id_with_fallback(
     asset_id: &str,
     available_user_assets: &[String],
 ) -> String {
-    if generate_procedural(asset_id).is_some()
-        || available_user_assets.iter().any(|id| id == asset_id)
+    if matches!(
+        asset_id,
+        "proc_sphere"
+            | "proc_planar_head"
+            | "proc_bust_proxy"
+            | "proc_cylinder"
+            | "proc_box"
+            | "proc_cone"
+            | "proc_torus"
+            | "proc_cluster"
+            | "hand_right"
+            | "model1"
+            | "model2"
+            | "model3"
+            | "model4"
+            | "model5"
+    ) || available_user_assets.iter().any(|id| id == asset_id)
     {
         return asset_id.to_string();
     }
@@ -453,6 +481,9 @@ pub fn apply_preset_to_state(
     if let Some(ref vs) = preset.value_study {
         state.value_study = vs.clone();
     }
+    if let Some(ref hp) = preset.hand_pose {
+        state.asset.hand_pose = hp.clone();
+    }
     Ok(())
 }
 
@@ -463,6 +494,7 @@ pub struct SessionSync {
     current_app: SourceApp,
     last_seen_revision: u64,
     last_seen_session_id: Option<String>,
+    last_seen_meta: Option<(Option<SystemTime>, u64)>,
 }
 
 impl SessionSync {
@@ -472,6 +504,7 @@ impl SessionSync {
             current_app,
             last_seen_revision: 0,
             last_seen_session_id: None,
+            last_seen_meta: None,
         }
     }
 
@@ -495,6 +528,9 @@ impl SessionSync {
         state.sync_meta.source_app = self.current_app;
         let json = state.to_json_string()?;
         write_atomic_json(&self.session_path, &json)?;
+        if let Ok(m) = fs::metadata(&self.session_path) {
+            self.last_seen_meta = Some((m.modified().ok(), m.len()));
+        }
         self.last_seen_revision = next_rev;
         self.last_seen_session_id = Some(state.sync_meta.session_id.clone());
         Ok(())
@@ -504,7 +540,17 @@ impl SessionSync {
     /// and either `revision` increased or the peer restarted with a new `session_id`
     /// (eliminating PC <-> Krita feedback loops while tolerating peer restarts).
     pub fn poll_if_newer(&mut self) -> Result<Option<HeliodonState>, StorageError> {
-        if !self.session_path.exists() {
+        let meta = match fs::metadata(&self.session_path) {
+            Ok(m) => (m.modified().ok(), m.len()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(StorageError::Io(e)),
+        };
+        if self.last_seen_meta.as_ref() == Some(&meta)
+            && meta
+                .0
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|d| d >= Duration::from_millis(50))
+        {
             return Ok(None);
         }
         let text = match fs::read_to_string(&self.session_path) {
@@ -512,6 +558,7 @@ impl SessionSync {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(StorageError::Io(e)),
         };
+        self.last_seen_meta = Some(meta);
         let state = HeliodonState::from_json_str(&text)?;
         if state.sync_meta.source_app == self.current_app {
             return Ok(None);

@@ -14,14 +14,15 @@ use wgpu::{
     ColorWrites, CommandEncoder, CommandEncoderDescriptor, CompareFunction, DepthBiasState,
     DepthStencilState, Device, DeviceDescriptor, Extent3d, Face, FilterMode, FragmentState,
     FrontFace, Instance, InstanceDescriptor, Limits, LoadOp, MipmapFilterMode, MultisampleState,
-    Operations, Origin3d, PipelineCompilationOptions, PipelineLayoutDescriptor, PolygonMode,
-    PowerPreference, PrimitiveState, PrimitiveTopology, Queue, RenderPassColorAttachment,
-    RenderPassDepthStencilAttachment, RenderPassDescriptor, RenderPipeline,
-    RenderPipelineDescriptor, RequestAdapterOptions, Sampler, SamplerBindingType, SamplerDescriptor,
-    ShaderModuleDescriptor, ShaderSource, ShaderStages, StencilState, StoreOp,
-    TexelCopyBufferLayout, TexelCopyTextureInfo, Texture, TextureAspect, TextureDescriptor,
-    TextureDimension, TextureFormat, TextureFormatFeatureFlags, TextureSampleType,
-    TextureUsages, TextureView, TextureViewDescriptor, TextureViewDimension, VertexState,
+    Operations, Origin3d, PipelineCompilationOptions, PipelineLayout, PipelineLayoutDescriptor,
+    PolygonMode, PowerPreference, PrimitiveState, PrimitiveTopology, Queue,
+    RenderPassColorAttachment, RenderPassDepthStencilAttachment, RenderPassDescriptor,
+    RenderPipeline, RenderPipelineDescriptor, RequestAdapterOptions, Sampler, SamplerBindingType,
+    SamplerDescriptor, ShaderModule, ShaderModuleDescriptor, ShaderSource, ShaderStages,
+    StencilState, StoreOp, TexelCopyBufferLayout, TexelCopyTextureInfo, Texture, TextureAspect,
+    TextureDescriptor, TextureDimension, TextureFormat, TextureFormatFeatureFlags,
+    TextureSampleType, TextureUsages, TextureView, TextureViewDescriptor, TextureViewDimension,
+    VertexState,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use wgpu::TexelCopyBufferInfo;
@@ -29,16 +30,16 @@ use wgpu::TexelCopyBufferInfo;
 use crate::capability::{probe_adapter_tier, SurfaceTargetProfile, TierConfig};
 use crate::color::{linear_srgb_to_oklab_l, srgb_to_linear};
 use crate::hdri::{
-    build_prefiltered_ibl, generate_procedural_hdri, pack_hdr_rgba16f, pack_hdr_rgba8_tier2,
+    build_prefiltered_ibl, cached_procedural_ibl, pack_hdr_rgba16f, pack_hdr_rgba8_tier2,
     PrefilteredIbl,
 };
 use crate::mesh::{FormMesh, FormVertex};
 use crate::procedural::{generate_ground_plane, generate_procedural, generate_shadow_blocker};
-use crate::sss_lut::{generate_penner_sss_lut, SSS_LUT_HEIGHT, SSS_LUT_WIDTH};
+use crate::sss_lut::{cached_penner_sss_lut, SSS_LUT_HEIGHT, SSS_LUT_WIDTH};
 use crate::state::{HdriSource, HeliodonState, StateController};
 use crate::uniforms::{
     CameraUniforms, GizmoUniforms, LightRigUniforms, MaterialUniforms, PostProcessUniforms,
-    SkinningUniforms, MATERIAL_FLAG_GROUND_PLANE, MATERIAL_PRESET_MATTE_CLAY,
+    SkinningUniforms, MATERIAL_FLAG_GROUND_PLANE, MATERIAL_PRESET_MATTE_CLAY, SKIN_FLAG_MIRROR_X,
 };
 
 const SHADOW_WGSL: &str = include_str!("../shaders/shadow.wgsl");
@@ -116,6 +117,8 @@ pub fn encode_rgba8_png(width: u32, height: u32, rgba8: &[u8]) -> Result<Vec<u8>
         let mut encoder = png::Encoder::new(&mut out, width, height);
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_compression(png::Compression::Fast);
+        encoder.set_filter(png::Filter::Sub);
         let mut writer = encoder
             .write_header()
             .map_err(|e| RenderError::PngEncode(e.to_string()))?;
@@ -208,6 +211,61 @@ impl core::fmt::Display for RenderError {
 impl std::error::Error for RenderError {}
 
 /// Unpacks `wgpu`'s 256-byte `COPY_BYTES_PER_ROW_ALIGNMENT`-padded readback buffer into
+/// `out` starting at `prefix_bytes` (preserving space for a binary header without a second copy).
+pub fn unpack_padded_rgba8_into(
+    padded: &[u8],
+    width: u32,
+    height: u32,
+    padded_bytes_per_row: u32,
+    prefix_bytes: usize,
+    out: &mut Vec<u8>,
+) -> bool {
+    let Some(row_bytes) = (width as usize).checked_mul(4) else {
+        out.clear();
+        return false;
+    };
+    let stride = padded_bytes_per_row as usize;
+    if row_bytes == 0 || height == 0 || stride < row_bytes {
+        out.clear();
+        return false;
+    }
+    let Some(last_row_off) = (height as usize - 1).checked_mul(stride) else {
+        out.clear();
+        return false;
+    };
+    let Some(min_padded_len) = last_row_off.checked_add(row_bytes) else {
+        out.clear();
+        return false;
+    };
+    if padded.len() < min_padded_len {
+        out.clear();
+        return false;
+    }
+    let Some(total_tight) = row_bytes.checked_mul(height as usize) else {
+        out.clear();
+        return false;
+    };
+    let Some(total_cap) = prefix_bytes.checked_add(total_tight) else {
+        out.clear();
+        return false;
+    };
+    out.clear();
+    out.resize(prefix_bytes, 0);
+    out.reserve(total_tight);
+    if stride == row_bytes {
+        out.extend_from_slice(&padded[..total_tight]);
+    } else {
+        for y in 0..(height as usize) {
+            let start = y * stride;
+            let end = start + row_bytes;
+            out.extend_from_slice(&padded[start..end]);
+        }
+    }
+    debug_assert_eq!(out.len(), total_cap);
+    true
+}
+
+/// Unpacks `wgpu`'s 256-byte `COPY_BYTES_PER_ROW_ALIGNMENT`-padded readback buffer into
 /// tightly packed `width * height * 4` RGBA8 bytes.
 pub fn unpack_padded_rgba8(
     padded: &[u8],
@@ -215,31 +273,8 @@ pub fn unpack_padded_rgba8(
     height: u32,
     padded_bytes_per_row: u32,
 ) -> Vec<u8> {
-    let Some(row_bytes) = (width as usize).checked_mul(4) else {
-        return Vec::new();
-    };
-    let stride = padded_bytes_per_row as usize;
-    if row_bytes == 0 || height == 0 || stride < row_bytes {
-        return Vec::new();
-    }
-    let Some(last_row_off) = (height as usize - 1).checked_mul(stride) else {
-        return Vec::new();
-    };
-    let Some(min_padded_len) = last_row_off.checked_add(row_bytes) else {
-        return Vec::new();
-    };
-    if padded.len() < min_padded_len {
-        return Vec::new();
-    }
-    let Some(total_tight) = row_bytes.checked_mul(height as usize) else {
-        return Vec::new();
-    };
-    let mut tight = Vec::with_capacity(total_tight);
-    for y in 0..(height as usize) {
-        let start = y * stride;
-        let end = start + row_bytes;
-        tight.extend_from_slice(&padded[start..end]);
-    }
+    let mut tight = Vec::new();
+    unpack_padded_rgba8_into(padded, width, height, padded_bytes_per_row, 0, &mut tight);
     tight
 }
 
@@ -269,15 +304,42 @@ struct RenderTargets {
     gizmo_msaa_view: Option<TextureView>,
     depth_view: TextureView,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    resolve_tex: Texture,
-    resolve_view: TextureView,
+    resolve_tex: Option<(Texture, TextureView)>,
     post_bg: BindGroup,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct ShadowPassKey {
+    mesh_generation: u64,
+    ground_plane_enabled: bool,
+    key_casts_shadow: bool,
+    key_light_view_proj: [u8; 64],
+    skinning: [u8; 2064],
+    blocker_enabled: bool,
+    blocker_key: Option<(i32, i32, i32)>,
+    shadow_map_size: u32,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct ForwardPassKey {
+    mesh_generation: u64,
+    ground_plane_enabled: bool,
+    shadow_pass_version: u64,
+    hdri_source_key: (bool, usize, u64),
+    cam_bytes: [u8; 256],
+    rig_bytes: [u8; 448],
+    mat_bytes: [u8; 64],
+    skin_bytes: [u8; 2064],
+    width: u32,
+    height: u32,
+    msaa_samples: u32,
 }
 
 struct MeshBuffers {
     asset_id: String,
     vertex_buf: Buffer,
     index_buf: Buffer,
+    vertex_count: usize,
     index_count: u32,
 }
 
@@ -286,6 +348,7 @@ pub struct FormCoreEngine {
     queue: Queue,
     tier: TierConfig,
     msaa_samples: u32,
+    max_msaa_samples: u32,
     resolve_format: TextureFormat,
 
     camera_buf: Buffer,
@@ -305,6 +368,7 @@ pub struct FormCoreEngine {
     ground_scene_bg: BindGroup,
     lighting_tex_bgl: BindGroupLayout,
     lighting_bgls: [Option<BindGroup>; 4],
+    custom_hdri_views: Option<(TextureView, TextureView)>,
     custom_hdri_bg: Option<BindGroup>,
 
     gizmo_front_bg: BindGroup,
@@ -317,18 +381,35 @@ pub struct FormCoreEngine {
     linear_sampler: Sampler,
     hdri_sampler: Sampler,
 
+    forward_mod: ShaderModule,
+    gizmo_mod: ShaderModule,
+    forward_layout: PipelineLayout,
+    gizmo_layout: PipelineLayout,
+
     shadow_pipeline: RenderPipeline,
     forward_pipeline: RenderPipeline,
+    forward_pipeline_cw: RenderPipeline,
     gizmo_pipeline_front: RenderPipeline,
     gizmo_pipeline_back: RenderPipeline,
     resolve_pipeline: RenderPipeline,
 
     cpu_mesh: Arc<FormMesh>,
     mesh: MeshBuffers,
+    mesh_generation: u64,
+    custom_hdri_generation: u64,
+    shadow_pass_version: u64,
     ground_mesh: MeshBuffers,
     blocker_mesh: Option<MeshBuffers>,
     blocker_key: Option<(i32, i32, i32)>,
+    last_cam_u: Option<[u8; 256]>,
+    last_rig_u: Option<[u8; 448]>,
+    last_mat_u: Option<[u8; 64]>,
+    last_post_u: Option<[u8; 80]>,
+    last_skinning: Option<SkinningUniforms>,
+    last_shadow_key: Option<ShadowPassKey>,
+    last_forward_key: Option<Box<ForwardPassKey>>,
     targets: Option<RenderTargets>,
+    snapshot_targets: Option<RenderTargets>,
     #[cfg(not(target_arch = "wasm32"))]
     staging_buf: Option<(Buffer, u64)>,
 }
@@ -372,38 +453,41 @@ impl FormCoreEngine {
             .await
             .map_err(|e| RenderError::DeviceInit(e.to_string()))?;
 
+        let supports_4x_color = |fmt: TextureFormat| -> bool {
+            let flags = adapter.get_texture_format_features(fmt).flags;
+            flags.contains(
+                TextureFormatFeatureFlags::MULTISAMPLE_X4
+                    | TextureFormatFeatureFlags::MULTISAMPLE_RESOLVE,
+            )
+        };
+        let depth_4x = adapter
+            .get_texture_format_features(TextureFormat::Depth32Float)
+            .flags
+            .contains(TextureFormatFeatureFlags::MULTISAMPLE_X4);
+        let max_msaa_samples = if depth_4x
+            && supports_4x_color(tier.hdr_format)
+            && supports_4x_color(TextureFormat::R8Unorm)
+            && supports_4x_color(TextureFormat::Rgba8Unorm)
+        {
+            4
+        } else {
+            1
+        };
         let msaa_samples = if config.msaa_enabled == Some(false) {
             1
         } else {
-            let supports_4x_color = |fmt: TextureFormat| -> bool {
-                let flags = adapter.get_texture_format_features(fmt).flags;
-                flags.contains(
-                    TextureFormatFeatureFlags::MULTISAMPLE_X4
-                        | TextureFormatFeatureFlags::MULTISAMPLE_RESOLVE,
-                )
-            };
-            let depth_4x = adapter
-                .get_texture_format_features(TextureFormat::Depth32Float)
-                .flags
-                .contains(TextureFormatFeatureFlags::MULTISAMPLE_X4);
-            if depth_4x
-                && supports_4x_color(tier.hdr_format)
-                && supports_4x_color(TextureFormat::R8Unorm)
-                && supports_4x_color(TextureFormat::Rgba8Unorm)
-            {
-                4
-            } else {
-                1
-            }
+            max_msaa_samples
         };
 
-        Self::from_device_with_msaa(
+        let mut engine = Self::from_device_with_msaa(
             device,
             queue,
             tier,
             TextureFormat::Rgba8Unorm,
             msaa_samples,
-        )
+        )?;
+        engine.max_msaa_samples = max_msaa_samples;
+        Ok(engine)
     }
 
     /// Creates a `FormCoreEngine` targeting a pre-existing `wgpu::Device`/`Queue` and swapchain format
@@ -792,7 +876,7 @@ impl FormCoreEngine {
         let shadow_view = shadow_tex.create_view(&TextureViewDescriptor::default());
 
         // Upload Penner 2D Skin SSS LUT
-        let sss_lut_bytes = generate_penner_sss_lut();
+        let sss_lut_bytes = cached_penner_sss_lut();
         let sss_lut_tex = device.create_texture(&TextureDescriptor {
             label: Some("penner-sss-lut"),
             size: Extent3d {
@@ -815,7 +899,7 @@ impl FormCoreEngine {
                 origin: Origin3d::ZERO,
                 aspect: TextureAspect::All,
             },
-            &sss_lut_bytes,
+            sss_lut_bytes,
             TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(SSS_LUT_WIDTH * 4),
@@ -901,52 +985,56 @@ impl FormCoreEngine {
             bind_group_layouts: &[Some(&scene_bgl), Some(&lighting_tex_bgl)],
             immediate_size: 0,
         });
-        let forward_pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
-            label: Some("forward-pbr-pipeline"),
-            layout: Some(&forward_layout),
-            vertex: VertexState {
-                module: &forward_mod,
-                entry_point: Some("vs_main"),
-                compilation_options: PipelineCompilationOptions::default(),
-                buffers: &[Some(FormVertex::desc())],
-            },
-            primitive: PrimitiveState {
-                topology: PrimitiveTopology::TriangleList,
-                strip_index_format: None,
-                front_face: FrontFace::Ccw,
-                cull_mode: Some(Face::Back),
-                unclipped_depth: false,
-                polygon_mode: PolygonMode::Fill,
-                conservative: false,
-            },
-            depth_stencil: Some(DepthStencilState {
-                format: TextureFormat::Depth32Float,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(CompareFunction::LessEqual),
-                stencil: StencilState::default(),
-                bias: DepthBiasState::default(),
-            }),
-            multisample: scene_msaa,
-            fragment: Some(FragmentState {
-                module: &forward_mod,
-                entry_point: Some("fs_main"),
-                compilation_options: PipelineCompilationOptions::default(),
-                targets: &[
-                    Some(ColorTargetState {
-                        format: tier.hdr_format,
-                        blend: None,
-                        write_mask: ColorWrites::ALL,
-                    }),
-                    Some(ColorTargetState {
-                        format: TextureFormat::R8Unorm,
-                        blend: None,
-                        write_mask: ColorWrites::RED,
-                    }),
-                ],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
+        let make_forward_pipeline = |label: &str, front_face: FrontFace| -> RenderPipeline {
+            device.create_render_pipeline(&RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&forward_layout),
+                vertex: VertexState {
+                    module: &forward_mod,
+                    entry_point: Some("vs_main"),
+                    compilation_options: PipelineCompilationOptions::default(),
+                    buffers: &[Some(FormVertex::desc())],
+                },
+                primitive: PrimitiveState {
+                    topology: PrimitiveTopology::TriangleList,
+                    strip_index_format: None,
+                    front_face,
+                    cull_mode: Some(Face::Back),
+                    unclipped_depth: false,
+                    polygon_mode: PolygonMode::Fill,
+                    conservative: false,
+                },
+                depth_stencil: Some(DepthStencilState {
+                    format: TextureFormat::Depth32Float,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(CompareFunction::LessEqual),
+                    stencil: StencilState::default(),
+                    bias: DepthBiasState::default(),
+                }),
+                multisample: scene_msaa,
+                fragment: Some(FragmentState {
+                    module: &forward_mod,
+                    entry_point: Some("fs_main"),
+                    compilation_options: PipelineCompilationOptions::default(),
+                    targets: &[
+                        Some(ColorTargetState {
+                            format: tier.hdr_format,
+                            blend: None,
+                            write_mask: ColorWrites::ALL,
+                        }),
+                        Some(ColorTargetState {
+                            format: TextureFormat::R8Unorm,
+                            blend: None,
+                            write_mask: ColorWrites::RED,
+                        }),
+                    ],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let forward_pipeline = make_forward_pipeline("forward-pbr-pipeline", FrontFace::Ccw);
+        let forward_pipeline_cw = make_forward_pipeline("forward-pbr-pipeline-cw", FrontFace::Cw);
 
         let resolve_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
             label: Some("resolve-pipeline-layout"),
@@ -1047,6 +1135,7 @@ impl FormCoreEngine {
             queue,
             tier,
             msaa_samples,
+            max_msaa_samples: msaa_samples,
             resolve_format,
             camera_buf,
             light_rig_buf,
@@ -1061,6 +1150,7 @@ impl FormCoreEngine {
             ground_scene_bg,
             lighting_tex_bgl,
             lighting_bgls,
+            custom_hdri_views: None,
             custom_hdri_bg: None,
             gizmo_front_bg,
             gizmo_back_bg,
@@ -1070,17 +1160,33 @@ impl FormCoreEngine {
             post_bgl,
             linear_sampler,
             hdri_sampler,
+            forward_mod,
+            gizmo_mod,
+            forward_layout,
+            gizmo_layout,
             shadow_pipeline,
             forward_pipeline,
+            forward_pipeline_cw,
             gizmo_pipeline_front,
             gizmo_pipeline_back,
             resolve_pipeline,
             cpu_mesh: Arc::new(default_mesh),
             mesh,
+            mesh_generation: 1,
+            custom_hdri_generation: 0,
+            shadow_pass_version: 0,
             ground_mesh,
             blocker_mesh: None,
             blocker_key: None,
+            last_cam_u: None,
+            last_rig_u: None,
+            last_mat_u: None,
+            last_post_u: None,
+            last_skinning: None,
+            last_shadow_key: None,
+            last_forward_key: None,
             targets: None,
+            snapshot_targets: None,
             #[cfg(not(target_arch = "wasm32"))]
             staging_buf: None,
         })
@@ -1092,8 +1198,7 @@ impl FormCoreEngine {
             return;
         }
         let (ibl_w, ibl_h) = self.tier.ibl_resolution;
-        let pixels = generate_procedural_hdri(slot as u32, ibl_w, ibl_h);
-        let ibl = build_prefiltered_ibl(ibl_w, ibl_h, &pixels, ibl_w, ibl_h);
+        let ibl = cached_procedural_ibl(slot as u32, ibl_w, ibl_h);
         let (spec_view, irrad_view) = Self::upload_ibl_textures(
             &self.device,
             &self.queue,
@@ -1234,6 +1339,48 @@ impl FormCoreEngine {
         (spec_view, irrad_view)
     }
 
+    fn rebuild_custom_hdri_bg(&mut self) {
+        let Some((ref custom_view, ref irrad_view)) = self.custom_hdri_views else {
+            self.custom_hdri_bg = None;
+            return;
+        };
+        let bg = self.device.create_bind_group(&BindGroupDescriptor {
+            label: Some("custom-lighting-tex-bg"),
+            layout: &self.lighting_tex_bgl,
+            entries: &[
+                BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::TextureView(&self.shadow_view),
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::Sampler(&self.shadow_sampler),
+                },
+                BindGroupEntry {
+                    binding: 2,
+                    resource: BindingResource::TextureView(custom_view),
+                },
+                BindGroupEntry {
+                    binding: 3,
+                    resource: BindingResource::TextureView(&self.sss_lut_view),
+                },
+                BindGroupEntry {
+                    binding: 4,
+                    resource: BindingResource::Sampler(&self.linear_sampler),
+                },
+                BindGroupEntry {
+                    binding: 5,
+                    resource: BindingResource::TextureView(irrad_view),
+                },
+                BindGroupEntry {
+                    binding: 6,
+                    resource: BindingResource::Sampler(&self.hdri_sampler),
+                },
+            ],
+        });
+        self.custom_hdri_bg = Some(bg);
+    }
+
     /// Uploads a parsed equirectangular linear-float HDRI for `HdriSource::Custom`.
     pub fn set_custom_hdri(
         &mut self,
@@ -1260,42 +1407,154 @@ impl FormCoreEngine {
             "custom-hdri",
             &ibl,
         );
-        let bg = self.device.create_bind_group(&BindGroupDescriptor {
-            label: Some("custom-lighting-tex-bg"),
-            layout: &self.lighting_tex_bgl,
-            entries: &[
-                BindGroupEntry {
-                    binding: 0,
-                    resource: BindingResource::TextureView(&self.shadow_view),
-                },
-                BindGroupEntry {
-                    binding: 1,
-                    resource: BindingResource::Sampler(&self.shadow_sampler),
-                },
-                BindGroupEntry {
-                    binding: 2,
-                    resource: BindingResource::TextureView(&custom_view),
-                },
-                BindGroupEntry {
-                    binding: 3,
-                    resource: BindingResource::TextureView(&self.sss_lut_view),
-                },
-                BindGroupEntry {
-                    binding: 4,
-                    resource: BindingResource::Sampler(&self.linear_sampler),
-                },
-                BindGroupEntry {
-                    binding: 5,
-                    resource: BindingResource::TextureView(&irrad_view),
-                },
-                BindGroupEntry {
-                    binding: 6,
-                    resource: BindingResource::Sampler(&self.hdri_sampler),
-                },
-            ],
-        });
-        self.custom_hdri_bg = Some(bg);
+        self.custom_hdri_views = Some((custom_view, irrad_view));
+        self.rebuild_custom_hdri_bg();
+        self.custom_hdri_generation = self.custom_hdri_generation.saturating_add(1);
+        self.last_forward_key = None;
         Ok(())
+    }
+
+    pub fn set_quality_settings(
+        &mut self,
+        msaa_enabled: bool,
+        shadow_map_size_override: Option<u32>,
+    ) {
+        let target_msaa = if msaa_enabled { self.max_msaa_samples } else { 1 };
+        let max_dim = self.max_texture_dimension_2d().max(256);
+        let target_shadow = shadow_map_size_override
+            .map(|s| s.clamp(256, max_dim))
+            .unwrap_or(self.tier.shadow_map_size);
+
+        if target_msaa != self.msaa_samples {
+            self.msaa_samples = target_msaa;
+            let scene_msaa = MultisampleState {
+                count: target_msaa,
+                mask: !0,
+                alpha_to_coverage_enabled: false,
+            };
+            let make_forward = |label: &str, front_face: FrontFace| -> RenderPipeline {
+                self.device.create_render_pipeline(&RenderPipelineDescriptor {
+                    label: Some(label),
+                    layout: Some(&self.forward_layout),
+                    vertex: VertexState {
+                        module: &self.forward_mod,
+                        entry_point: Some("vs_main"),
+                        compilation_options: PipelineCompilationOptions::default(),
+                        buffers: &[Some(FormVertex::desc())],
+                    },
+                    primitive: PrimitiveState {
+                        topology: PrimitiveTopology::TriangleList,
+                        strip_index_format: None,
+                        front_face,
+                        cull_mode: Some(Face::Back),
+                        unclipped_depth: false,
+                        polygon_mode: PolygonMode::Fill,
+                        conservative: false,
+                    },
+                    depth_stencil: Some(DepthStencilState {
+                        format: TextureFormat::Depth32Float,
+                        depth_write_enabled: Some(true),
+                        depth_compare: Some(CompareFunction::LessEqual),
+                        stencil: StencilState::default(),
+                        bias: DepthBiasState::default(),
+                    }),
+                    multisample: scene_msaa,
+                    fragment: Some(FragmentState {
+                        module: &self.forward_mod,
+                        entry_point: Some("fs_main"),
+                        compilation_options: PipelineCompilationOptions::default(),
+                        targets: &[
+                            Some(ColorTargetState {
+                                format: self.tier.hdr_format,
+                                blend: None,
+                                write_mask: ColorWrites::ALL,
+                            }),
+                            Some(ColorTargetState {
+                                format: TextureFormat::R8Unorm,
+                                blend: None,
+                                write_mask: ColorWrites::RED,
+                            }),
+                        ],
+                    }),
+                    multiview_mask: None,
+                    cache: None,
+                })
+            };
+            self.forward_pipeline = make_forward("forward-pbr-pipeline", FrontFace::Ccw);
+            self.forward_pipeline_cw = make_forward("forward-pbr-pipeline-cw", FrontFace::Cw);
+
+            let make_gizmo = |label: &str, compare: CompareFunction| -> RenderPipeline {
+                self.device.create_render_pipeline(&RenderPipelineDescriptor {
+                    label: Some(label),
+                    layout: Some(&self.gizmo_layout),
+                    vertex: VertexState {
+                        module: &self.gizmo_mod,
+                        entry_point: Some("vs_gizmo"),
+                        compilation_options: PipelineCompilationOptions::default(),
+                        buffers: &[],
+                    },
+                    primitive: PrimitiveState {
+                        topology: PrimitiveTopology::TriangleList,
+                        strip_index_format: None,
+                        front_face: FrontFace::Ccw,
+                        cull_mode: None,
+                        unclipped_depth: false,
+                        polygon_mode: PolygonMode::Fill,
+                        conservative: false,
+                    },
+                    depth_stencil: Some(DepthStencilState {
+                        format: TextureFormat::Depth32Float,
+                        depth_write_enabled: Some(false),
+                        depth_compare: Some(compare),
+                        stencil: StencilState::default(),
+                        bias: DepthBiasState::default(),
+                    }),
+                    multisample: scene_msaa,
+                    fragment: Some(FragmentState {
+                        module: &self.gizmo_mod,
+                        entry_point: Some("fs_gizmo"),
+                        compilation_options: PipelineCompilationOptions::default(),
+                        targets: &[Some(ColorTargetState {
+                            format: TextureFormat::Rgba8Unorm,
+                            blend: Some(BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                            write_mask: ColorWrites::ALL,
+                        })],
+                    }),
+                    multiview_mask: None,
+                    cache: None,
+                })
+            };
+            self.gizmo_pipeline_front = make_gizmo("gizmo-front-pipeline", CompareFunction::LessEqual);
+            self.gizmo_pipeline_back = make_gizmo("gizmo-back-pipeline", CompareFunction::Greater);
+
+            self.targets = None;
+            self.snapshot_targets = None;
+            self.last_forward_key = None;
+        }
+
+        if target_shadow != self.tier.shadow_map_size {
+            self.tier.shadow_map_size = target_shadow;
+            let shadow_tex = self.device.create_texture(&TextureDescriptor {
+                label: Some("key-shadow-map"),
+                size: Extent3d {
+                    width: target_shadow,
+                    height: target_shadow,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: TextureDimension::D2,
+                format: TextureFormat::Depth32Float,
+                usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            self.shadow_view = shadow_tex.create_view(&TextureViewDescriptor::default());
+            self.lighting_bgls = [None, None, None, None];
+            self.rebuild_custom_hdri_bg();
+            self.last_shadow_key = None;
+            self.last_forward_key = None;
+        }
     }
 
     pub fn tier(&self) -> &TierConfig {
@@ -1338,6 +1597,7 @@ impl FormCoreEngine {
             asset_id: mesh.asset_id.clone(),
             vertex_buf,
             index_buf,
+            vertex_count: mesh.vertices.len(),
             index_count: mesh.indices.len() as u32,
         })
     }
@@ -1345,18 +1605,29 @@ impl FormCoreEngine {
     pub fn set_mesh(&mut self, mesh: &FormMesh) -> Result<(), RenderError> {
         self.mesh = Self::upload_mesh(&self.device, &self.queue, mesh)?;
         self.cpu_mesh = Arc::new(mesh.clone());
+        self.mesh_generation = self.mesh_generation.saturating_add(1);
+        self.last_shadow_key = None;
+        self.last_forward_key = None;
         Ok(())
     }
 
     pub fn set_mesh_shared(&mut self, mesh: Arc<FormMesh>) -> Result<(), RenderError> {
+        if Arc::ptr_eq(&self.cpu_mesh, &mesh) && self.mesh.asset_id == mesh.asset_id {
+            return Ok(());
+        }
         self.mesh = Self::upload_mesh(&self.device, &self.queue, &mesh)?;
         self.cpu_mesh = mesh;
+        self.mesh_generation = self.mesh_generation.saturating_add(1);
+        self.last_shadow_key = None;
+        self.last_forward_key = None;
         Ok(())
     }
 
     /// Releases transient offscreen render targets and staging buffers while keeping pipelines & mesh resident.
     pub fn release_transient_gpu_memory(&mut self) {
         self.targets = None;
+        self.snapshot_targets = None;
+        self.last_forward_key = None;
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.staging_buf = None;
@@ -1370,12 +1641,12 @@ impl FormCoreEngine {
         self.set_mesh(&mesh)
     }
 
-    fn ensure_targets(&mut self, width: u32, height: u32) {
-        if let Some(ref t) = self.targets {
-            if t.width == width && t.height == height {
-                return;
-            }
-        }
+    fn build_render_targets(
+        &self,
+        width: u32,
+        height: u32,
+        need_resolve_tex: bool,
+    ) -> RenderTargets {
         let size = Extent3d {
             width,
             height,
@@ -1455,18 +1726,23 @@ impl FormCoreEngine {
         });
         let depth_view = depth_tex.create_view(&TextureViewDescriptor::default());
 
-        let resolve_tex = self.device.create_texture(&TextureDescriptor {
-            label: Some("resolve-rgba8"),
-            size,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: TextureDimension::D2,
-            format: self.resolve_format,
-            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
-        });
-        let resolve_view = resolve_tex.create_view(&TextureViewDescriptor::default());
+        let resolve_tex = if need_resolve_tex {
+            let tex = self.device.create_texture(&TextureDescriptor {
+                label: Some("resolve-rgba8"),
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: TextureDimension::D2,
+                format: self.resolve_format,
+                usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            let view = tex.create_view(&TextureViewDescriptor::default());
+            Some((tex, view))
+        } else {
+            None
+        };
 
         let post_bg = self.device.create_bind_group(&BindGroupDescriptor {
             label: Some("post-bg"),
@@ -1495,7 +1771,7 @@ impl FormCoreEngine {
             ],
         });
 
-        self.targets = Some(RenderTargets {
+        RenderTargets {
             width,
             height,
             hdr_view,
@@ -1506,9 +1782,65 @@ impl FormCoreEngine {
             gizmo_msaa_view,
             depth_view,
             resolve_tex,
-            resolve_view,
             post_bg,
-        });
+        }
+    }
+
+    fn ensure_targets_in_slot(
+        &mut self,
+        use_snapshot_targets: bool,
+        width: u32,
+        height: u32,
+        need_resolve_tex: bool,
+    ) -> bool {
+        let existing_matches = {
+            let slot = if use_snapshot_targets {
+                &self.snapshot_targets
+            } else {
+                &self.targets
+            };
+            slot.as_ref()
+                .is_some_and(|t| t.width == width && t.height == height)
+        };
+        if existing_matches {
+            if need_resolve_tex {
+                let slot = if use_snapshot_targets {
+                    &mut self.snapshot_targets
+                } else {
+                    &mut self.targets
+                };
+                if let Some(t) = slot.as_mut() {
+                    if t.resolve_tex.is_none() {
+                        let tex = self.device.create_texture(&TextureDescriptor {
+                            label: Some("resolve-rgba8"),
+                            size: Extent3d {
+                                width,
+                                height,
+                                depth_or_array_layers: 1,
+                            },
+                            mip_level_count: 1,
+                            sample_count: 1,
+                            dimension: TextureDimension::D2,
+                            format: self.resolve_format,
+                            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+                            view_formats: &[],
+                            texture_binding_view_dimension: None,
+                        });
+                        let view = tex.create_view(&TextureViewDescriptor::default());
+                        t.resolve_tex = Some((tex, view));
+                    }
+                }
+            }
+            return false;
+        }
+        let built = self.build_render_targets(width, height, need_resolve_tex);
+        if use_snapshot_targets {
+            self.snapshot_targets = Some(built);
+        } else {
+            self.targets = Some(built);
+            self.last_forward_key = None;
+        }
+        true
     }
 
     /// Renders Stages 1–3 directly into a swapchain/surface `TextureView` (used by WASM WebGPU and Android JNI).
@@ -1553,6 +1885,7 @@ impl FormCoreEngine {
             skin_override,
             gizmos,
             Some(target_view),
+            false,
             width,
             height,
             dpr,
@@ -1570,6 +1903,7 @@ impl FormCoreEngine {
         skin_override: Option<&SkinningUniforms>,
         gizmos: Option<(&GizmoUniforms, &GizmoUniforms)>,
         external_resolve_view: Option<&TextureView>,
+        use_snapshot_targets: bool,
         width: u32,
         height: u32,
         dpr: f32,
@@ -1586,7 +1920,7 @@ impl FormCoreEngine {
             }
         }
 
-        if state.lighting.shadow_blocker.enabled {
+        let blocker_key = if state.lighting.shadow_blocker.enabled {
             let b = &state.lighting.shadow_blocker;
             let key = (
                 (b.azimuth_deg * 10.0).round() as i32,
@@ -1595,34 +1929,83 @@ impl FormCoreEngine {
             );
             if self.blocker_key != Some(key) || self.blocker_mesh.is_none() {
                 let cpu_blocker = generate_shadow_blocker(b.azimuth_deg, b.elevation_deg, b.size);
-                self.blocker_mesh = Some(Self::upload_mesh(&self.device, &self.queue, &cpu_blocker)?);
+                let v_bytes = bytemuck::cast_slice(&cpu_blocker.vertices);
+                let i_bytes = bytemuck::cast_slice(&cpu_blocker.indices);
+                let reused = if let Some(ref existing) = self.blocker_mesh {
+                    if existing.vertex_count == cpu_blocker.vertices.len()
+                        && existing.index_count == cpu_blocker.indices.len() as u32
+                    {
+                        self.queue.write_buffer(&existing.vertex_buf, 0, v_bytes);
+                        self.queue.write_buffer(&existing.index_buf, 0, i_bytes);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if !reused {
+                    self.blocker_mesh = Some(Self::upload_mesh(&self.device, &self.queue, &cpu_blocker)?);
+                }
                 self.blocker_key = Some(key);
             }
-        }
+            Some(key)
+        } else {
+            self.blocker_key
+        };
 
-        self.ensure_targets(width, height);
+        let targets_recreated = self.ensure_targets_in_slot(
+            use_snapshot_targets,
+            width,
+            height,
+            external_resolve_view.is_none(),
+        );
 
-        let controller = StateController::new(state.clone());
-        let cam_u = controller.build_camera_uniforms(width, height, dpr);
-        let rig_u = controller.build_light_rig_uniforms(&self.tier);
-        let mat_u = controller.build_material_uniforms();
+        let cam_u = StateController::build_camera_uniforms_from(state, width, height, dpr);
+        let rig_u = StateController::build_light_rig_uniforms_from(state, &self.tier);
+        let mat_u = StateController::build_material_uniforms_from(state);
         let skin_u = skin_override
             .copied()
-            .unwrap_or_else(|| controller.build_skinning_uniforms());
-        let post_u = controller.build_post_process_uniforms(
+            .unwrap_or_else(|| StateController::build_skinning_uniforms_from(state));
+        let draw_gizmos = gizmos.is_some_and(|(front, _)| front.gizmo_meta[0] > 0);
+        let mut post_u = StateController::build_post_process_uniforms_from(
+            state,
             width,
             height,
             transparent_bg,
             output_needs_srgb_encode,
         );
+        if draw_gizmos {
+            post_u.modes_packed[2] |= crate::uniforms::POST_OVERLAY_GIZMOS_ACTIVE;
+        }
 
-        self.queue.write_buffer(&self.camera_buf, 0, bytes_of(&cam_u));
-        self.queue.write_buffer(&self.light_rig_buf, 0, bytes_of(&rig_u));
-        self.queue.write_buffer(&self.material_buf, 0, bytes_of(&mat_u));
-        self.queue.write_buffer(&self.skinning_buf, 0, bytes_of(&skin_u));
-        self.queue.write_buffer(&self.post_buf, 0, bytes_of(&post_u));
+        let cam_bytes: [u8; 256] = bytes_of(&cam_u).try_into().expect("CameraUniforms 256B");
+        let rig_bytes: [u8; 448] = bytes_of(&rig_u).try_into().expect("LightRigUniforms 448B");
+        let mat_bytes: [u8; 64] = bytes_of(&mat_u).try_into().expect("MaterialUniforms 64B");
+        let skin_bytes: [u8; 2064] = bytes_of(&skin_u).try_into().expect("SkinningUniforms 2064B");
+        let post_bytes: [u8; 80] = bytes_of(&post_u).try_into().expect("PostProcessUniforms 80B");
 
-        let draw_gizmos = gizmos.is_some_and(|(front, _)| front.gizmo_meta[0] > 0);
+        if self.last_cam_u.as_ref() != Some(&cam_bytes) {
+            self.queue.write_buffer(&self.camera_buf, 0, &cam_bytes);
+            self.last_cam_u = Some(cam_bytes);
+        }
+        if self.last_rig_u.as_ref() != Some(&rig_bytes) {
+            self.queue.write_buffer(&self.light_rig_buf, 0, &rig_bytes);
+            self.last_rig_u = Some(rig_bytes);
+        }
+        if self.last_mat_u.as_ref() != Some(&mat_bytes) {
+            self.queue.write_buffer(&self.material_buf, 0, &mat_bytes);
+            self.last_mat_u = Some(mat_bytes);
+        }
+        if self.last_skinning != Some(skin_u) {
+            self.queue.write_buffer(&self.skinning_buf, 0, &skin_bytes);
+            self.last_skinning = Some(skin_u);
+        }
+        if self.last_post_u.as_ref() != Some(&post_bytes) {
+            self.queue.write_buffer(&self.post_buf, 0, &post_bytes);
+            self.last_post_u = Some(post_bytes);
+        }
+
         if let Some((front_u, back_u)) = gizmos {
             if draw_gizmos {
                 self.queue.write_buffer(&self.gizmo_front_buf, 0, bytes_of(front_u));
@@ -1635,8 +2018,73 @@ impl FormCoreEngine {
         if !use_custom_hdri || self.custom_hdri_bg.is_none() {
             self.ensure_procedural_hdri_bg(if use_custom_hdri { 0 } else { hdri_idx });
         }
-        let targets = self.targets.as_ref().expect("ensure_targets populated targets");
-        let resolve_target = external_resolve_view.unwrap_or(&targets.resolve_view);
+
+        let key_casts_shadow = state.lighting.lights.first().is_some_and(|l| {
+            l.enabled
+                && !l.muted
+                && l.casts_shadow
+                && (rig_u.rig_counts[1] >= 4 || rig_u.rig_counts[1] == 0)
+        });
+        let shadow_key = ShadowPassKey {
+            mesh_generation: self.mesh_generation,
+            ground_plane_enabled: state.asset.ground_plane_enabled,
+            key_casts_shadow,
+            key_light_view_proj: bytes_of(&rig_u.key_light_view_proj)
+                .try_into()
+                .expect("mat4 64B"),
+            skinning: skin_bytes,
+            blocker_enabled: state.lighting.shadow_blocker.enabled,
+            blocker_key,
+            shadow_map_size: self.tier.shadow_map_size,
+        };
+        let need_shadow_pass = key_casts_shadow && self.last_shadow_key.as_ref() != Some(&shadow_key);
+        if need_shadow_pass {
+            self.shadow_pass_version = self.shadow_pass_version.saturating_add(1);
+            self.last_shadow_key = Some(shadow_key);
+        } else if !key_casts_shadow {
+            self.last_shadow_key = Some(shadow_key);
+        }
+
+        let hdri_source_key = (
+            use_custom_hdri && self.custom_hdri_bg.is_some(),
+            if use_custom_hdri && self.custom_hdri_bg.is_some() { 0 } else { hdri_idx },
+            if use_custom_hdri { self.custom_hdri_generation } else { 0 },
+        );
+        let forward_key = ForwardPassKey {
+            mesh_generation: self.mesh_generation,
+            ground_plane_enabled: state.asset.ground_plane_enabled,
+            shadow_pass_version: self.shadow_pass_version,
+            hdri_source_key,
+            cam_bytes,
+            rig_bytes,
+            mat_bytes,
+            skin_bytes,
+            width,
+            height,
+            msaa_samples: self.msaa_samples,
+        };
+        let need_forward_pass = if use_snapshot_targets {
+            true
+        } else {
+            let skip = !targets_recreated && self.last_forward_key.as_deref() == Some(&forward_key);
+            if !skip {
+                self.last_forward_key = Some(Box::new(forward_key));
+            }
+            !skip
+        };
+
+        let targets = if use_snapshot_targets {
+            self.snapshot_targets.as_ref().expect("snapshot_targets populated")
+        } else {
+            self.targets.as_ref().expect("targets populated")
+        };
+        let resolve_target = external_resolve_view.unwrap_or_else(|| {
+            &targets
+                .resolve_tex
+                .as_ref()
+                .expect("resolve_tex populated")
+                .1
+        });
 
         let mut encoder = self
             .device
@@ -1644,8 +2092,8 @@ impl FormCoreEngine {
                 label: Some("formcore-3stage-encoder"),
             });
 
-        // Stage 1: Key Shadow Pass (subject + optional shadow blocker card)
-        {
+        // Stage 1: Key Shadow Pass (skipped when shadow key unchanged or key light casts no shadow)
+        if need_shadow_pass {
             let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
                 label: Some("stage1-shadow-pass"),
                 color_attachments: &[],
@@ -1677,8 +2125,8 @@ impl FormCoreEngine {
             }
         }
 
-        // Stage 2: Forward HDR + MRT Terminator Pass (subject + optional shadow-receiving ground plane)
-        {
+        // Stage 2: Forward HDR + MRT Terminator Pass (skipped when only Post-Process or Gizmo fade changed)
+        if need_forward_pass {
             let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
                 label: Some("stage2-forward-pbr-pass"),
                 color_attachments: &[
@@ -1688,7 +2136,11 @@ impl FormCoreEngine {
                         resolve_target: targets.hdr_msaa_view.as_ref().map(|_| &targets.hdr_view),
                         ops: Operations {
                             load: LoadOp::Clear(Color::TRANSPARENT),
-                            store: StoreOp::Store,
+                            store: if targets.hdr_msaa_view.is_some() {
+                                StoreOp::Discard
+                            } else {
+                                StoreOp::Store
+                            },
                         },
                     }),
                     Some(RenderPassColorAttachment {
@@ -1703,7 +2155,11 @@ impl FormCoreEngine {
                             .map(|_| &targets.terminator_view),
                         ops: Operations {
                             load: LoadOp::Clear(Color::TRANSPARENT),
-                            store: StoreOp::Store,
+                            store: if targets.terminator_msaa_view.is_some() {
+                                StoreOp::Discard
+                            } else {
+                                StoreOp::Store
+                            },
                         },
                     }),
                 ],
@@ -1729,7 +2185,12 @@ impl FormCoreEngine {
                     .as_ref()
                     .expect("procedural hdri populated")
             };
-            pass.set_pipeline(&self.forward_pipeline);
+            let subject_pipeline = if (skin_u.skin_meta[2] & SKIN_FLAG_MIRROR_X) != 0 {
+                &self.forward_pipeline_cw
+            } else {
+                &self.forward_pipeline
+            };
+            pass.set_pipeline(subject_pipeline);
             pass.set_bind_group(0, &self.scene_bg, &[]);
             pass.set_bind_group(1, lighting_bg, &[]);
             pass.set_vertex_buffer(0, self.mesh.vertex_buf.slice(..));
@@ -1737,6 +2198,7 @@ impl FormCoreEngine {
             pass.draw_indexed(0..self.mesh.index_count, 0, 0..1);
 
             if state.asset.ground_plane_enabled {
+                pass.set_pipeline(&self.forward_pipeline);
                 pass.set_bind_group(0, &self.ground_scene_bg, &[]);
                 pass.set_vertex_buffer(0, self.ground_mesh.vertex_buf.slice(..));
                 pass.set_index_buffer(
@@ -1747,8 +2209,8 @@ impl FormCoreEngine {
             }
         }
 
-        // Stage 2.5: Diegetic 3D Light Gizmo Overlay Pass (Depth-tested Front solid + Back translucent orb)
-        {
+        // Stage 2.5: Diegetic 3D Light Gizmo Overlay Pass (skipped entirely when draw_gizmos == false)
+        if draw_gizmos {
             let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
                 label: Some("stage2b-gizmo-overlay-pass"),
                 color_attachments: &[Some(RenderPassColorAttachment {
@@ -1757,7 +2219,11 @@ impl FormCoreEngine {
                     resolve_target: targets.gizmo_msaa_view.as_ref().map(|_| &targets.gizmo_view),
                     ops: Operations {
                         load: LoadOp::Clear(Color::TRANSPARENT),
-                        store: StoreOp::Store,
+                        store: if targets.gizmo_msaa_view.is_some() {
+                            StoreOp::Discard
+                        } else {
+                            StoreOp::Store
+                        },
                     },
                 })],
                 depth_stencil_attachment: Some(RenderPassDepthStencilAttachment {
@@ -1772,17 +2238,15 @@ impl FormCoreEngine {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            if draw_gizmos {
-                if let Some((front_u, _)) = gizmos {
-                    let count = front_u.gizmo_meta[0].min(4);
-                    pass.set_pipeline(&self.gizmo_pipeline_back);
-                    pass.set_bind_group(0, &self.gizmo_back_bg, &[]);
-                    pass.draw(0..6, 0..count);
+            if let Some((front_u, _)) = gizmos {
+                let count = front_u.gizmo_meta[0].min(4);
+                pass.set_pipeline(&self.gizmo_pipeline_back);
+                pass.set_bind_group(0, &self.gizmo_back_bg, &[]);
+                pass.draw(0..6, 0..count);
 
-                    pass.set_pipeline(&self.gizmo_pipeline_front);
-                    pass.set_bind_group(0, &self.gizmo_front_bg, &[]);
-                    pass.draw(0..6, 0..count);
-                }
+                pass.set_pipeline(&self.gizmo_pipeline_front);
+                pass.set_bind_group(0, &self.gizmo_front_bg, &[]);
+                pass.draw(0..6, 0..count);
             }
         }
 
@@ -1824,6 +2288,37 @@ impl FormCoreEngine {
         self.render_with_skinning_to_rgba8(state, None, width, height, transparent_bg)
     }
 
+    /// Executes Stages 1–3 into dedicated snapshot targets so live viewport targets and caches stay intact.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn render_snapshot_to_rgba8(
+        &mut self,
+        state: &HeliodonState,
+        skin_override: Option<&SkinningUniforms>,
+        width: u32,
+        height: u32,
+        transparent_bg: bool,
+    ) -> Result<RenderedFrame, RenderError> {
+        let mut rgba8 = Vec::new();
+        let (w, h, tier_level) = self.render_full_to_rgba8_into(
+            state,
+            skin_override,
+            None,
+            width,
+            height,
+            1.0,
+            transparent_bg,
+            true,
+            0,
+            &mut rgba8,
+        )?;
+        Ok(RenderedFrame {
+            width: w,
+            height: h,
+            tier_level,
+            rgba8,
+        })
+    }
+
     /// Executes Stages 1–3 with an optional 64-joint `SkinningUniforms` override.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn render_with_skinning_to_rgba8(
@@ -1858,11 +2353,49 @@ impl FormCoreEngine {
         dpr: f32,
         transparent_bg: bool,
     ) -> Result<RenderedFrame, RenderError> {
+        let mut rgba8 = Vec::new();
+        let (w, h, tier_level) = self.render_full_to_rgba8_into(
+            state,
+            skin_override,
+            gizmos,
+            width,
+            height,
+            dpr,
+            transparent_bg,
+            false,
+            0,
+            &mut rgba8,
+        )?;
+        Ok(RenderedFrame {
+            width: w,
+            height: h,
+            tier_level,
+            rgba8,
+        })
+    }
+
+    /// Executes Stages 1–3 into a caller-owned buffer (with optional `prefix_bytes` header reservation).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_full_to_rgba8_into(
+        &mut self,
+        state: &HeliodonState,
+        skin_override: Option<&SkinningUniforms>,
+        gizmos: Option<(&GizmoUniforms, &GizmoUniforms)>,
+        width: u32,
+        height: u32,
+        dpr: f32,
+        transparent_bg: bool,
+        use_snapshot_targets: bool,
+        prefix_bytes: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<(u32, u32, u32), RenderError> {
         let mut encoder = self.encode_3stage_into_view(
             state,
             skin_override,
             gizmos,
             None,
+            use_snapshot_targets,
             width,
             height,
             dpr,
@@ -1887,7 +2420,18 @@ impl FormCoreEngine {
         }
 
         {
-            let targets = self.targets.as_ref().expect("ensure_targets populated targets");
+            let targets = if use_snapshot_targets {
+                self.snapshot_targets
+                    .as_ref()
+                    .expect("snapshot_targets populated")
+            } else {
+                self.targets.as_ref().expect("targets populated")
+            };
+            let resolve_tex = &targets
+                .resolve_tex
+                .as_ref()
+                .expect("resolve_tex populated")
+                .0;
             let staging = &self
                 .staging_buf
                 .as_ref()
@@ -1895,7 +2439,7 @@ impl FormCoreEngine {
                 .0;
             encoder.copy_texture_to_buffer(
                 TexelCopyTextureInfo {
-                    texture: &targets.resolve_tex,
+                    texture: resolve_tex,
                     mip_level: 0,
                     origin: Origin3d::ZERO,
                     aspect: TextureAspect::All,
@@ -1938,10 +2482,21 @@ impl FormCoreEngine {
                 match rx.recv() {
                     Ok(Ok(())) => match slice.get_mapped_range() {
                         Ok(mapped) => {
-                            let rgba8 = unpack_padded_rgba8(&mapped, width, height, padded_row);
+                            let ok = unpack_padded_rgba8_into(
+                                &mapped,
+                                width,
+                                height,
+                                padded_row,
+                                prefix_bytes,
+                                out,
+                            );
                             drop(mapped);
                             staging.unmap();
-                            Ok(rgba8)
+                            if ok {
+                                Ok(())
+                            } else {
+                                Err(RenderError::InvalidDimensions)
+                            }
                         }
                         Err(e) => {
                             staging.unmap();
@@ -1953,21 +2508,12 @@ impl FormCoreEngine {
                 }
             }
         };
-        let rgba8 = match readback_res {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                // Drop potentially mapped/poisoned staging buffer on error so next frame allocates cleanly.
-                self.staging_buf = None;
-                return Err(err);
-            }
-        };
+        if let Err(err) = readback_res {
+            self.staging_buf = None;
+            return Err(err);
+        }
 
-        Ok(RenderedFrame {
-            width,
-            height,
-            tier_level: self.tier.tier as u32,
-            rgba8,
-        })
+        Ok((width, height, self.tier.tier as u32))
     }
 }
 

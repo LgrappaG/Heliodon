@@ -2,11 +2,12 @@
 
 use std::collections::HashMap;
 
+use formcore::hand_rig::HandJointId;
 use formcore::state::{RigPoseDeg, TurntableDeg};
 use formcore::uniforms::{
-    SkinningUniforms, MAX_JOINTS, RIG_TIER_SKINNED_64, RIG_TIER_STATIC_TURNTABLE,
+    DualQuat, SkinningUniforms, MAX_JOINTS, RIG_TIER_SKINNED_64, RIG_TIER_STATIC_TURNTABLE,
 };
-use glam::{EulerRot, Mat4, Quat};
+use glam::{EulerRot, Quat};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u32)]
@@ -148,6 +149,101 @@ impl RigBoneMap {
     }
 }
 
+fn normalize_hand_joint_token(raw: &str) -> String {
+    let stripped_ns = raw.rsplit([':', '|', '/']).next().unwrap_or(raw);
+    let low = stripped_ns.to_ascii_lowercase();
+    let no_prefix = low
+        .strip_prefix("def-")
+        .or_else(|| low.strip_prefix("def_"))
+        .or_else(|| low.strip_prefix("org-"))
+        .or_else(|| low.strip_prefix("org_"))
+        .or_else(|| low.strip_prefix("mch-"))
+        .or_else(|| low.strip_prefix("mch_"))
+        .unwrap_or(&low);
+    no_prefix.replace(['.', '-', ' '], "_")
+}
+
+/// Maps a glTF bone/joint name to a typed `HandJointId` using case-insensitive flexible matching.
+/// When `has_thumb_01` is `false` (e.g. `palm_thumb`, `thumb_02`, `thumb_03`, `thumb_04`),
+/// `thumb_02..04` shift cleanly onto `Thumb01..Thumb03`.
+pub fn map_hand_joint_name(name: &str, has_thumb_01: bool) -> Option<HandJointId> {
+    let tok = normalize_hand_joint_token(name);
+    let trimmed = tok
+        .strip_suffix("_r")
+        .or_else(|| tok.strip_suffix("_l"))
+        .unwrap_or(&tok);
+
+    match trimmed {
+        "forearm" | "lowerarm" | "lower_arm" => Some(HandJointId::Forearm),
+        "wrist" | "hand" => Some(HandJointId::Wrist),
+        "palm_thumb" | "thumb_metacarpal" | "metacarpal_thumb" | "thumb_00" => {
+            Some(HandJointId::PalmThumb)
+        }
+        "palm_index" | "index_metacarpal" | "metacarpal_index" | "index_00" => {
+            Some(HandJointId::PalmIndex)
+        }
+        "palm_middle" | "middle_metacarpal" | "metacarpal_middle" | "middle_00" => {
+            Some(HandJointId::PalmMiddle)
+        }
+        "palm_ring" | "ring_metacarpal" | "metacarpal_ring" | "ring_00" => {
+            Some(HandJointId::PalmRing)
+        }
+        "palm_pinky" | "palm_little" | "pinky_metacarpal" | "little_metacarpal" | "pinky_00" => {
+            Some(HandJointId::PalmPinky)
+        }
+        "thumb_01" | "thumb1" | "thumb_proximal" => Some(HandJointId::Thumb01),
+        "thumb_02" | "thumb2" | "thumb_intermediate" => Some(if has_thumb_01 {
+            HandJointId::Thumb02
+        } else {
+            HandJointId::Thumb01
+        }),
+        "thumb_03" | "thumb3" | "thumb_distal" => Some(if has_thumb_01 {
+            HandJointId::Thumb03
+        } else {
+            HandJointId::Thumb02
+        }),
+        "thumb_04" | "thumb4" => {
+            if has_thumb_01 {
+                None
+            } else {
+                Some(HandJointId::Thumb03)
+            }
+        }
+        "index_01" | "index1" | "index_proximal" => Some(HandJointId::Index01),
+        "index_02" | "index2" | "index_intermediate" => Some(HandJointId::Index02),
+        "index_03" | "index3" | "index_distal" => Some(HandJointId::Index03),
+        "middle_01" | "middle1" | "middle_proximal" => Some(HandJointId::Middle01),
+        "middle_02" | "middle2" | "middle_intermediate" => Some(HandJointId::Middle02),
+        "middle_03" | "middle3" | "middle_distal" => Some(HandJointId::Middle03),
+        "ring_01" | "ring1" | "ring_proximal" => Some(HandJointId::Ring01),
+        "ring_02" | "ring2" | "ring_intermediate" => Some(HandJointId::Ring02),
+        "ring_03" | "ring3" | "ring_distal" => Some(HandJointId::Ring03),
+        "pinky_01" | "pinky1" | "little_01" | "little1" | "pinky_proximal" => {
+            Some(HandJointId::Pinky01)
+        }
+        "pinky_02" | "pinky2" | "little_02" | "little2" | "pinky_intermediate" => {
+            Some(HandJointId::Pinky02)
+        }
+        "pinky_03" | "pinky3" | "little_03" | "little3" | "pinky_distal" => {
+            Some(HandJointId::Pinky03)
+        }
+        _ => None,
+    }
+}
+
+/// Returns `true` when joint names predominantly map to an articulated hand armature.
+pub fn is_hand_joint_set(joint_names: &[String]) -> bool {
+    let has_thumb_01 = joint_names.iter().any(|n| {
+        let t = normalize_hand_joint_token(n);
+        matches!(t.as_str(), "thumb_01" | "thumb1" | "thumb_proximal")
+    });
+    let mapped = joint_names
+        .iter()
+        .filter(|n| map_hand_joint_name(n, has_thumb_01).is_some())
+        .count();
+    mapped >= 10
+}
+
 /// Builds `SkinningUniforms` combining global model turntable rotation and per-region 3-DOF
 /// pose offsets for skinned rigs.
 pub fn build_skinned_matrices(
@@ -156,22 +252,24 @@ pub fn build_skinned_matrices(
     turntable: &TurntableDeg,
 ) -> SkinningUniforms {
     let mut out = SkinningUniforms::default();
-    let root_rot = Mat4::from_quat(Quat::from_euler(
+    let root_q = Quat::from_euler(
         EulerRot::YXZ,
         turntable.yaw.to_radians(),
         turntable.pitch.to_radians(),
         turntable.roll.to_radians(),
-    ));
+    )
+    .normalize();
+    let root_dq = DualQuat::from_rotation_translation(root_q.to_array(), [0.0, 0.0, 0.0]);
 
     let Some(map) = rig_map.filter(|m| m.is_skinned()) else {
-        out.joint_matrices[0] = root_rot.to_cols_array_2d();
+        out.joint_dual_quats[0] = root_dq;
         out.skin_meta = [1, RIG_TIER_STATIC_TURNTABLE, 0, 0];
         return out;
     };
 
     let joint_count = map.joint_names.len().min(MAX_JOINTS);
-    for mat in out.joint_matrices.iter_mut().take(joint_count) {
-        *mat = root_rot.to_cols_array_2d();
+    for dq in out.joint_dual_quats.iter_mut().take(joint_count) {
+        *dq = root_dq;
     }
 
     let region_pose = [
@@ -192,8 +290,9 @@ pub fn build_skinned_matrices(
                     e.pitch.to_radians(),
                     e.roll.to_radians(),
                 );
-                let combined = root_rot * Mat4::from_quat(local_q);
-                out.joint_matrices[idx] = combined.to_cols_array_2d();
+                let combined_q = (root_q * local_q).normalize();
+                out.joint_dual_quats[idx] =
+                    DualQuat::from_rotation_translation(combined_q.to_array(), [0.0, 0.0, 0.0]);
             }
         }
     }
@@ -230,6 +329,6 @@ mod tests {
         pose.head.yaw = 25.0;
         let uniforms = build_skinned_matrices(Some(&map), &pose, &TurntableDeg::default());
         assert_eq!(uniforms.skin_meta[1], RIG_TIER_SKINNED_64);
-        assert_ne!(uniforms.joint_matrices[2], uniforms.joint_matrices[0]);
+        assert_ne!(uniforms.joint_dual_quats[2], uniforms.joint_dual_quats[0]);
     }
 }

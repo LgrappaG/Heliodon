@@ -4,8 +4,10 @@ import {
   kelvinToSrgbHex,
   linearRgbToHex,
 } from "../lib/colorUtils";
+import type { ShortcutAction } from "../lib/settings";
 import type {
   GizmoHoverInfo,
+  HandFingerIndex,
   HeliodonState,
   LightEntry,
   LightKind,
@@ -47,6 +49,7 @@ import {
   IconUpload,
 } from "./Icons";
 import {
+  BUILTIN_HAND_MODELS,
   BUILTIN_HEAD_MODELS,
   CLASSIC_PRESETS,
   PRIMITIVE_MODELS,
@@ -58,6 +61,36 @@ interface ContextMenuState {
   x: number;
   y: number;
 }
+
+function describeArcPath(cx: number, cy: number, r: number, startDeg: number, endDeg: number): string {
+  const s = (startDeg * Math.PI) / 180;
+  const e = (endDeg * Math.PI) / 180;
+  const x1 = cx + r * Math.cos(s);
+  const y1 = cy + r * Math.sin(s);
+  const x2 = cx + r * Math.cos(e);
+  const y2 = cy + r * Math.sin(e);
+  const large = Math.abs(endDeg - startDeg) > 180 ? 1 : 0;
+  return `M ${x1.toFixed(2)} ${y1.toFixed(2)} A ${r} ${r} 0 ${large} 1 ${x2.toFixed(2)} ${y2.toFixed(2)}`;
+}
+
+export interface FingerDragVisual {
+  finger: HandFingerIndex;
+  anchorX: number;
+  anchorY: number;
+  mode: "curl" | "splay" | "opposition" | "ik";
+  readout: string;
+  progress01: number;
+  targetX?: number;
+  targetY?: number;
+  snapped?: boolean;
+}
+
+export type CameraAnglePreset = "front" | "three_quarter" | "left" | "right" | "top" | "low";
+
+export type ViewportPointerDownResult = {
+  mode: "gizmo" | "finger" | "camera" | "pan" | "zoom" | "locked";
+  lightIdx?: number;
+};
 
 interface ViewportCanvasProps {
   canvasRef: React.RefObject<HTMLCanvasElement | null>;
@@ -73,7 +106,12 @@ interface ViewportCanvasProps {
   pickedPixel: PickedPixel | null;
   canUndo: boolean;
   canRedo: boolean;
+  abActive: boolean;
+  abHasSnapshot: boolean;
+  onboardingDismissed: boolean;
+  shortcuts: Partial<Record<ShortcutAction, string>>;
   hoverInfo: GizmoHoverInfo | null;
+  fingerDragVisual: FingerDragVisual | null;
   onViewportPointerEnter: () => void;
   onViewportPointerLeave: () => void;
   onViewportPointerMove: (
@@ -93,9 +131,19 @@ interface ViewportCanvasProps {
     button: number,
     shiftHeld: boolean,
     altHeld: boolean,
-    ctrlHeld: boolean
-  ) => "gizmo" | "camera" | "pan" | "locked";
+    ctrlHeld: boolean,
+    spaceHeld: boolean
+  ) => ViewportPointerDownResult;
   onViewportPointerUp: () => void;
+  onFingerDragMove: (
+    dxPx: number,
+    dyPx: number,
+    xLogical: number,
+    yLogical: number,
+    viewW: number,
+    viewH: number,
+    shiftHeld: boolean
+  ) => void;
   onViewportWheel: (
     deltaY: number,
     xLogical: number,
@@ -105,11 +153,14 @@ interface ViewportCanvasProps {
   ) => void;
   onOrbitCamera: (dx: number, dy: number) => void;
   onPanCamera: (dx: number, dy: number) => void;
+  onSliderDragStart: () => void;
+  onSliderDragEnd: () => void;
   onSelectLight: (lightId: string) => void;
   onUpdateLight: (lightId: string, patch: Partial<LightEntry>) => void;
   onApplyClassic: (presetId: string) => void;
   onToggleLightSolo: (lightIdx: number) => void;
   onToggleLightMute: (lightIdx: number) => void;
+  onClearSoloMute: () => void;
   onSetLightKind: (lightIdx: number, kind: LightKind) => void;
   onPickPixelAt: (xLogical: number, yLogical: number, viewW: number, viewH: number) => void;
   onCommitPickedPixel: (xLogical: number, yLogical: number, viewW: number, viewH: number) => void;
@@ -137,9 +188,12 @@ interface ViewportCanvasProps {
   onUndo: () => void;
   onRedo: () => void;
   onCameraSlotClick: (slotIdx: number, save: boolean) => void;
+  onApplyCameraAngle: (angle: CameraAnglePreset) => void;
+  onToggleAbCompare: (storeOnly: boolean) => void;
   onCycleFocalLength: () => void;
   onSetProjection: (proj: ProjectionMode) => void;
   onResetCamera: () => void;
+  onDismissOnboarding: () => void;
   onTogglePin: () => void;
   onToggleCompact: () => void;
   onWindowOpacityChange: (opacity: number) => void;
@@ -176,11 +230,22 @@ const KIND_LABELS: Readonly<Record<number, string>> = {
   4: "Point",
 };
 
-type DragMode = "camera" | "pan" | "gizmo" | null;
+type DragMode = "camera" | "pan" | "zoom" | "gizmo" | "finger" | null;
+
+const CAMERA_ANGLE_PRESETS: ReadonlyArray<{ id: CameraAnglePreset; label: string }> = [
+  { id: "front", label: "Front" },
+  { id: "three_quarter", label: "3/4" },
+  { id: "left", label: "Left" },
+  { id: "right", label: "Right" },
+  { id: "top", label: "Top" },
+  { id: "low", label: "Low" },
+];
 
 function resolveAssetDisplayName(assetId: string, userModels: UserModelInfo[]): string {
   const head = BUILTIN_HEAD_MODELS.find((m) => m.id === assetId);
   if (head) return head.label;
+  const hand = BUILTIN_HAND_MODELS.find((m) => m.id === assetId);
+  if (hand) return hand.label;
   const prim = PRIMITIVE_MODELS.find((m) => m.id === assetId);
   if (prim) return prim.label;
   const user = userModels.find((m) => m.assetId === assetId);
@@ -195,7 +260,7 @@ function compactLightName(light: LightEntry, idx: number): string {
   return `L${idx + 1}`;
 }
 
-export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
+const ViewportCanvasInner: React.FC<ViewportCanvasProps> = ({
   canvasRef,
   state,
   selectedLightId,
@@ -209,20 +274,29 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
   pickedPixel,
   canUndo,
   canRedo,
+  abActive,
+  abHasSnapshot,
+  onboardingDismissed,
+  shortcuts,
   hoverInfo,
+  fingerDragVisual,
   onViewportPointerEnter,
   onViewportPointerLeave,
   onViewportPointerMove,
   onViewportPointerDown,
   onViewportPointerUp,
+  onFingerDragMove,
   onViewportWheel,
   onOrbitCamera,
   onPanCamera,
+  onSliderDragStart,
+  onSliderDragEnd,
   onSelectLight,
   onUpdateLight,
   onApplyClassic,
   onToggleLightSolo,
   onToggleLightMute,
+  onClearSoloMute,
   onSetLightKind,
   onPickPixelAt,
   onCommitPickedPixel,
@@ -250,9 +324,12 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
   onUndo,
   onRedo,
   onCameraSlotClick,
+  onApplyCameraAngle,
+  onToggleAbCompare,
   onCycleFocalLength,
   onSetProjection,
   onResetCamera,
+  onDismissOnboarding,
   onTogglePin,
   onToggleCompact,
   onWindowOpacityChange,
@@ -264,16 +341,23 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
 }) => {
   const stageRef = useRef<HTMLElement | null>(null);
   const modelPickerRef = useRef<HTMLDivElement | null>(null);
+  const anglePickerRef = useRef<HTMLDivElement | null>(null);
   const compactDrawerRef = useRef<HTMLDivElement | null>(null);
   const studyPopoverRef = useRef<HTMLDivElement | null>(null);
   const topMeshInputRef = useRef<HTMLInputElement | null>(null);
   const dragModeRef = useRef<DragMode>(null);
+  const spaceHeldRef = useRef(false);
   const lastPosRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+  const canvasRectRef = useRef<{ left: number; top: number; width: number; height: number } | null>(
+    null
+  );
 
   const [stageHover, setStageHover] = useState(false);
-  const [showOnboarding, setShowOnboarding] = useState(true);
+  const [spaceGrabbing, setSpaceGrabbing] = useState(false);
   const [ctxMenu, setCtxMenu] = useState<ContextMenuState | null>(null);
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
+  const [angleMenuOpen, setAngleMenuOpen] = useState(false);
+  const [confirmDeleteModelId, setConfirmDeleteModelId] = useState<string | null>(null);
   const [compactStudyOpen, setCompactStudyOpen] = useState(false);
 
   const isSimple = state.ui.mode === "simple";
@@ -290,13 +374,75 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
       ? linearRgbToHex(activeCompactLight.tint_rgb)
       : kelvinToSrgbHex(activeCompactLight.kelvin);
 
+  const soloedLight = state.lighting.lights.find((l) => l.solo);
+  const allMuted =
+    state.lighting.lights.length > 0 && state.lighting.lights.every((l) => l.muted);
+
   useEffect(() => {
-    if (!modelMenuOpen && !compactLightOpen && !compactStudyOpen) return;
+    const updateRect = () => {
+      const el = canvasRef.current ?? stageRef.current;
+      if (!el) return;
+      const r = el.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0) {
+        canvasRectRef.current = { left: r.left, top: r.top, width: r.width, height: r.height };
+      }
+    };
+    updateRect();
+    const target = canvasRef.current ?? stageRef.current;
+    const ro =
+      target && typeof ResizeObserver !== "undefined" ? new ResizeObserver(updateRect) : null;
+    if (ro && target) ro.observe(target);
+    window.addEventListener("resize", updateRect);
+    window.addEventListener("scroll", updateRect, true);
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener("resize", updateRect);
+      window.removeEventListener("scroll", updateRect, true);
+    };
+  }, [canvasRef, compactMode, isSimple]);
+
+  useEffect(() => {
+    const isTypingTarget = (target: EventTarget | null) => {
+      const el = target as HTMLElement | null;
+      return Boolean(el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.isContentEditable));
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.code === "Space" && !e.repeat && !isTypingTarget(e.target)) {
+        spaceHeldRef.current = true;
+        setSpaceGrabbing(true);
+      }
+    };
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.code === "Space") {
+        spaceHeldRef.current = false;
+        setSpaceGrabbing(false);
+      }
+    };
+    const onBlur = () => {
+      spaceHeldRef.current = false;
+      setSpaceGrabbing(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keyup", onKeyUp);
+    window.addEventListener("blur", onBlur);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener("blur", onBlur);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!modelMenuOpen && !angleMenuOpen && !compactLightOpen && !compactStudyOpen) return;
     const onPointerDownOutside = (e: PointerEvent) => {
       const target = e.target as Node | null;
       if (!target) return;
       if (modelMenuOpen && modelPickerRef.current && !modelPickerRef.current.contains(target)) {
         setModelMenuOpen(false);
+        setConfirmDeleteModelId(null);
+      }
+      if (angleMenuOpen && anglePickerRef.current && !anglePickerRef.current.contains(target)) {
+        setAngleMenuOpen(false);
       }
       if (
         compactLightOpen &&
@@ -317,7 +463,11 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
-      if (modelMenuOpen) setModelMenuOpen(false);
+      if (modelMenuOpen) {
+        setModelMenuOpen(false);
+        setConfirmDeleteModelId(null);
+      }
+      if (angleMenuOpen) setAngleMenuOpen(false);
       if (compactStudyOpen) setCompactStudyOpen(false);
       if (compactLightOpen) onCloseCompactLight();
     };
@@ -327,7 +477,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
       window.removeEventListener("pointerdown", onPointerDownOutside, true);
       window.removeEventListener("keydown", onKeyDown, true);
     };
-  }, [modelMenuOpen, compactLightOpen, compactStudyOpen, onCloseCompactLight]);
+  }, [modelMenuOpen, angleMenuOpen, compactLightOpen, compactStudyOpen, onCloseCompactLight]);
 
   useEffect(() => {
     if (!compactMode) {
@@ -341,8 +491,20 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
       | React.MouseEvent<HTMLElement>
       | React.WheelEvent<HTMLElement>
   ) => {
-    const el = canvasRef.current ?? stageRef.current;
-    const rect = el?.getBoundingClientRect();
+    let rect = canvasRectRef.current;
+    if (!rect) {
+      const el = canvasRef.current ?? stageRef.current;
+      const domRect = el?.getBoundingClientRect();
+      if (domRect && domRect.width > 0 && domRect.height > 0) {
+        rect = {
+          left: domRect.left,
+          top: domRect.top,
+          width: domRect.width,
+          height: domRect.height,
+        };
+        canvasRectRef.current = rect;
+      }
+    }
     if (!rect || rect.width <= 0 || rect.height <= 0) {
       return { x: 0, y: 0, w: 640, h: 480 };
     }
@@ -356,8 +518,11 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
 
   const handleCanvasPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     setCtxMenu(null);
-    setShowOnboarding(false);
+    if (!onboardingDismissed) {
+      onDismissOnboarding();
+    }
     setModelMenuOpen(false);
+    setAngleMenuOpen(false);
     const { x, y, w, h } = getLocalCoords(e);
 
     if (eyedropperActive && e.button === 0) {
@@ -366,9 +531,23 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
     }
 
     if (e.button === 2) {
-      const res = onViewportPointerDown(x, y, w, h, 2, e.shiftKey, e.altKey, e.ctrlKey);
-      if (res === "gizmo" && hoverInfo && hoverInfo.selectedLightIdx >= 0) {
-        setCtxMenu({ lightIdx: hoverInfo.selectedLightIdx, x, y });
+      const res = onViewportPointerDown(
+        x,
+        y,
+        w,
+        h,
+        2,
+        e.shiftKey,
+        e.altKey,
+        e.ctrlKey,
+        spaceHeldRef.current
+      );
+      if (res.mode === "gizmo" && res.lightIdx !== undefined && res.lightIdx >= 0) {
+        setCtxMenu({
+          lightIdx: res.lightIdx,
+          x: Math.max(8, Math.min(w - 156, x)),
+          y: Math.max(8, Math.min(h - 210, y)),
+        });
       }
       return;
     }
@@ -376,12 +555,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
     e.currentTarget.setPointerCapture(e.pointerId);
     lastPosRef.current = { x: e.clientX, y: e.clientY };
 
-    if (e.button === 1) {
-      dragModeRef.current = state.camera.locked ? null : "pan";
-      return;
-    }
-
-    const mode = onViewportPointerDown(
+    const res = onViewportPointerDown(
       x,
       y,
       w,
@@ -389,9 +563,10 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
       e.button,
       e.shiftKey,
       e.altKey,
-      e.ctrlKey
+      e.ctrlKey,
+      spaceHeldRef.current
     );
-    dragModeRef.current = mode === "locked" ? null : mode;
+    dragModeRef.current = res.mode === "locked" ? null : res.mode;
   };
 
   const handleCanvasPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
@@ -401,6 +576,13 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
       return;
     }
     const mode = dragModeRef.current;
+    if (mode === "finger") {
+      const dx = e.clientX - lastPosRef.current.x;
+      const dy = e.clientY - lastPosRef.current.y;
+      lastPosRef.current = { x: e.clientX, y: e.clientY };
+      onFingerDragMove(dx, dy, x, y, w, h, e.shiftKey);
+      return;
+    }
     if (mode === "camera") {
       const dx = e.clientX - lastPosRef.current.x;
       const dy = e.clientY - lastPosRef.current.y;
@@ -415,12 +597,20 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
       onPanCamera(-dx * 0.004, dy * 0.004);
       return;
     }
+    if (mode === "zoom") {
+      const dy = e.clientY - lastPosRef.current.y;
+      lastPosRef.current = { x: e.clientX, y: e.clientY };
+      if (dy !== 0) {
+        onViewportWheel(dy * 2.2, x, y, w, h);
+      }
+      return;
+    }
     lastPosRef.current = { x: e.clientX, y: e.clientY };
     onViewportPointerMove(x, y, w, h, e.shiftKey, e.altKey, e.ctrlKey);
   };
 
   const handleCanvasPointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (dragModeRef.current === "gizmo") {
+    if (dragModeRef.current !== null) {
       onViewportPointerUp();
     }
     dragModeRef.current = null;
@@ -447,7 +637,9 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
       ref={stageRef}
       className={`viewport-stage ${
         state.ui.calibrated_gray_frame ? "has-neutral-frame" : ""
-      } ${compactMode ? "is-compact" : ""} ${eyedropperActive ? "is-eyedropper" : ""}`}
+      } ${compactMode ? "is-compact" : ""} ${eyedropperActive ? "is-eyedropper" : ""} ${
+        state.camera.locked ? "is-locked" : ""
+      } ${spaceGrabbing ? "is-panning" : ""}`}
       style={{
         backgroundColor: grayActive
           ? "var(--viewport-calibrated-gray)"
@@ -485,7 +677,9 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
         /* Compact Frameless Top Drag Strip (single-click drag only; double-click never maximizes) */
         <div
           className={`compact-title-strip ${
-            stageHover || compactLightOpen || compactStudyOpen ? "is-visible" : ""
+            stageHover || compactLightOpen || compactStudyOpen || modelMenuOpen || ctxMenu !== null
+              ? "is-visible"
+              : ""
           }`}
           onPointerDown={(e) => {
             if (e.button !== 0 || e.detail > 1) {
@@ -501,11 +695,112 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
             e.stopPropagation();
           }}
         >
-          <div className="compact-brand-cluster">
-            <IconBrand size={16} />
-            <span className="compact-brand">Heliodon</span>
+          <div className="compact-brand-cluster" ref={modelPickerRef}>
+            <IconBrand size={15} />
+            <button
+              type="button"
+              className="compact-model-btn"
+              title="Switch Model or Import Mesh"
+              aria-expanded={modelMenuOpen}
+              onClick={() => setModelMenuOpen((v) => !v)}
+            >
+              <span className="compact-model-label">{assetLabel}</span>
+              <IconChevronDown size={11} />
+            </button>
+            {modelMenuOpen && (
+              <div
+                className="model-popover compact-model-popover"
+                role="listbox"
+                aria-label="Study Model Selector"
+                onPointerDown={(e) => e.stopPropagation()}
+              >
+                <div className="popover-heading">Study Heads &amp; Busts</div>
+                {BUILTIN_HEAD_MODELS.map((m) => (
+                  <button
+                    key={m.id}
+                    type="button"
+                    role="option"
+                    aria-selected={state.asset.asset_id === m.id}
+                    className={`popover-item ${state.asset.asset_id === m.id ? "is-active" : ""}`}
+                    onClick={() => {
+                      onSelectAsset(m.id);
+                      setModelMenuOpen(false);
+                    }}
+                  >
+                    {m.label}
+                  </button>
+                ))}
+                <div className="popover-divider" />
+                <div className="popover-heading">Hands &amp; Anatomy</div>
+                {BUILTIN_HAND_MODELS.map((m) => (
+                  <button
+                    key={m.id}
+                    type="button"
+                    role="option"
+                    aria-selected={state.asset.asset_id === m.id}
+                    className={`popover-item ${state.asset.asset_id === m.id ? "is-active" : ""}`}
+                    onClick={() => {
+                      onSelectAsset(m.id);
+                      setModelMenuOpen(false);
+                    }}
+                  >
+                    {m.label}
+                  </button>
+                ))}
+                <div className="popover-divider" />
+                <div className="popover-heading">Geometric Primitives</div>
+                <div className="popover-grid">
+                  {PRIMITIVE_MODELS.map((m) => (
+                    <button
+                      key={m.id}
+                      type="button"
+                      role="option"
+                      aria-selected={state.asset.asset_id === m.id}
+                      className={`popover-item ${state.asset.asset_id === m.id ? "is-active" : ""}`}
+                      onClick={() => {
+                        onSelectAsset(m.id);
+                        setModelMenuOpen(false);
+                      }}
+                    >
+                      {m.label}
+                    </button>
+                  ))}
+                </div>
+                <div className="popover-divider" />
+                <button
+                  type="button"
+                  className="popover-item popover-import-btn"
+                  onClick={() => {
+                    setModelMenuOpen(false);
+                    topMeshInputRef.current?.click();
+                  }}
+                >
+                  <IconUpload size={13} />
+                  <span>Import Mesh (.fbx / .glb / .obj)</span>
+                </button>
+              </div>
+            )}
           </div>
           <div className="compact-strip-actions">
+            <button
+              type="button"
+              className="topbar-icon-btn"
+              disabled={!canUndo}
+              title={`Undo (${shortcuts.undo ?? "Ctrl+Z"})`}
+              aria-label="Undo"
+              onClick={onUndo}
+            >
+              <IconUndo size={12} />
+            </button>
+            <button
+              type="button"
+              className="topbar-icon-btn"
+              title={`Reset Camera (${shortcuts.resetCamera ?? "R"})`}
+              aria-label="Reset Camera"
+              onClick={onResetCamera}
+            >
+              <IconReset size={12} />
+            </button>
             <div className="compact-opacity-wrap">
               <ScrubSlider
                 label="Opacity"
@@ -513,6 +808,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
                 min={25}
                 max={100}
                 step={1}
+                defaultValue={85}
                 unit="%"
                 compact
                 onChange={(pct) => onWindowOpacityChange(pct / 100)}
@@ -521,7 +817,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
             <button
               type="button"
               className={`topbar-icon-btn ${pinnedOnTop ? "is-pinned" : ""}`}
-              title="Pin Always on Top"
+              title={`Pin Always on Top (${shortcuts.togglePin ?? "Ctrl+Shift+P"})`}
               aria-pressed={pinnedOnTop}
               onClick={onTogglePin}
             >
@@ -530,7 +826,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
             <button
               type="button"
               className="topbar-icon-btn"
-              title="Expand to Full Studio"
+              title={`Expand to Full Studio (${shortcuts.toggleCompact ?? "Ctrl+Shift+M"})`}
               aria-label="Expand to Full Studio"
               onClick={onToggleCompact}
             >
@@ -589,6 +885,24 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
                   ))}
 
                   <div className="popover-divider" />
+                  <div className="popover-heading">Hands &amp; Anatomy</div>
+                  {BUILTIN_HAND_MODELS.map((m) => (
+                    <button
+                      key={m.id}
+                      type="button"
+                      role="option"
+                      aria-selected={state.asset.asset_id === m.id}
+                      className={`popover-item ${state.asset.asset_id === m.id ? "is-active" : ""}`}
+                      onClick={() => {
+                        onSelectAsset(m.id);
+                        setModelMenuOpen(false);
+                      }}
+                    >
+                      {m.label}
+                    </button>
+                  ))}
+
+                  <div className="popover-divider" />
                   <div className="popover-heading">Geometric Primitives</div>
                   <div className="popover-grid">
                     {PRIMITIVE_MODELS.map((m) => (
@@ -628,18 +942,40 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
                           >
                             {m.filename}
                           </button>
-                          <button
-                            type="button"
-                            className="mini-toggle"
-                            title={`Delete ${m.filename}`}
-                            aria-label={`Delete ${m.filename}`}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              onDeleteUserModel(m.assetId);
-                            }}
-                          >
-                            <IconTrash size={12} />
-                          </button>
+                          {confirmDeleteModelId === m.assetId ? (
+                            <div className="row gap-xs" onClick={(e) => e.stopPropagation()}>
+                              <button
+                                type="button"
+                                className="btn-xs btn-secondary"
+                                onClick={() => setConfirmDeleteModelId(null)}
+                              >
+                                Cancel
+                              </button>
+                              <button
+                                type="button"
+                                className="btn-xs btn-danger"
+                                onClick={() => {
+                                  setConfirmDeleteModelId(null);
+                                  onDeleteUserModel(m.assetId);
+                                }}
+                              >
+                                Confirm
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              className="mini-toggle"
+                              title={`Delete ${m.filename}`}
+                              aria-label={`Delete ${m.filename}`}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setConfirmDeleteModelId(m.assetId);
+                              }}
+                            >
+                              <IconTrash size={12} />
+                            </button>
+                          )}
                         </div>
                       ))}
                     </>
@@ -663,31 +999,78 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
           </div>
 
           <div className="topbar-group">
-            {!isSimple && (
-              <div className="cam-slot-group" role="group" aria-label="Camera Slots">
-                {[0, 1, 2].map((idx) => {
-                  const hasSlot = state.camera.slots[idx] !== null;
-                  return (
+            <div className="cam-slot-group" role="group" aria-label="Camera Slots">
+              {[0, 1, 2].map((idx) => {
+                const hasSlot = state.camera.slots[idx] !== null;
+                return (
+                  <button
+                    key={idx}
+                    type="button"
+                    className={`slot-btn tnum ${hasSlot ? "has-saved" : ""}`}
+                    title={`Camera Slot ${idx + 1}: Click to recall · Shift+Click to save`}
+                    onClick={(e) => onCameraSlotClick(idx, e.shiftKey)}
+                  >
+                    {idx + 1}
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="angle-picker" ref={anglePickerRef}>
+              <button
+                type="button"
+                className={`topbar-text-btn ${angleMenuOpen ? "is-active" : ""}`}
+                aria-expanded={angleMenuOpen}
+                aria-haspopup="menu"
+                title="Quick Camera Angles"
+                onClick={() => setAngleMenuOpen((v) => !v)}
+              >
+                <span>Angles</span>
+                <IconChevronDown size={11} />
+              </button>
+              {angleMenuOpen && (
+                <div
+                  className="angle-popover"
+                  role="menu"
+                  aria-label="Quick Camera Angles"
+                  onPointerDown={(e) => e.stopPropagation()}
+                >
+                  {CAMERA_ANGLE_PRESETS.map((preset) => (
                     <button
-                      key={idx}
+                      key={preset.id}
                       type="button"
-                      className={`slot-btn tnum ${hasSlot ? "has-saved" : ""}`}
-                      title={`Slot ${idx + 1}: Click to recall · Shift+Click to save`}
-                      onClick={(e) => onCameraSlotClick(idx, e.shiftKey)}
+                      role="menuitem"
+                      className="popover-item"
+                      onClick={() => {
+                        onApplyCameraAngle(preset.id);
+                        setAngleMenuOpen(false);
+                      }}
                     >
-                      {idx + 1}
+                      {preset.label}
                     </button>
-                  );
-                })}
-              </div>
-            )}
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <button
+              type="button"
+              className={`topbar-text-btn tnum ${abActive ? "is-pinned" : ""}`}
+              aria-pressed={abActive}
+              title={`A/B Compare (${shortcuts.abCompare ?? "\\"}) · Shift+Click: Store A${
+                abHasSnapshot ? " (Saved)" : ""
+              }`}
+              onClick={(e) => onToggleAbCompare(e.shiftKey)}
+            >
+              A/B
+            </button>
 
             <button
               type="button"
               className="topbar-icon-btn"
               disabled={!canUndo}
               aria-label="Undo"
-              title="Undo"
+              title={`Undo (${shortcuts.undo ?? "Ctrl+Z"})`}
               onClick={onUndo}
             >
               <IconUndo size={14} />
@@ -697,7 +1080,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
               className="topbar-icon-btn"
               disabled={!canRedo}
               aria-label="Redo"
-              title="Redo"
+              title={`Redo (${shortcuts.redo ?? "Ctrl+Shift+Z"})`}
               onClick={onRedo}
             >
               <IconRedo size={14} />
@@ -708,7 +1091,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
               className={`topbar-icon-btn ${state.ui.gizmos_visible ? "is-pinned" : ""}`}
               aria-label="Toggle Light Gizmos"
               aria-pressed={state.ui.gizmos_visible}
-              title="Toggle 3D Light Gizmos"
+              title={`Toggle 3D Light Gizmos (${shortcuts.toggleGizmos ?? "G"})`}
               onClick={onToggleGizmosVisible}
             >
               <IconGizmo size={14} />
@@ -719,7 +1102,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
               className={`topbar-icon-btn ${pinnedOnTop ? "is-pinned" : ""}`}
               aria-label="Pin Always on Top"
               aria-pressed={pinnedOnTop}
-              title="Pin Window Always on Top"
+              title={`Pin Window Always on Top (${shortcuts.togglePin ?? "Ctrl+Shift+P"})`}
               onClick={onTogglePin}
             >
               <IconPin size={14} />
@@ -729,7 +1112,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
               type="button"
               className="topbar-icon-btn"
               aria-label="Switch to Compact Floating Mode"
-              title="Borderless Compact Mode (340×440)"
+              title={`Borderless Compact Mode (${shortcuts.toggleCompact ?? "Ctrl+Shift+M"})`}
               onClick={onToggleCompact}
             >
               <IconCompact size={14} />
@@ -739,7 +1122,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
               type="button"
               className="topbar-icon-btn"
               aria-label="Copy Transparent PNG"
-              title="Copy Alpha PNG to Clipboard"
+              title={`Copy Alpha PNG (${shortcuts.copyPng ?? "Ctrl+C"})`}
               onClick={onCopyPngClipboard}
             >
               <IconCopy size={14} />
@@ -766,6 +1149,19 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
             </button>
           </div>
         </div>
+      )}
+
+      {(soloedLight || allMuted) && (
+        <button
+          type="button"
+          className="viewport-solo-pill tnum"
+          title="Click to restore all lights"
+          onClick={onClearSoloMute}
+        >
+          {soloedLight
+            ? `SOLO: ${compactLightName(soloedLight, state.lighting.lights.indexOf(soloedLight)).toUpperCase()} · Click to unsolo`
+            : "ALL LIGHTS MUTED · Click to unmute"}
+        </button>
       )}
 
       {toastMessage && (
@@ -812,6 +1208,53 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
           }}
         >
           {hoverInfo.intensityPct}%
+        </div>
+      )}
+
+      {fingerDragVisual && (
+        <div
+          className="finger-drag-arc-overlay"
+          style={{
+            left: `${
+              fingerDragVisual.mode === "ik" && fingerDragVisual.targetX !== undefined
+                ? fingerDragVisual.targetX
+                : fingerDragVisual.anchorX
+            }px`,
+            top: `${
+              fingerDragVisual.mode === "ik" && fingerDragVisual.targetY !== undefined
+                ? fingerDragVisual.targetY
+                : fingerDragVisual.anchorY
+            }px`,
+          }}
+          aria-hidden="true"
+        >
+          {fingerDragVisual.mode === "ik" ? (
+            <div
+              className={`finger-drag-ik-reticle ${
+                fingerDragVisual.snapped ? "is-snapped" : ""
+              }`}
+            />
+          ) : (
+            <svg width="56" height="56" viewBox="0 0 56 56" className="finger-drag-arc-svg">
+              <path
+                d={describeArcPath(28, 28, 20, 145, 395)}
+                className="finger-drag-arc-track"
+              />
+              {fingerDragVisual.progress01 > 0.01 && (
+                <path
+                  d={describeArcPath(
+                    28,
+                    28,
+                    20,
+                    145,
+                    145 + Math.max(2, Math.min(250, fingerDragVisual.progress01 * 250))
+                  )}
+                  className="finger-drag-arc-fill"
+                />
+              )}
+            </svg>
+          )}
+          <span className="finger-drag-readout tnum">{fingerDragVisual.readout}</span>
         </div>
       )}
 
@@ -888,14 +1331,14 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
         </div>
       )}
 
-      {!compactMode && showOnboarding && (
+      {!compactMode && !onboardingDismissed && (
         <button
           type="button"
           className="onboarding-hint"
           title="Click to dismiss hint"
-          onClick={() => setShowOnboarding(false)}
+          onClick={onDismissOnboarding}
         >
-          Drag canvas: camera · Drag orb or Alt+Drag: light · Ctrl+Alt: highlight · G: gizmos
+          Drag: camera · Space/Shift+Drag: pan · Ctrl+Drag: zoom · Alt+Drag: light · Ctrl+Alt: highlight · G: gizmos
         </button>
       )}
 
@@ -963,6 +1406,8 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
                   compact
                   value={compactSwatchHex}
                   ariaLabel="Compact Light Color"
+                  onDragStart={onSliderDragStart}
+                  onDragEnd={onSliderDragEnd}
                   onChange={(hex) =>
                     onUpdateLight(activeCompactLight.id, {
                       color_mode: "rgb",
@@ -987,7 +1432,10 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
                 min={0}
                 max={300}
                 step={5}
+                defaultValue={100}
                 unit="%"
+                onDragStart={onSliderDragStart}
+                onDragEnd={onSliderDragEnd}
                 onChange={(pct) =>
                   onUpdateLight(activeCompactLight.id, { intensity: pct / 50 })
                 }
@@ -1001,8 +1449,11 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
                   min={1800}
                   max={12000}
                   step={50}
+                  defaultValue={5600}
                   unit="K"
                   highlight
+                  onDragStart={onSliderDragStart}
+                  onDragEnd={onSliderDragEnd}
                   onChange={(v) =>
                     onUpdateLight(activeCompactLight.id, {
                       color_mode: "kelvin",
@@ -1116,12 +1567,20 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
           )}
 
           {/* Compact 6-Icon Single-Row Dock (Zero Horizontal Scrollbar) */}
-          <div className="compact-dock" role="toolbar" aria-label="Compact Studio Dock">
+          <div
+            className={`compact-dock ${
+              stageHover || compactLightOpen || compactStudyOpen || modelMenuOpen || ctxMenu !== null
+                ? "is-visible"
+                : ""
+            }`}
+            role="toolbar"
+            aria-label="Compact Studio Dock"
+          >
             <button
               type="button"
               data-compact-light-trigger="true"
               className={`compact-dock-btn ${compactLightOpen ? "is-active" : ""}`}
-              title="Light Controls"
+              title={`Light Controls (${shortcuts.toggleCompactLight ?? "K"})`}
               aria-label="Light Controls"
               aria-expanded={compactLightOpen}
               onClick={() => {
@@ -1134,7 +1593,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
             <button
               type="button"
               className={`compact-dock-btn ${state.ui.gizmos_visible ? "is-active" : ""}`}
-              title="Toggle Light Gizmos"
+              title={`Toggle Light Gizmos (${shortcuts.toggleGizmos ?? "G"})`}
               aria-label="Toggle Light Gizmos"
               aria-pressed={state.ui.gizmos_visible}
               onClick={onToggleGizmosVisible}
@@ -1147,7 +1606,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
               className={`compact-dock-btn ${
                 compactStudyOpen || state.value_study.value_mode !== "off" ? "is-active" : ""
               }`}
-              title="Value Study Modes"
+              title={`Value Study Modes (${shortcuts.valueCycle ?? "V"})`}
               aria-label="Value Study Modes"
               aria-expanded={compactStudyOpen}
               onClick={() => {
@@ -1160,7 +1619,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
             <button
               type="button"
               className={`compact-dock-btn ${state.camera.flip_h ? "is-active" : ""}`}
-              title="Flip Horizontal"
+              title={`Flip Horizontal (${shortcuts.flipH ?? "M"})`}
               aria-label="Flip Horizontal"
               aria-pressed={state.camera.flip_h}
               onClick={onToggleFlipH}
@@ -1170,7 +1629,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
             <button
               type="button"
               className={`compact-dock-btn ${state.camera.locked ? "is-active" : ""}`}
-              title="Lock Camera"
+              title={`Lock Camera (${shortcuts.toggleCameraLock ?? "L"})`}
               aria-label="Lock Camera"
               aria-pressed={state.camera.locked}
               onClick={onToggleCameraLock}
@@ -1180,7 +1639,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
             <button
               type="button"
               className="compact-dock-btn"
-              title="Copy Transparent PNG"
+              title={`Copy Transparent PNG (${shortcuts.copyPng ?? "Ctrl+C"})`}
               aria-label="Copy Transparent PNG"
               onClick={onCopyPngClipboard}
             >
@@ -1229,6 +1688,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
                   state.value_study.value_mode === "oklab" ? "is-active" : ""
                 }`}
                 aria-pressed={state.value_study.value_mode === "oklab"}
+                title={`Cycle Value Mode (${shortcuts.valueCycle ?? "V"})`}
                 onClick={() =>
                   onSetValueMode(
                     state.value_study.value_mode === "oklab" ? "off" : "oklab"
@@ -1244,6 +1704,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
                   state.value_study.value_mode === "notan_3t" ? "is-active" : ""
                 }`}
                 aria-pressed={state.value_study.value_mode === "notan_3t"}
+                title="Toggle 3-Tone Notan"
                 onClick={() =>
                   onSetValueMode(
                     state.value_study.value_mode === "notan_3t" ? "off" : "notan_3t"
@@ -1257,6 +1718,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
                 type="button"
                 className={`hud-btn ${state.value_study.squint_enabled ? "is-active" : ""}`}
                 aria-pressed={state.value_study.squint_enabled}
+                title={`Squint Blur (${shortcuts.toggleSquint ?? "Q"})`}
                 onClick={onToggleSquint}
               >
                 <IconSquint size={13} />
@@ -1273,6 +1735,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
                     state.value_study.value_mode === vm.id ? "is-active" : ""
                   }`}
                   aria-pressed={state.value_study.value_mode === vm.id}
+                  title={`Value Mode: ${vm.label} (Cycle: ${shortcuts.valueCycle ?? "V"})`}
                   onClick={() => onSetValueMode(vm.id)}
                 >
                   {vm.label}
@@ -1284,6 +1747,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
                   state.value_study.terminator_enabled ? "is-active" : ""
                 }`}
                 aria-pressed={state.value_study.terminator_enabled}
+                title={`Shadow Terminator Line (${shortcuts.toggleTerminator ?? "T"})`}
                 onClick={onToggleTerminator}
               >
                 <IconTerminator size={13} />
@@ -1293,6 +1757,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
                 type="button"
                 className={`hud-btn ${state.value_study.squint_enabled ? "is-active" : ""}`}
                 aria-pressed={state.value_study.squint_enabled}
+                title={`Squint Blur (${shortcuts.toggleSquint ?? "Q"})`}
                 onClick={onToggleSquint}
               >
                 <IconSquint size={13} />
@@ -1316,7 +1781,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
                   state.camera.projection === "ortho" ? "is-active" : ""
                 }`}
                 aria-pressed={state.camera.projection === "ortho"}
-                title="Toggle Perspective / Orthographic"
+                title={`Toggle Perspective / Orthographic (${shortcuts.toggleOrtho ?? "O"})`}
                 onClick={() =>
                   onSetProjection(
                     state.camera.projection === "ortho" ? "perspective" : "ortho"
@@ -1345,7 +1810,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
             type="button"
             className={`hud-btn ${state.camera.flip_h ? "is-active" : ""}`}
             aria-pressed={state.camera.flip_h}
-            title="Flip Horizontal"
+            title={`Flip Horizontal (${shortcuts.flipH ?? "M"})`}
             onClick={onToggleFlipH}
           >
             <IconFlipH size={13} />
@@ -1355,7 +1820,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
             type="button"
             className={`hud-btn ${state.camera.locked ? "is-active" : ""}`}
             aria-pressed={state.camera.locked}
-            title="Lock Camera"
+            title={`Lock Camera (${shortcuts.toggleCameraLock ?? "L"})`}
             onClick={onToggleCameraLock}
           >
             {state.camera.locked ? <IconLock size={13} /> : <IconUnlock size={13} />}
@@ -1365,7 +1830,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
             type="button"
             className={`hud-btn ${eyedropperActive ? "is-active" : ""}`}
             aria-pressed={eyedropperActive}
-            title="Pixel Value Eyedropper"
+            title={`Pixel Value Eyedropper (${shortcuts.toggleEyedropper ?? "I"})`}
             onClick={onToggleEyedropper}
           >
             <IconEyedropper size={13} />
@@ -1399,7 +1864,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
           <button
             type="button"
             className="hud-btn"
-            title="Reset Camera View Only"
+            title={`Reset Camera View Only (${shortcuts.resetCamera ?? "R"})`}
             onClick={onResetCamera}
           >
             <IconReset size={13} />
@@ -1423,3 +1888,5 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
     </main>
   );
 };
+
+export const ViewportCanvas = React.memo(ViewportCanvasInner);

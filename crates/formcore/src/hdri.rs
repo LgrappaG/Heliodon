@@ -1,6 +1,8 @@
 //! Procedural equirectangular studio HDRI generators matching `assets/manifest.json`.
 
+use std::collections::HashMap;
 use std::f32::consts::{PI, TAU};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use glam::Vec3;
 
@@ -15,16 +17,23 @@ pub fn generate_procedural_hdri(index: u32, width: u32, height: u32) -> Vec<[f32
     let h = height.max(2);
     let mut pixels = Vec::with_capacity((w * h) as usize);
 
+    let mut sin_phi = Vec::with_capacity(w as usize);
+    let mut cos_phi = Vec::with_capacity(w as usize);
+    for x in 0..w {
+        let u = (x as f32 + 0.5) / w as f32;
+        let phi = (u - 0.5) * TAU;
+        sin_phi.push(phi.sin());
+        cos_phi.push(phi.cos());
+    }
+
     for y in 0..h {
         let v = (y as f32 + 0.5) / h as f32;
         let theta = v * PI; // 0 = +Y zenith, PI = -Y nadir
         let sin_t = theta.sin();
         let cos_t = theta.cos();
 
-        for x in 0..w {
-            let u = (x as f32 + 0.5) / w as f32;
-            let phi = (u - 0.5) * TAU;
-            let dir = Vec3::new(sin_t * phi.sin(), cos_t, sin_t * phi.cos()).normalize();
+        for x in 0..w as usize {
+            let dir = Vec3::new(sin_t * sin_phi[x], cos_t, sin_t * cos_phi[x]);
             let rgb = eval_hdri_dir(index, dir);
             pixels.push([rgb.x, rgb.y, rgb.z, 1.0]);
         }
@@ -32,33 +41,43 @@ pub fn generate_procedural_hdri(index: u32, width: u32, height: u32) -> Vec<[f32
     pixels
 }
 
-fn softbox_lobe(dir: Vec3, center: Vec3, sharpness: f32, color: Vec3) -> Vec3 {
-    let d = dir.dot(center.normalize()).max(0.0);
+#[inline]
+fn softbox_lobe(dir: Vec3, unit_center: Vec3, sharpness: f32, color: Vec3) -> Vec3 {
+    let d = dir.dot(unit_center).max(0.0);
     color * d.powf(sharpness)
 }
 
 fn eval_hdri_dir(index: u32, dir: Vec3) -> Vec3 {
+    // Pre-normalized lobe centers (eliminating 65,536+ redundant .normalize() calls).
+    const C0_OVERHEAD: Vec3 = Vec3::new(0.250_537_1, 0.881_890_6, 0.400_859_36);
+    const C0_BOUNCE: Vec3 = Vec3::new(-0.569_802_9, -0.455_842_32, 0.683_763_44);
+    const C1_WIN: Vec3 = Vec3::new(0.549_450_55, 0.619_380_6, 0.559_440_55);
+    const C1_FLOOR: Vec3 = Vec3::new(-0.212_132_03, -0.954_594_14, 0.212_132_03);
+    const C2_RIM: Vec3 = Vec3::new(-0.647_418_5, 0.348_609_95, -0.677_299_35);
+    const C2_FILL: Vec3 = Vec3::new(0.611_620_8, 0.203_873_6, 0.764_526);
+    const C3_SUN: Vec3 = Vec3::new(0.749_625_3, 0.279_860_1, 0.599_700_2);
+
     let up_hemi = (dir.y * 0.5 + 0.5).clamp(0.0, 1.0);
     match index % 4 {
         // 0: Softbox Dome — neutral studio ceiling softbox + soft wrap fill
         0 => {
             let base = Vec3::new(0.14, 0.15, 0.17).lerp(Vec3::new(0.46, 0.48, 0.52), up_hemi);
-            let overhead = softbox_lobe(dir, Vec3::new(0.25, 0.88, 0.40), 8.0, Vec3::splat(2.4));
-            let bounce = softbox_lobe(dir, Vec3::new(-0.5, -0.4, 0.6), 3.0, Vec3::new(0.28, 0.27, 0.26));
+            let overhead = softbox_lobe(dir, C0_OVERHEAD, 8.0, Vec3::splat(2.4));
+            let bounce = softbox_lobe(dir, C0_BOUNCE, 3.0, Vec3::new(0.28, 0.27, 0.26));
             base + overhead + bounce
         }
         // 1: North Light — cool north window + warm studio floor bounce
         1 => {
             let sky = Vec3::new(0.10, 0.11, 0.13).lerp(Vec3::new(0.42, 0.50, 0.65), up_hemi);
-            let window = softbox_lobe(dir, Vec3::new(0.55, 0.62, 0.56), 10.0, Vec3::new(2.2, 2.5, 3.0));
-            let floor = softbox_lobe(dir, Vec3::new(-0.2, -0.9, 0.2), 2.5, Vec3::new(0.32, 0.26, 0.20));
+            let window = softbox_lobe(dir, C1_WIN, 10.0, Vec3::new(2.2, 2.5, 3.0));
+            let floor = softbox_lobe(dir, C1_FLOOR, 2.5, Vec3::new(0.32, 0.26, 0.20));
             sky + window + floor
         }
         // 2: Warm Rim — moody dark studio with warm amber kicker and cool ambient
         2 => {
             let ambient = Vec3::new(0.07, 0.08, 0.11).lerp(Vec3::new(0.18, 0.21, 0.28), up_hemi);
-            let rim = softbox_lobe(dir, Vec3::new(-0.65, 0.35, -0.68), 14.0, Vec3::new(3.4, 1.9, 0.85));
-            let fill = softbox_lobe(dir, Vec3::new(0.6, 0.2, 0.75), 4.0, Vec3::new(0.35, 0.42, 0.58));
+            let rim = softbox_lobe(dir, C2_RIM, 14.0, Vec3::new(3.4, 1.9, 0.85));
+            let fill = softbox_lobe(dir, C2_FILL, 4.0, Vec3::new(0.35, 0.42, 0.58));
             ambient + rim + fill
         }
         // 3: Golden Sky — golden-hour sun horizon + cobalt zenith
@@ -66,10 +85,28 @@ fn eval_hdri_dir(index: u32, dir: Vec3) -> Vec3 {
             let horizon = (1.0 - dir.y.abs()).powf(3.0);
             let sky = Vec3::new(0.16, 0.15, 0.16).lerp(Vec3::new(0.24, 0.38, 0.68), up_hemi);
             let glow = Vec3::new(0.85, 0.50, 0.22) * horizon * 0.55;
-            let sun = softbox_lobe(dir, Vec3::new(0.75, 0.28, 0.60), 18.0, Vec3::new(3.8, 2.5, 1.25));
+            let sun = softbox_lobe(dir, C3_SUN, 18.0, Vec3::new(3.8, 2.5, 1.25));
             sky + glow + sun
         }
     }
+}
+
+/// Returns a process-cached `PrefilteredIbl` for any of the 4 built-in procedural studio HDRIs.
+pub fn cached_procedural_ibl(index: u32, ibl_w: u32, ibl_h: u32) -> Arc<PrefilteredIbl> {
+    static CACHE: OnceLock<RwLock<HashMap<(u32, u32, u32), Arc<PrefilteredIbl>>>> = OnceLock::new();
+    let key = (index % 4, ibl_w.max(4), ibl_h.max(2));
+    let lock = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Ok(guard) = lock.read() {
+        if let Some(hit) = guard.get(&key) {
+            return Arc::clone(hit);
+        }
+    }
+    let pixels = generate_procedural_hdri(key.0, key.1, key.2);
+    let built = Arc::new(build_prefiltered_ibl(key.1, key.2, &pixels, key.1, key.2));
+    if let Ok(mut guard) = lock.write() {
+        return Arc::clone(guard.entry(key).or_insert_with(|| Arc::clone(&built)));
+    }
+    built
 }
 
 /// Single equirectangular mip level stored as linear RGBA32F pixels.
@@ -90,23 +127,13 @@ pub struct PrefilteredIbl {
 }
 
 #[inline]
-fn equirect_dir(u: f32, v: f32) -> (Vec3, f32) {
-    let theta = v * PI;
-    let sin_t = theta.sin();
-    let cos_t = theta.cos();
-    let phi = (u - 0.5) * TAU;
-    let dir = Vec3::new(sin_t * phi.sin(), cos_t, sin_t * phi.cos()).normalize();
-    (dir, sin_t)
-}
-
-#[inline]
 fn sample_equirect_bilinear(
     src_w: u32,
     src_h: u32,
     src_pixels: &[[f32; 4]],
     dir: Vec3,
 ) -> [f32; 3] {
-    let d = dir.normalize_or_zero();
+    let d = dir;
     let phi = d.x.atan2(d.z);
     let theta = d.y.clamp(-1.0, 1.0).acos();
     let u = (phi / TAU + 0.5).rem_euclid(1.0);
@@ -214,15 +241,25 @@ pub fn compute_sh_irradiance(
     let d_u = TAU / sw as f32;
     let d_v = PI / sh as f32;
 
+    let mut sin_phi_src = Vec::with_capacity(sw as usize);
+    let mut cos_phi_src = Vec::with_capacity(sw as usize);
+    for x in 0..sw {
+        let phi = ((x as f32 + 0.5) / sw as f32 - 0.5) * TAU;
+        sin_phi_src.push(phi.sin());
+        cos_phi_src.push(phi.cos());
+    }
+
     let mut coeffs = [[0.0_f32; 3]; 9];
     for y in 0..sh {
-        let v = (y as f32 + 0.5) / sh as f32;
-        for x in 0..sw {
-            let u = (x as f32 + 0.5) / sw as f32;
-            let (dir, sin_t) = equirect_dir(u, v);
-            let d_omega = d_u * d_v * sin_t;
+        let theta = ((y as f32 + 0.5) / sh as f32) * PI;
+        let sin_t = theta.sin();
+        let cos_t = theta.cos();
+        let d_omega = d_u * d_v * sin_t;
+        let row_base = (y * sw) as usize;
+        for x in 0..sw as usize {
+            let dir = Vec3::new(sin_t * sin_phi_src[x], cos_t, sin_t * cos_phi_src[x]);
             let basis = sh_basis_9(dir);
-            let px = src_pixels[(y * sw + x) as usize];
+            let px = src_pixels[row_base + x];
             let r = px[0].max(0.0);
             let g = px[1].max(0.0);
             let b = px[2].max(0.0);
@@ -250,12 +287,21 @@ pub fn compute_sh_irradiance(
 
     let ow = out_w.max(2);
     let oh = out_h.max(1);
+    let mut sin_phi_out = Vec::with_capacity(ow as usize);
+    let mut cos_phi_out = Vec::with_capacity(ow as usize);
+    for x in 0..ow {
+        let phi = ((x as f32 + 0.5) / ow as f32 - 0.5) * TAU;
+        sin_phi_out.push(phi.sin());
+        cos_phi_out.push(phi.cos());
+    }
+
     let mut out = Vec::with_capacity((ow * oh) as usize);
     for y in 0..oh {
-        let v = (y as f32 + 0.5) / oh as f32;
-        for x in 0..ow {
-            let u = (x as f32 + 0.5) / ow as f32;
-            let (dir, _) = equirect_dir(u, v);
+        let theta = ((y as f32 + 0.5) / oh as f32) * PI;
+        let sin_t = theta.sin();
+        let cos_t = theta.cos();
+        for x in 0..ow as usize {
+            let dir = Vec3::new(sin_t * sin_phi_out[x], cos_t, sin_t * cos_phi_out[x]);
             let basis = sh_basis_9(dir);
             let mut rgb = [0.0_f32; 3];
             for k in 0..9 {
@@ -278,20 +324,6 @@ fn radical_inverse_vdc(mut bits: u32) -> f32 {
     bits = ((bits & 0x0F0F_0F0F) << 4) | ((bits & 0xF0F0_F0F0) >> 4);
     bits = ((bits & 0x00FF_00FF) << 8) | ((bits & 0xFF00_FF00) >> 8);
     (bits as f32) * 2.328_306_4e-10
-}
-
-#[inline]
-fn importance_sample_ggx(xi_x: f32, xi_y: f32, n: Vec3, roughness: f32) -> Vec3 {
-    let a = roughness * roughness;
-    let phi = TAU * xi_x;
-    let cos_theta = ((1.0 - xi_y) / (1.0 + (a * a - 1.0) * xi_y).max(1e-6)).sqrt();
-    let sin_theta = (1.0 - cos_theta * cos_theta).max(0.0).sqrt();
-
-    let h_tan = Vec3::new(phi.cos() * sin_theta, phi.sin() * sin_theta, cos_theta);
-    let up = if n.z.abs() < 0.999 { Vec3::Z } else { Vec3::X };
-    let tangent = up.cross(n).normalize();
-    let bitangent = n.cross(tangent);
-    (tangent * h_tan.x + bitangent * h_tan.y + n * h_tan.z).normalize()
 }
 
 /// Builds a Karis GGX prefiltered specular mip chain + SH diffuse irradiance map from an equirectangular HDRI.
@@ -320,27 +352,51 @@ pub fn build_prefiltered_ibl(
     });
 
     const SAMPLE_COUNT: u32 = 32;
+    let mut sin_phi_buf = Vec::new();
+    let mut cos_phi_buf = Vec::new();
     for m in 1..mip_count {
         let mw = (base_w >> m).max(1);
         let mh = (base_h >> m).max(1);
         let roughness = (m as f32 / (mip_count - 1).max(1) as f32).clamp(0.04, 1.0);
         let mut mip_pixels = Vec::with_capacity((mw * mh) as usize);
 
+        sin_phi_buf.clear();
+        cos_phi_buf.clear();
+        for x in 0..mw {
+            let phi = ((x as f32 + 0.5) / mw as f32 - 0.5) * TAU;
+            sin_phi_buf.push(phi.sin());
+            cos_phi_buf.push(phi.cos());
+        }
+
+        // Precompute GGX tangent-space sample directions per mip level (32x instead of 32 * mw * mh).
+        let a = roughness * roughness;
+        let a2_minus_1 = a * a - 1.0;
+        let mut h_tan_samples = [Vec3::ZERO; SAMPLE_COUNT as usize];
+        for s in 0..SAMPLE_COUNT {
+            let xi_x = s as f32 / SAMPLE_COUNT as f32;
+            let xi_y = radical_inverse_vdc(s);
+            let phi = TAU * xi_x;
+            let cos_theta = ((1.0 - xi_y) / (1.0 + a2_minus_1 * xi_y).max(1e-6)).sqrt();
+            let sin_theta = (1.0 - cos_theta * cos_theta).max(0.0).sqrt();
+            h_tan_samples[s as usize] =
+                Vec3::new(phi.cos() * sin_theta, phi.sin() * sin_theta, cos_theta);
+        }
+
         for y in 0..mh {
-            let v = (y as f32 + 0.5) / mh as f32;
-            for x in 0..mw {
-                let u = (x as f32 + 0.5) / mw as f32;
-                let (n, _) = equirect_dir(u, v);
-                let r_vec = n;
-                let view_vec = r_vec;
+            let theta = ((y as f32 + 0.5) / mh as f32) * PI;
+            let sin_t = theta.sin();
+            let cos_t = theta.cos();
+            for x in 0..mw as usize {
+                let n = Vec3::new(sin_t * sin_phi_buf[x], cos_t, sin_t * cos_phi_buf[x]);
+                let up = if n.z.abs() < 0.999 { Vec3::Z } else { Vec3::X };
+                let tangent = up.cross(n).normalize();
+                let bitangent = n.cross(tangent);
 
                 let mut prefiltered = [0.0_f32; 3];
                 let mut total_w = 0.0_f32;
-                for s in 0..SAMPLE_COUNT {
-                    let xi_x = s as f32 / SAMPLE_COUNT as f32;
-                    let xi_y = radical_inverse_vdc(s);
-                    let h = importance_sample_ggx(xi_x, xi_y, n, roughness);
-                    let l = (2.0 * view_vec.dot(h) * h - view_vec).normalize_or_zero();
+                for h_tan in h_tan_samples {
+                    let h = (tangent * h_tan.x + bitangent * h_tan.y + n * h_tan.z).normalize();
+                    let l = 2.0 * n.dot(h) * h - n;
                     let ndotl = n.dot(l);
                     if ndotl > 0.0 {
                         let sample = sample_equirect_bilinear(base_w, base_h, &base_pixels, l);
@@ -351,10 +407,11 @@ pub fn build_prefiltered_ibl(
                     }
                 }
                 if total_w > 1e-5 {
+                    let inv_w = 1.0 / total_w;
                     mip_pixels.push([
-                        prefiltered[0] / total_w,
-                        prefiltered[1] / total_w,
-                        prefiltered[2] / total_w,
+                        prefiltered[0] * inv_w,
+                        prefiltered[1] * inv_w,
+                        prefiltered[2] * inv_w,
                         1.0,
                     ]);
                 } else {

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
+
 from .qt_compat import (
     ANTIALIASING,
     NO_BRUSH,
@@ -20,6 +22,7 @@ from .qt_compat import (
 )
 
 
+@lru_cache(maxsize=32)
 def render_brand_pixmap(size: int = 18, theme_name: str = "dark_studio", dpr: float = 1.0) -> QPixmap:
     """Renders Logo A (Gnomon Monolith 'H') matching desktop IconBrand 1:1."""
     del theme_name  # signature kept for caller compatibility
@@ -85,6 +88,7 @@ def _pen(color_hex: str, stroke: float) -> QPen:
     return pen
 
 
+@lru_cache(maxsize=256)
 def render_icon_pixmap(name: str, color_hex: str, size: int = 16) -> QPixmap:
     """Renders a crisp 1.6px vector icon onto a transparent QPixmap."""
     pm = QPixmap(size, size)
@@ -338,6 +342,7 @@ def render_icon_pixmap(name: str, color_hex: str, size: int = 16) -> QPixmap:
     return pm
 
 
+@lru_cache(maxsize=256)
 def render_icon(name: str, color_hex: str, size: int = 16) -> QIcon:
     """Builds a QIcon from `render_icon_pixmap`."""
     return QIcon(render_icon_pixmap(name, color_hex, size))

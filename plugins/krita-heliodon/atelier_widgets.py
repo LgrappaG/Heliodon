@@ -24,6 +24,7 @@ from .qt_compat import (
     KEY_RIGHT,
     KEY_UP,
     LEFT_BUTTON,
+    MOD_ALT,
     MOD_SHIFT,
     NO_FRAME,
     NO_PEN,
@@ -72,6 +73,18 @@ def _quantize(val: float, minimum: float, maximum: float, step: float) -> float:
     return round(clamped, 6)
 
 
+class _ScrubLineEdit(QLineEdit):
+    """Inline numeric editor that cleanly emits `escape_pressed` on Esc."""
+
+    escape_pressed = pyqtSignal()
+
+    def keyPressEvent(self, ev: object) -> None:
+        if hasattr(ev, "key") and ev.key() == KEY_ESCAPE:
+            self.escape_pressed.emit()
+            return
+        super().keyPressEvent(ev)  # type: ignore[arg-type]
+
+
 class ScrubSlider(QWidget):
     """Machined 4px hairline scrub bar (.pro-scrub): filled track + 2px needle, ZERO circle thumbs."""
 
@@ -111,7 +124,10 @@ class ScrubSlider(QWidget):
         self._dragging = False
         self._drag_moved = False
         self._drag_start_x = 0.0
+        self._drag_last_x = 0.0
         self._drag_start_val = self._value
+        self._drag_accum_val = self._value
+        self._cancel_edit = False
         self._val_rect = QRectF()
 
         self.setMouseTracking(True)
@@ -120,12 +136,13 @@ class ScrubSlider(QWidget):
         self.setSizePolicy(POLICY_EXPANDING, POLICY_FIXED)
         self.setFixedHeight(32 if simple_mode else 28)
 
-        self._editor = QLineEdit(self)
+        self._editor = _ScrubLineEdit(self)
         self._editor.setVisible(False)
         self._editor.setAlignment(ALIGN_RIGHT)
         self._editor.setObjectName("TextInput")
         self._editor.returnPressed.connect(self._commit_inline_edit)
         self._editor.editingFinished.connect(self._cancel_or_commit_edit)
+        self._editor.escape_pressed.connect(self._cancel_inline_edit)
 
     def set_theme(self, theme_name: str, simple_mode: bool | None = None) -> None:
         self._theme = theme_name
@@ -182,10 +199,17 @@ class ScrubSlider(QWidget):
         self._dragging = True
         self._drag_moved = False
         self._drag_start_x = x
+        self._drag_last_x = x
         self._drag_start_val = self._value
+        self._drag_accum_val = self._value
+        if mods & MOD_ALT:
+            self.gesture_started.emit()
+            self.set_value(self._default, emit=True)
+            self.gesture_finished.emit()
+            self._dragging = False
+            self.update()
+            return
         self.gesture_started.emit()
-        if not shift_held:
-            self.set_value(self._value_from_x(x), emit=True)
         self.update()
 
     def mouseMoveEvent(self, ev: object) -> None:
@@ -193,17 +217,21 @@ class ScrubSlider(QWidget):
         if not self._dragging:
             self.setCursor(CURSOR_POINTING if self._val_rect.contains(x, y) else CURSOR_SIZE_HOR)
             return
-        dx = x - self._drag_start_x
-        if abs(dx) > 2.0:
+        step_dx = x - self._drag_last_x
+        self._drag_last_x = x
+        if abs(x - self._drag_start_x) > 2.0:
             self._drag_moved = True
+        if step_dx == 0.0:
+            return
         mods = ev.modifiers() if hasattr(ev, "modifiers") else 0
-        if mods & MOD_SHIFT:
-            span = (self._max - self._min) or 1.0
-            width = max(80.0, float(self.width()))
-            nxt = self._drag_start_val + (dx / width) * span * 0.2
-            self.set_value(nxt, emit=True)
-        else:
-            self.set_value(self._value_from_x(x), emit=True)
+        mult = 0.2 if (mods & MOD_SHIFT) else 1.0
+        span = (self._max - self._min) or 1.0
+        width = max(80.0, float(self.width()) - 2.0)
+        self._drag_accum_val = max(
+            self._min,
+            min(self._max, self._drag_accum_val + (step_dx / width) * span * mult),
+        )
+        self.set_value(self._drag_accum_val, emit=True)
 
     def mouseReleaseEvent(self, _ev: object) -> None:
         if not self._dragging:
@@ -223,6 +251,12 @@ class ScrubSlider(QWidget):
 
     def keyPressEvent(self, ev: object) -> None:
         key = ev.key() if hasattr(ev, "key") else None
+        if self._dragging and key == KEY_ESCAPE:
+            self._dragging = False
+            self.set_value(self._drag_start_val, emit=True)
+            self.gesture_finished.emit()
+            self.update()
+            return
         mods = ev.modifiers() if hasattr(ev, "modifiers") else 0
         mult = 10.0 if (mods & MOD_SHIFT) else 1.0
         if key in (KEY_RIGHT, KEY_UP):
@@ -238,7 +272,13 @@ class ScrubSlider(QWidget):
         else:
             super().keyPressEvent(ev)  # type: ignore[arg-type]
 
+    def _cancel_inline_edit(self) -> None:
+        self._cancel_edit = True
+        self._editor.setVisible(False)
+        self.setFocus()
+
     def _open_inline_edit(self) -> None:
+        self._cancel_edit = False
         self._editor.setText(f"{self._value:.{self._decimals}f}")
         self._editor.setVisible(True)
         self._editor.setFocus()
@@ -246,6 +286,10 @@ class ScrubSlider(QWidget):
 
     def _commit_inline_edit(self) -> None:
         if not self._editor.isVisible():
+            return
+        if self._cancel_edit:
+            self._cancel_edit = False
+            self._editor.setVisible(False)
             return
         raw = self._editor.text().strip().replace(",", ".")
         self._editor.setVisible(False)
@@ -671,6 +715,7 @@ class OverlayPopover(QFrame):
         super().__init__(parent)
         self.setObjectName("PopoverScrim")
         self.setAttribute(WA_STYLED_BG, True)
+        self.setFocusPolicy(STRONG_FOCUS)
         self.setVisible(False)
 
         outer = QVBoxLayout(self)

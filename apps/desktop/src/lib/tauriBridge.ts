@@ -1,12 +1,17 @@
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
+  isHandAsset,
   normalizeLegacyState,
   type GizmoActionResult,
+  type HandFingerIndex,
+  type HandPresetId,
   type HeliodonState,
   type MeshOptimizationReport,
   type PresetFile,
+  type ProjectedFingerCapsule,
   type ProjectedGizmoPoint,
+  type ThumbIkDragResponse,
   type UserModelInfo,
 } from "../types/heliodon";
 
@@ -66,11 +71,14 @@ export async function renderNativePreviewRgba8(
   };
 }
 
-export async function setRenderQuality(msaaEnabled: boolean): Promise<void> {
+export async function setRenderQuality(
+  msaaEnabled: boolean,
+  shadowMapSize?: number
+): Promise<void> {
   if (!isTauriRuntime()) {
     return;
   }
-  await invoke<void>("set_render_quality", { msaaEnabled });
+  await invoke<void>("set_render_quality", { msaaEnabled, shadowMapSize });
 }
 
 export async function trimIdleMemory(): Promise<void> {
@@ -235,6 +243,28 @@ export async function nativeGizmoPointerEnter(
   });
 }
 
+export interface ViewportOverlaysPayload {
+  gizmoPoints: ProjectedGizmoPoint[];
+  handFingers: ProjectedFingerCapsule[];
+}
+
+export async function nativeViewportOverlays(
+  state: HeliodonState,
+  viewW: number,
+  viewH: number,
+  includeHand: boolean
+): Promise<ViewportOverlaysPayload | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+  return invoke<ViewportOverlaysPayload>("native_viewport_overlays", {
+    stateJson: JSON.stringify(state),
+    viewW,
+    viewH,
+    includeHand,
+  });
+}
+
 export async function nativeGizmoProjectedPoints(
   state: HeliodonState,
   viewW: number,
@@ -347,6 +377,13 @@ export async function importMeshFromPath(
   return payload;
 }
 
+interface ImportedMeshSummaryDto {
+  assetId: string;
+  vertexCount: number;
+  indexCount: number;
+  optimizationReport?: MeshOptimizationReport | null;
+}
+
 export async function importMeshBytes(
   file: File,
   optimizeEnabled = true,
@@ -363,16 +400,22 @@ export async function importMeshBytes(
       indicesBytes: new Uint8Array(),
     };
   }
-  const bytes = Array.from(new Uint8Array(await file.arrayBuffer()));
-  const raw = await invoke<ArrayBuffer>("import_mesh_bytes", {
-    filename: file.name,
-    bytes,
-    optimizeEnabled,
-    maxTris,
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const summary = await invoke<ImportedMeshSummaryDto>("import_mesh_bytes", bytes, {
+    headers: {
+      "x-file-name": encodeURIComponent(file.name),
+      "x-optimize-enabled": String(optimizeEnabled),
+      "x-max-tris": String(maxTris),
+    },
   });
-  const payload = decodeMeshFrame(raw);
-  payload.optimizationReport = await invoke<MeshOptimizationReport | null>("get_last_mesh_report");
-  return payload;
+  return {
+    assetId: summary.assetId,
+    vertexCount: summary.vertexCount,
+    indexCount: summary.indexCount,
+    verticesBytes: new Uint8Array(),
+    indicesBytes: new Uint8Array(),
+    optimizationReport: summary.optimizationReport ?? null,
+  };
 }
 
 export async function listUserModels(): Promise<UserModelInfo[]> {
@@ -410,10 +453,11 @@ export async function importHdriBytes(file: File): Promise<string> {
   if (!isTauriRuntime()) {
     return file.name;
   }
-  const bytes = Array.from(new Uint8Array(await file.arrayBuffer()));
-  return invoke<string>("import_hdri_bytes", {
-    filename: file.name,
-    bytes,
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  return invoke<string>("import_hdri_bytes", bytes, {
+    headers: {
+      "x-file-name": encodeURIComponent(file.name),
+    },
   });
 }
 
@@ -512,6 +556,7 @@ export async function savePresetAtomic(
       material: state.material,
       camera: state.camera,
       value_study: state.value_study,
+      hand_pose: isHandAsset(state.asset.asset_id) ? state.asset.hand_pose : undefined,
     };
     const next = [...readLocalPresets().filter((p) => p.id !== id), entry];
     writeLocalPresets(next);
@@ -592,4 +637,86 @@ export async function writeSessionSync(state: HeliodonState): Promise<HeliodonSt
     stateJson: JSON.stringify(state),
   });
   return normalizeLegacyState(JSON.parse(json) as HeliodonState);
+}
+
+export async function setHandPoseParam(
+  state: HeliodonState,
+  param: string,
+  value: number,
+  finger: HandFingerIndex | null = null
+): Promise<HeliodonState | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+  const json = await invoke<string>("set_hand_pose_param", {
+    stateJson: JSON.stringify(state),
+    param,
+    value,
+    finger,
+  });
+  return normalizeLegacyState(JSON.parse(json) as HeliodonState);
+}
+
+export async function applyHandPreset(
+  state: HeliodonState,
+  presetId: HandPresetId
+): Promise<HeliodonState | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+  const json = await invoke<string>("apply_hand_preset", {
+    stateJson: JSON.stringify(state),
+    presetId,
+  });
+  return normalizeLegacyState(JSON.parse(json) as HeliodonState);
+}
+
+export async function resetHandPose(state: HeliodonState): Promise<HeliodonState | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+  const json = await invoke<string>("reset_hand_pose", {
+    stateJson: JSON.stringify(state),
+  });
+  return normalizeLegacyState(JSON.parse(json) as HeliodonState);
+}
+
+export async function nativeHandProjectedBones(
+  state: HeliodonState,
+  viewW: number,
+  viewH: number
+): Promise<ProjectedFingerCapsule[] | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+  return invoke<ProjectedFingerCapsule[]>("native_hand_projected_bones", {
+    stateJson: JSON.stringify(state),
+    viewW,
+    viewH,
+  });
+}
+
+export async function solveThumbIkDrag(
+  state: HeliodonState,
+  cursorX: number,
+  cursorY: number,
+  viewW: number,
+  viewH: number,
+  shiftHeld: boolean,
+  depthOffset: number,
+  anchorDepth: number | null
+): Promise<ThumbIkDragResponse | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+  return invoke<ThumbIkDragResponse | null>("solve_thumb_ik_drag", {
+    stateJson: JSON.stringify(state),
+    cursorX,
+    cursorY,
+    viewW,
+    viewH,
+    shiftHeld,
+    depthOffset,
+    anchorDepth,
+  });
 }

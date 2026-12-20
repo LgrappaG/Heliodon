@@ -35,16 +35,20 @@ from .qt_compat import (
     EVENT_KEY_RELEASE,
     EVENT_SHORTCUT_OVERRIDE,
     FONT_WEIGHT_SEMIBOLD,
+    IMAGE_FORMAT_ARGB32,
     IMAGE_FORMAT_RGBA8888,
     IODEVICE_WRITE_ONLY,
     KEY_1,
     KEY_2,
     KEY_3,
     KEY_ALT,
+    KEY_ESCAPE,
     KEY_G,
     KEY_I,
     KEY_M,
+    KEY_R,
     KEY_S,
+    KEY_SPACE,
     KEY_Y,
     KEY_Z,
     LEFT_BUTTON,
@@ -93,17 +97,19 @@ from .state_sync import (
     import_presets_bundle_json,
     list_user_models,
     stage_imported_model,
+    user_models_dir,
 )
 from .theme import build_krita_stylesheet, ensure_inter_fonts_loaded, get_palette
 
 try:
     from krita import DockWidget as KritaDockBase
-    from krita import Krita
+    from krita import Krita, ManagedColor
 except ImportError:  # Headless / standalone test import
     KritaDockBase = QDockWidget = QWidget  # type: ignore[assignment,misc]
     from .qt_compat import QDockWidget as KritaDockBase  # type: ignore[assignment,misc]
 
     Krita = None  # type: ignore[assignment]
+    ManagedColor = None  # type: ignore[assignment]
 
 KIND_LABELS = {0: "Key", 1: "Fill", 2: "Rim", 3: "Area", 4: "Point"}
 
@@ -121,28 +127,21 @@ def compute_orbit_delta_rad(
 
 
 def apply_png_opacity(png_bytes: bytes, opacity_pct: int) -> bytes:
-    """Scales PNG alpha uniformly by `opacity_pct` (10..100%) while keeping alpha=0 background intact."""
+    """Scales PNG alpha uniformly by `opacity_pct` (10..100%) using Qt C++ QPainter."""
     pct = max(10, min(100, int(opacity_pct)))
     if pct >= 100:
         return png_bytes
-    img = QImage.fromData(QByteArray(png_bytes), "PNG").convertToFormat(
-        IMAGE_FORMAT_RGBA8888
+    src_img = QImage.fromData(QByteArray(png_bytes), "PNG").convertToFormat(
+        IMAGE_FORMAT_ARGB32
     )
-    if img.isNull():
+    if src_img.isNull():
         return png_bytes
-    byte_len = qimage_byte_count(img)
-    if byte_len <= 0:
-        return png_bytes
-    bits = img.bits()
-    bits.setsize(byte_len)
-    rgba = bytearray(bits)
-    scale = pct / 100.0
-    for i in range(3, len(rgba), 4):
-        if rgba[i] > 0:
-            rgba[i] = max(1, min(255, int(round(rgba[i] * scale))))
-    out_img = QImage(
-        bytes(rgba), img.width(), img.height(), img.bytesPerLine(), IMAGE_FORMAT_RGBA8888
-    ).copy()
+    out_img = QImage(src_img.width(), src_img.height(), IMAGE_FORMAT_ARGB32)
+    out_img.fill(QColor(0, 0, 0, 0))
+    painter = QPainter(out_img)
+    painter.setOpacity(float(pct) / 100.0)
+    painter.drawImage(0, 0, src_img)
+    painter.end()
     buf = QBuffer()
     buf.open(IODEVICE_WRITE_ONLY)
     out_img.save(buf, "PNG")
@@ -156,7 +155,7 @@ class ViewportWidget(QWidget):
     def __init__(
         self,
         bridge: FormCoreBridge,
-        on_pixel_picked: Callable[[PickedPixel, bool], None],
+        on_pixel_picked: Callable[[PickedPixel, bool, bool], None],
         on_hotkey: Callable[[str, bool], None],
         on_native_changed: Callable[[], None],
         on_files_dropped: Callable[[list[Path]], None],
@@ -172,8 +171,12 @@ class ViewportWidget(QWidget):
         self._pixmap: QPixmap | None = None
         self._last_pos: tuple[float, float] | None = None
         self._drag_mode = "none"
+        self._space_held = False
         self._pending_dx = 0.0
         self._pending_dy = 0.0
+        self._pending_resize: tuple[int, int, float] | None = None
+        self._pending_hover: tuple[float, float, float, float, bool, bool, bool] | None = None
+        self._pending_probe: tuple[int, int] | None = None
         self._camera_locked = False
         self._flip_h = False
         self._invert_orbit_x = False
@@ -184,6 +187,8 @@ class ViewportWidget(QWidget):
         self._theme = "dark_studio"
         self._bg_color = "#1D1F24"
         self._drop_hover = False
+        self._toast_text = ""
+        self._idle_polls = 0
 
         self.setMinimumSize(180, 180)
         self.setMouseTracking(True)
@@ -195,6 +200,25 @@ class ViewportWidget(QWidget):
         self._coalesce_timer.setInterval(12)
         self._coalesce_timer.timeout.connect(self._flush_drag)
 
+        self._resize_timer = QTimer(self)
+        self._resize_timer.setSingleShot(True)
+        self._resize_timer.setInterval(40)
+        self._resize_timer.timeout.connect(self._flush_resize)
+
+        self._hover_timer = QTimer(self)
+        self._hover_timer.setSingleShot(True)
+        self._hover_timer.setInterval(16)
+        self._hover_timer.timeout.connect(self._flush_hover_move)
+
+        self._probe_timer = QTimer(self)
+        self._probe_timer.setSingleShot(True)
+        self._probe_timer.setInterval(16)
+        self._probe_timer.timeout.connect(self._flush_eyedropper_probe)
+
+        self._toast_timer = QTimer(self)
+        self._toast_timer.setSingleShot(True)
+        self._toast_timer.timeout.connect(self._clear_toast)
+
         self._fade_timer = QTimer(self)
         self._fade_timer.setInterval(16)
         self._fade_timer.timeout.connect(self._tick_fade)
@@ -204,13 +228,32 @@ class ViewportWidget(QWidget):
         self._poll_timer.timeout.connect(self._poll_frame)
         self._poll_timer.start()
 
-    def start_timers(self) -> None:
+    def wake_poll(self) -> None:
+        self._idle_polls = 0
+        if self._poll_timer.interval() != 16:
+            self._poll_timer.setInterval(16)
         if not self._poll_timer.isActive():
             self._poll_timer.start()
+
+    def show_toast(self, msg: str, duration_ms: int = 1800) -> None:
+        self._toast_text = str(msg)
+        self._toast_timer.start(max(400, int(duration_ms)))
+        self.update()
+
+    def _clear_toast(self) -> None:
+        self._toast_text = ""
+        self.update()
+
+    def start_timers(self) -> None:
+        self.wake_poll()
 
     def stop_timers(self) -> None:
         self._poll_timer.stop()
         self._coalesce_timer.stop()
+        self._resize_timer.stop()
+        self._hover_timer.stop()
+        self._probe_timer.stop()
+        self._toast_timer.stop()
         self._fade_timer.stop()
 
     def set_theme(self, theme_name: str) -> None:
@@ -295,12 +338,19 @@ class ViewportWidget(QWidget):
     def keyPressEvent(self, ev: object) -> None:
         key = ev.key() if hasattr(ev, "key") else None
         shift, _alt, ctrl = event_modifiers(ev)
-        if key == KEY_G:
+        self.wake_poll()
+        if key == KEY_SPACE:
+            self._space_held = True
+        elif key == KEY_G:
             self._on_hotkey("g", shift)
         elif key == KEY_M:
             self._on_hotkey("m", shift)
         elif key == KEY_I:
             self._on_hotkey("i", shift)
+        elif key == KEY_R:
+            self._on_hotkey("reset_cam", shift)
+        elif key == KEY_ESCAPE:
+            self._on_hotkey("esc", shift)
         elif key == KEY_S:
             self._on_hotkey("s", shift)
         elif ctrl and key == KEY_Z:
@@ -316,11 +366,27 @@ class ViewportWidget(QWidget):
         else:
             super().keyPressEvent(ev)  # type: ignore[arg-type]
 
+    def keyReleaseEvent(self, ev: object) -> None:
+        key = ev.key() if hasattr(ev, "key") else None
+        if key == KEY_SPACE:
+            self._space_held = False
+        super().keyReleaseEvent(ev)  # type: ignore[arg-type]
+
     def resizeEvent(self, ev: object) -> None:
         super().resizeEvent(ev)  # type: ignore[arg-type]
         dpr = self._dpr()
         w = max(64, int(round(self.width() * dpr)))
         h = max(64, int(round(self.height() * dpr)))
+        self._pending_resize = (w, h, dpr)
+        self.wake_poll()
+        if not self._resize_timer.isActive():
+            self._resize_timer.start()
+
+    def _flush_resize(self) -> None:
+        if self._pending_resize is None:
+            return
+        w, h, dpr = self._pending_resize
+        self._pending_resize = None
         try:
             self._bridge.resize(w, h, dpr)
         except FormCoreError:
@@ -377,13 +443,14 @@ class ViewportWidget(QWidget):
         h = max(1.0, float(self.height()))
         btn = ev.button() if hasattr(ev, "button") else LEFT_BUTTON
         shift, alt, ctrl = event_modifiers(ev)
+        self.wake_poll()
 
         if self._eyedropper_active and btn == LEFT_BUTTON:
             dpr = self._dpr()
             try:
                 px = self._bridge.pick_pixel(int(x * dpr), int(y * dpr))
                 if px.valid:
-                    self._on_pixel_picked(px, True)
+                    self._on_pixel_picked(px, True, shift)
             except FormCoreError:
                 pass
             return
@@ -399,16 +466,18 @@ class ViewportWidget(QWidget):
                 pass
             return
 
-        if btn == MIDDLE_BUTTON:
-            self._drag_mode = "none" if self._camera_locked else "pan"
-            if self._drag_mode == "pan":
-                try:
-                    self._bridge.begin_gesture()
-                except FormCoreError:
-                    self._drag_mode = "none"
+        if btn == LEFT_BUTTON and ctrl and alt:
+            try:
+                self._bridge.begin_gesture()
+                self._bridge.gizmo_place_highlight(x, y, w, h)
+                self._drag_mode = "highlight"
+                self._start_fade_if_needed()
+                self._on_native_changed()
+            except FormCoreError:
+                pass
             return
 
-        if self._gizmos_enabled:
+        if self._gizmos_enabled and not self._space_held:
             try:
                 hit = self._bridge.gizmo_pointer_down(x, y, w, h, 0, shift, alt, ctrl)
                 if hit >= 0:
@@ -419,8 +488,33 @@ class ViewportWidget(QWidget):
             except FormCoreError:
                 pass
 
+        if btn == MIDDLE_BUTTON or (btn == LEFT_BUTTON and (self._space_held or shift)):
+            if self._camera_locked:
+                self._drag_mode = "none"
+                self.show_toast("Camera is locked")
+                return
+            self._drag_mode = "pan"
+            try:
+                self._bridge.begin_gesture()
+            except FormCoreError:
+                self._drag_mode = "none"
+            return
+
+        if btn == LEFT_BUTTON and ctrl and not alt:
+            if self._camera_locked:
+                self._drag_mode = "none"
+                self.show_toast("Camera is locked")
+                return
+            self._drag_mode = "zoom"
+            try:
+                self._bridge.begin_gesture()
+            except FormCoreError:
+                self._drag_mode = "none"
+            return
+
         if self._camera_locked:
             self._drag_mode = "none"
+            self.show_toast("Camera is locked")
             return
         self._drag_mode = "orbit"
         try:
@@ -462,18 +556,16 @@ class ViewportWidget(QWidget):
         w = max(1.0, float(self.width()))
         h = max(1.0, float(self.height()))
         shift, alt, ctrl = event_modifiers(ev)
+        self.wake_poll()
 
         if self._eyedropper_active and self._drag_mode == "none":
             dpr = self._dpr()
-            try:
-                px = self._bridge.pick_pixel(int(x * dpr), int(y * dpr))
-                if px.valid:
-                    self._on_pixel_picked(px, False)
-            except FormCoreError:
-                pass
+            self._pending_probe = (int(x * dpr), int(y * dpr))
+            if not self._probe_timer.isActive():
+                self._probe_timer.start()
             return
 
-        if self._drag_mode in ("orbit", "pan") and self._last_pos is not None:
+        if self._drag_mode in ("orbit", "pan", "zoom") and self._last_pos is not None:
             dx = x - self._last_pos[0]
             dy = y - self._last_pos[1]
             self._last_pos = (x, y)
@@ -484,30 +576,71 @@ class ViewportWidget(QWidget):
             return
 
         self._last_pos = (x, y)
+        if self._drag_mode == "highlight":
+            try:
+                self._bridge.gizmo_place_highlight(x, y, w, h)
+                self._start_fade_if_needed()
+            except FormCoreError:
+                pass
+            return
+
         if not self._gizmos_enabled:
             return
+        if self._drag_mode == "gizmo":
+            try:
+                changed = self._bridge.gizmo_pointer_move(x, y, w, h, shift, alt, ctrl)
+                if changed:
+                    self._refresh_hover_info()
+                    self._start_fade_if_needed()
+            except FormCoreError:
+                pass
+            return
+        self._pending_hover = (x, y, w, h, shift, alt, ctrl)
+        if not self._hover_timer.isActive():
+            self._hover_timer.start()
+
+    def _flush_hover_move(self) -> None:
+        if self._pending_hover is None or not self._gizmos_enabled:
+            return
+        x, y, w, h, shift, alt, ctrl = self._pending_hover
+        self._pending_hover = None
         try:
             changed = self._bridge.gizmo_pointer_move(x, y, w, h, shift, alt, ctrl)
-            if changed or self._drag_mode == "gizmo":
+            if changed:
                 self._refresh_hover_info()
                 self._start_fade_if_needed()
         except FormCoreError:
             pass
 
+    def _flush_eyedropper_probe(self) -> None:
+        if self._pending_probe is None or not self._eyedropper_active:
+            return
+        px_x, px_y = self._pending_probe
+        self._pending_probe = None
+        try:
+            px = self._bridge.pick_pixel(px_x, px_y)
+            if px.valid:
+                self._on_pixel_picked(px, False, False)
+        except FormCoreError:
+            pass
+
     def mouseReleaseEvent(self, _ev: object) -> None:
         self._flush_drag()
+        prev_mode = self._drag_mode
         try:
-            if self._drag_mode == "gizmo":
+            if prev_mode == "gizmo":
                 self._bridge.gizmo_pointer_up()
                 self._refresh_hover_info()
                 self._start_fade_if_needed()
                 self._on_native_changed()
-            elif self._drag_mode in ("orbit", "pan"):
+            elif prev_mode in ("orbit", "pan", "zoom", "highlight"):
                 self._bridge.commit_gesture()
+                self._on_native_changed()
         except FormCoreError:
             pass
         self._drag_mode = "none"
         self._last_pos = None
+        self.wake_poll()
 
     def mouseDoubleClickEvent(self, ev: object) -> None:
         x, y = event_pos_f(ev)
@@ -529,6 +662,7 @@ class ViewportWidget(QWidget):
 
     def wheelEvent(self, ev: object) -> None:
         delta = wheel_delta_y(ev)
+        self.wake_poll()
         try:
             if (
                 self._gizmos_enabled
@@ -544,6 +678,9 @@ class ViewportWidget(QWidget):
                 return
             if not self._camera_locked:
                 self._bridge.camera_zoom(delta * 0.35)
+                self._on_native_changed()
+            else:
+                self.show_toast("Camera is locked")
         except FormCoreError:
             pass
 
@@ -557,6 +694,8 @@ class ViewportWidget(QWidget):
         try:
             if self._drag_mode == "pan":
                 self._bridge.camera_pan(-dx * 0.004, dy * 0.004)
+            elif self._drag_mode == "zoom":
+                self._bridge.camera_zoom(-dy * 0.025)
             elif self._drag_mode == "orbit":
                 d_yaw, d_pitch = compute_orbit_delta_rad(
                     dx,
@@ -570,18 +709,22 @@ class ViewportWidget(QWidget):
 
     def _poll_frame(self) -> None:
         try:
-            frame = self._bridge.poll_frame_rgba8()
+            res = self._bridge.poll_frame_zero_copy()
         except FormCoreError:
             return
-        if frame is None:
+        if res is None:
+            self._idle_polls += 1
+            if self._idle_polls > 30 and self._poll_timer.interval() < 120:
+                self._poll_timer.setInterval(120)
             return
-        img = QImage(
-            frame.rgba8,
-            frame.width,
-            frame.height,
-            frame.stride_bytes,
-            IMAGE_FORMAT_RGBA8888,
-        ).copy()
+        self._idle_polls = 0
+        if self._poll_timer.interval() != 16:
+            self._poll_timer.setInterval(16)
+        _seq, w, h, stride, mv = res
+        try:
+            img = QImage(mv, w, h, stride, IMAGE_FORMAT_RGBA8888)
+        except TypeError:
+            img = QImage(bytes(mv), w, h, stride, IMAGE_FORMAT_RGBA8888)
         img.setDevicePixelRatio(self._dpr())
         self._pixmap = QPixmap.fromImage(img)
         self.update()
@@ -622,6 +765,20 @@ class ViewportWidget(QWidget):
                 painter.setPen(QColor(c["text_primary"]))
                 painter.drawText(rx, ry, tw, th, ALIGN_CENTER, txt)
 
+        if self._toast_text:
+            painter.setRenderHint(ANTIALIASING, True)
+            painter.setFont(make_inter_font(11, FONT_WEIGHT_SEMIBOLD))
+            fm_t = painter.fontMetrics()
+            tw = min(self.width() - 16, text_width(fm_t, self._toast_text) + 18)
+            th = 24
+            tx = max(8, (self.width() - tw) // 2)
+            ty = 48
+            painter.setPen(QColor(c["accent_primary"]))
+            painter.setBrush(QColor(c["bg_surface"]))
+            painter.drawRoundedRect(tx, ty, tw, th, 4, 4)
+            painter.setPen(QColor(c["text_primary"]))
+            painter.drawText(tx, ty, tw, th, ALIGN_CENTER, self._toast_text)
+
 
 class _OverlayStage(QWidget):
     """Resize-aware overlay container keeping ViewportWidget full-bleed underneath floating UI."""
@@ -658,19 +815,54 @@ class HeliodonDocker(KritaDockBase):
         self._overlay_active = False
         self._canvas_overlay: CanvasOverlayWindow | None = None
         self._pending_snap_job: tuple[int, str, float] | None = None
+        self._presets_dirty = True
+        self._models_dirty = True
+        self._cached_presets: list[dict[str, Any]] = []
+        self._cached_user_models = []
+        self._pending_scalars: dict[int, float] = {}
+        self._pending_patch: Any = None
+        self._gesture_active = False
         self.destroyed.connect(self._shutdown_bridge)
+
+        self._scalar_timer = QTimer(self)
+        self._scalar_timer.setSingleShot(True)
+        self._scalar_timer.setInterval(12)
+        self._scalar_timer.timeout.connect(self._flush_pending_scalars)
+
+        self._patch_timer = QTimer(self)
+        self._patch_timer.setSingleShot(True)
+        self._patch_timer.setInterval(12)
+        self._patch_timer.timeout.connect(self._flush_pending_patch)
+
+        self._prefs_save_timer = QTimer(self)
+        self._prefs_save_timer.setSingleShot(True)
+        self._prefs_save_timer.setInterval(200)
+        self._prefs_save_timer.timeout.connect(self._save_prefs)
+
+        self._sync_write_timer = QTimer(self)
+        self._sync_write_timer.setSingleShot(True)
+        self._sync_write_timer.setInterval(150)
+        self._sync_write_timer.timeout.connect(self._flush_live_sync_write)
+
+        self._watch_debounce = QTimer(self)
+        self._watch_debounce.setSingleShot(True)
+        self._watch_debounce.setInterval(150)
+        self._watch_debounce.timeout.connect(self._on_fs_watch_debounced)
 
         self._bridge = FormCoreBridge(
             width_px=320, height_px=480, dpr=1.0, data_dir=self._data_dir
         )
         self._mutator = StateMutator(self._bridge)
 
-        # Seed persisted mode/theme into FormCore initial state
+        # Seed persisted mode/theme/live_sync into FormCore initial state
         try:
             init_st = self._bridge.export_state()
             init_st.setdefault("ui", {})["mode"] = self._mode
             init_st["ui"]["theme"] = self._theme
+            init_st.setdefault("sync_meta", {})["live_sync_enabled"] = self._prefs.live_sync_enabled
             self._bridge.apply_state(init_st)
+            if self._prefs.live_sync_enabled:
+                self._bridge.session_sync_read()
         except FormCoreError:
             pass
 
@@ -711,8 +903,13 @@ class HeliodonDocker(KritaDockBase):
         self._btn_return_dock.setObjectName("PrimaryButton")
         self._btn_return_dock.setCursor(CURSOR_POINTING)
         self._btn_return_dock.clicked.connect(self._exit_canvas_overlay)
+        self._btn_toggle_click_through = QPushButton("Enable Click-Through")
+        self._btn_toggle_click_through.setObjectName("SecondaryButton")
+        self._btn_toggle_click_through.setCursor(CURSOR_POINTING)
+        self._btn_toggle_click_through.clicked.connect(self._toggle_overlay_click_through_from_dock)
         card_lay.addWidget(ph_title)
         card_lay.addWidget(ph_sub)
+        card_lay.addWidget(self._btn_toggle_click_through)
         card_lay.addWidget(self._btn_return_dock)
         ph_lay.addWidget(ph_card)
         ph_lay.addStretch(1)
@@ -723,7 +920,7 @@ class HeliodonDocker(KritaDockBase):
             self._bridge,
             self._on_pixel_picked,
             self._on_viewport_hotkey,
-            self._sync_ui_from_bridge,
+            self._on_viewport_native_changed,
             self._on_files_dropped,
             parent=self._stage,
         )
@@ -774,10 +971,13 @@ class HeliodonDocker(KritaDockBase):
         self._sheet.ui_mode_changed.connect(self._on_sheet_mode_changed)
         self._sheet.active_tab_changed.connect(self._on_sheet_tab_changed)
         self._sheet.sample_canvas_requested.connect(self._on_sample_canvas)
+        self._sheet.paste_ref_requested.connect(lambda: self._begin_async_snapshot("paste"))
         self._sheet.paste_strip_toggled.connect(self._toggle_paste_strip)
         self._sheet.canvas_overlay_toggled.connect(self._toggle_canvas_overlay)
         self._sheet.snapshot_requested.connect(self._begin_async_snapshot)
         self._sheet.state_patch_requested.connect(self._on_state_patch)
+        self._sheet.fast_param_f32_requested.connect(self._on_fast_param_f32)
+        self._sheet.light_solo_toggled.connect(self._on_light_solo_toggled)
         self._sheet.gesture_started.connect(self._on_gesture_started)
         self._sheet.gesture_finished.connect(self._on_gesture_finished)
         self._sheet.asset_selected.connect(self._on_select_asset)
@@ -905,6 +1105,68 @@ class HeliodonDocker(KritaDockBase):
         except OSError:
             pass
 
+    def _schedule_save_prefs(self) -> None:
+        self._prefs_save_timer.start()
+
+    def _schedule_live_sync_write(self) -> None:
+        if self._prefs.live_sync_enabled:
+            self._sync_write_timer.start()
+
+    def _flush_live_sync_write(self) -> None:
+        if not self._prefs.live_sync_enabled:
+            return
+        try:
+            self._bridge.session_sync_write()
+        except FormCoreError:
+            pass
+
+    def _on_viewport_native_changed(self) -> None:
+        self._sync_ui_from_bridge()
+        self._schedule_live_sync_write()
+
+    def _on_fs_watch_debounced(self) -> None:
+        self._presets_dirty = True
+        self._models_dirty = True
+        self._sync_ui_from_bridge()
+
+    def _on_fast_param_f32(self, param_id: int, val: float) -> None:
+        self._pending_scalars[int(param_id)] = float(val)
+        self._viewport.wake_poll()
+        if not self._scalar_timer.isActive():
+            self._scalar_timer.start()
+
+    def _flush_pending_scalars(self) -> None:
+        if not self._pending_scalars:
+            return
+        items = list(self._pending_scalars.items())
+        self._pending_scalars.clear()
+        for pid, val in items:
+            try:
+                self._bridge.set_param_f32(pid, val)
+            except FormCoreError:
+                pass
+        self._viewport.wake_poll()
+
+    def _flush_pending_patch(self) -> None:
+        if self._pending_patch is None:
+            return
+        fn = self._pending_patch
+        self._pending_patch = None
+        try:
+            self._mutator.mutate(fn, record_undo=False)
+        except FormCoreError:
+            pass
+        self._viewport.wake_poll()
+
+    def _on_light_solo_toggled(self, light_idx: int) -> None:
+        try:
+            self._bridge.gizmo_toggle_solo(int(light_idx))
+        except FormCoreError:
+            return
+        self._viewport.wake_poll()
+        self._sync_ui_from_bridge()
+        self._schedule_live_sync_write()
+
     def _apply_theme_and_mode(self) -> None:
         self._root.setStyleSheet(build_krita_stylesheet(self._theme, self._mode))
         self._viewport.set_theme(self._theme)
@@ -924,14 +1186,34 @@ class HeliodonDocker(KritaDockBase):
             state = self._bridge.export_state()
         except FormCoreError:
             return
-        try:
-            presets = self._bridge.list_presets()
-        except FormCoreError:
-            presets = []
+        if self._presets_dirty or not self._cached_presets:
+            try:
+                self._cached_presets = self._bridge.list_presets()
+            except FormCoreError:
+                self._cached_presets = []
+            self._presets_dirty = False
+        presets = self._cached_presets
+
+        cur_asset = str(state.get("asset", {}).get("asset_id", ""))
+        if (
+            cur_asset
+            and cur_asset not in ("model1", "model2", "model3", "model4", "model5", "hand_right", "asaro_head")
+            and not cur_asset.startswith("proc_")
+            and not any(m.asset_id == cur_asset for m in self._cached_user_models)
+        ):
+            self._models_dirty = True
+
+        if self._models_dirty:
+            self._cached_user_models = list_user_models(self._data_dir)
+            self._models_dirty = False
+        models = self._cached_user_models
 
         ui = state.get("ui", {})
         cam = state.get("camera", {})
         live_sync = bool(state.get("sync_meta", {}).get("live_sync_enabled", False))
+        if live_sync != self._prefs.live_sync_enabled:
+            self._prefs.live_sync_enabled = live_sync
+            self._save_prefs()
 
         new_theme = str(ui.get("theme", self._theme))
         new_mode = str(ui.get("mode", self._mode))
@@ -957,7 +1239,7 @@ class HeliodonDocker(KritaDockBase):
         self._studio_menu.sync_state(
             state, self._prefs.value_hud_visible, self._prefs.invert_orbit_x
         )
-        self._sheet.sync_from_state(state, presets, list_user_models(self._data_dir))
+        self._sheet.sync_from_state(state, presets, models)
         self._sheet.set_overlay_active(self._overlay_active)
         if self._canvas_overlay is not None:
             self._canvas_overlay.set_gizmos_visible(gizmos_vis)
@@ -970,24 +1252,53 @@ class HeliodonDocker(KritaDockBase):
         self._layout_overlays()
 
     def _on_state_patch(self, updater: object, record_undo: bool) -> None:
+        was_live = self._prefs.live_sync_enabled
+        if not record_undo and self._gesture_active:
+            self._pending_patch = updater
+            self._viewport.wake_poll()
+            if not self._patch_timer.isActive():
+                self._patch_timer.start()
+            return
+        self._flush_pending_patch()
+        self._flush_pending_scalars()
         try:
-            self._mutator.mutate(updater, record_undo=bool(record_undo))  # type: ignore[arg-type]
+            st_after = self._mutator.mutate(updater, record_undo=bool(record_undo))  # type: ignore[arg-type]
         except FormCoreError:
             return
+        now_live = bool(st_after.get("sync_meta", {}).get("live_sync_enabled", False))
+        if not was_live and now_live:
+            self._prefs.live_sync_enabled = True
+            self._save_prefs()
+            try:
+                self._bridge.session_sync_read()
+            except FormCoreError:
+                pass
+        elif was_live and not now_live:
+            self._prefs.live_sync_enabled = False
+            self._save_prefs()
+        self._viewport.wake_poll()
         self._sync_ui_from_bridge()
+        self._schedule_live_sync_write()
 
     def _on_gesture_started(self) -> None:
+        self._gesture_active = True
         try:
             self._bridge.begin_gesture()
         except FormCoreError:
             pass
 
     def _on_gesture_finished(self) -> None:
+        self._gesture_active = False
+        self._scalar_timer.stop()
+        self._patch_timer.stop()
+        self._flush_pending_scalars()
+        self._flush_pending_patch()
         try:
             self._bridge.commit_gesture()
         except FormCoreError:
             pass
         self._sync_ui_from_bridge()
+        self._schedule_live_sync_write()
 
     def _on_detent_changed(self, detent: str) -> None:
         self._prefs.detent = detent
@@ -1031,15 +1342,32 @@ class HeliodonDocker(KritaDockBase):
             self._eyedropper_strip.setVisible(False)
         self._sync_ui_from_bridge()
 
-    def _on_pixel_picked(self, px: PickedPixel, committed: bool = False) -> None:
+    def _on_pixel_picked(
+        self, px: PickedPixel, committed: bool = False, shift_held: bool = False
+    ) -> None:
+        copied = False
         if committed:
-            self._copy_text_to_clipboard(px.hex)
+            if shift_held or Krita is None:
+                self._copy_text_to_clipboard(px.hex)
+                copied = True
+            if Krita is not None and ManagedColor is not None:
+                try:
+                    win = Krita.instance().activeWindow()
+                    view = win.activeView() if win is not None else None
+                    if view is not None:
+                        mc = ManagedColor("RGBA", "U8", "")
+                        mc.setComponents([px.b / 255.0, px.g / 255.0, px.r / 255.0, 1.0])
+                        view.setForeGroundColor(mc)
+                except Exception:
+                    pass
+            toast_msg = f"Copied {px.hex}" if copied else f"Brush {px.hex}"
+            self._viewport.show_toast(toast_msg)
         self._eyedropper_strip.set_pixel(
             px.hex,
             px.oklab_l_pct,
             px.h_deg,
             px.s_pct,
-            auto_copied=committed,
+            auto_copied=copied,
         )
         self._layout_overlays()
 
@@ -1134,7 +1462,35 @@ class HeliodonDocker(KritaDockBase):
 
     def _on_ref_opacity_changed(self, pct: int) -> None:
         self._prefs.ref_opacity_pct = max(10, min(100, int(pct)))
+        self._schedule_save_prefs()
+
+    def _on_overlay_opacity_changed(self, pct: int) -> None:
+        self._prefs.overlay_opacity_pct = max(25, min(100, int(pct)))
+        self._schedule_save_prefs()
+
+    def _on_overlay_click_through_toggled(self, enabled: bool) -> None:
+        self._prefs.overlay_click_through = bool(enabled)
+        self._btn_toggle_click_through.setText(
+            "Disable Click-Through" if enabled else "Enable Click-Through"
+        )
         self._save_prefs()
+
+    def _toggle_overlay_click_through_from_dock(self) -> None:
+        if self._canvas_overlay is None:
+            return
+        nxt = not self._canvas_overlay._click_through
+        self._canvas_overlay.set_click_through(nxt)
+        self._on_overlay_click_through_toggled(nxt)
+
+    @staticmethod
+    def _current_krita_qwindow() -> QWidget | None:
+        if Krita is None:
+            return None
+        try:
+            qwin = Krita.instance().activeWindow()
+            return qwin.qwindow() if qwin is not None else None
+        except Exception:
+            return None
 
     # ------------------------------------------------------------------
     # Canvas Overlay Mode (Transparent Floating Window)
@@ -1161,23 +1517,26 @@ class HeliodonDocker(KritaDockBase):
         if self._eyedropper_on:
             self._on_eyedropper_closed()
 
+        krita_parent = self._current_krita_qwindow()
+        if self._canvas_overlay is not None and self._canvas_overlay.parentWidget() is not krita_parent:
+            self._canvas_overlay.deleteLater()
+            self._canvas_overlay = None
+
         if self._canvas_overlay is None:
-            krita_parent = None
-            if Krita is not None:
-                try:
-                    qwin = Krita.instance().activeWindow()
-                    krita_parent = qwin.qwindow() if qwin is not None else None
-                except Exception:
-                    krita_parent = None
             ov = CanvasOverlayWindow(parent=krita_parent)
             ov.gizmos_toggled.connect(self._toggle_gizmos)
             ov.exit_requested.connect(self._exit_canvas_overlay)
             ov.geometry_persisted.connect(self._on_overlay_geometry_persisted)
+            ov.opacity_changed.connect(self._on_overlay_opacity_changed)
+            ov.click_through_toggled.connect(self._on_overlay_click_through_toggled)
             self._canvas_overlay = ov
 
         ov = self._canvas_overlay
         ov.set_theme_and_mode(self._theme, self._mode)
         ov.set_viewport_size(self._prefs.overlay_w, self._prefs.overlay_h)
+        ov.set_overlay_opacity_pct(self._prefs.overlay_opacity_pct, emit=False)
+        ov.set_click_through(False)
+        self._btn_toggle_click_through.setText("Enable Click-Through")
         ov.set_drawer_open(False)
 
         self._value_hud.setVisible(False)
@@ -1201,6 +1560,7 @@ class HeliodonDocker(KritaDockBase):
         else:
             anchor = self.mapToGlobal(QPoint(-self._prefs.overlay_w - 24, 48))
             ov.move(max(24, anchor.x()), max(48, anchor.y()))
+        ov.clamp_to_screen()
 
         self._sheet.set_overlay_active(True)
         try:
@@ -1390,12 +1750,22 @@ class HeliodonDocker(KritaDockBase):
             self._toggle_flip_h()
         elif cmd == "i":
             self._toggle_eyedropper()
+        elif cmd == "reset_cam":
+            self._on_reset_camera()
+            self._viewport.show_toast("Reset camera view")
+        elif cmd == "esc":
+            if self._model_popover.isVisible():
+                self._model_popover.hide_popover()
+            elif self._studio_menu.isVisible():
+                self._studio_menu.hide_popover()
+            elif self._eyedropper_on:
+                self._on_eyedropper_closed()
+            elif self._paste_ref_strip.isVisible():
+                self._dismiss_paste_strip()
+            elif self._sample_strip.isVisible():
+                self._dismiss_sample_strip()
         elif cmd == "s":
-            try:
-                self._bridge.gizmo_toggle_solo(0)
-                self._sync_ui_from_bridge()
-            except FormCoreError:
-                pass
+            self._on_light_solo_toggled(self._sheet._selected_light_index())
         elif cmd == "undo":
             self._on_undo()
         elif cmd == "redo":
@@ -1418,6 +1788,7 @@ class HeliodonDocker(KritaDockBase):
         except FormCoreError:
             pass
         self._sync_ui_from_bridge()
+        self._schedule_live_sync_write()
 
     def _import_path(self, path: Path) -> None:
         ext = path.suffix.lower()
@@ -1426,12 +1797,14 @@ class HeliodonDocker(KritaDockBase):
             if ext in MESH_EXTS:
                 staged = stage_imported_model(path, self._data_dir)
                 self._bridge.import_asset_file(staged)
+                self._models_dirty = True
             elif ext in HDRI_EXTS:
                 self._bridge.import_asset_file(path)
             self._bridge.commit_gesture()
         except (FormCoreError, OSError):
             pass
         self._sync_ui_from_bridge()
+        self._schedule_live_sync_write()
 
     def _on_files_dropped(self, paths: list[Path]) -> None:
         for p in paths:
@@ -1453,6 +1826,7 @@ class HeliodonDocker(KritaDockBase):
 
     def _on_delete_user_model(self, asset_id: str) -> None:
         if delete_user_model(asset_id, self._data_dir):
+            self._models_dirty = True
             next_asset_id = "proc_sphere"
             try:
                 st = self._bridge.export_state()
@@ -1466,6 +1840,7 @@ class HeliodonDocker(KritaDockBase):
             if self._model_popover.isVisible():
                 self._model_popover.update_data(next_asset_id, list_user_models(self._data_dir))
             self._sync_ui_from_bridge()
+            self._schedule_live_sync_write()
 
     def _on_save_camera_slot(self, idx: int) -> None:
         try:
@@ -1473,6 +1848,7 @@ class HeliodonDocker(KritaDockBase):
         except FormCoreError:
             pass
         self._sync_ui_from_bridge()
+        self._schedule_live_sync_write()
 
     def _on_recall_camera_slot(self, idx: int) -> None:
         try:
@@ -1482,10 +1858,12 @@ class HeliodonDocker(KritaDockBase):
         except FormCoreError:
             pass
         self._sync_ui_from_bridge()
+        self._schedule_live_sync_write()
 
     def _on_save_preset(self, name: str) -> None:
         try:
             self._bridge.save_preset_atomic(name, "custom")
+            self._presets_dirty = True
         except FormCoreError:
             pass
         self._sync_ui_from_bridge()
@@ -1498,10 +1876,12 @@ class HeliodonDocker(KritaDockBase):
         except FormCoreError:
             pass
         self._sync_ui_from_bridge()
+        self._schedule_live_sync_write()
 
     def _on_delete_preset(self, pid: str) -> None:
         try:
             self._bridge.delete_preset(pid)
+            self._presets_dirty = True
         except FormCoreError:
             pass
         self._sync_ui_from_bridge()
@@ -1529,6 +1909,7 @@ class HeliodonDocker(KritaDockBase):
         if path:
             try:
                 import_presets_bundle_json(Path(path), self._presets_dir)
+                self._presets_dirty = True
             except (OSError, ValueError):
                 pass
             self._sync_ui_from_bridge()
@@ -1631,6 +2012,7 @@ class HeliodonDocker(KritaDockBase):
             action = Krita.instance().action("paste_as_reference")
             if action is not None:
                 action.trigger()
+        self._viewport.show_toast("Pasted Reference Image")
 
     def _finish_copy_png(self, png_bytes: bytes) -> None:
         mime = QMimeData()
@@ -1656,29 +2038,40 @@ class HeliodonDocker(KritaDockBase):
         if doc is None:
             return
         img = QImage.fromData(QByteArray(png_bytes), "PNG").convertToFormat(
-            IMAGE_FORMAT_RGBA8888
+            IMAGE_FORMAT_ARGB32
         )
         if img.isNull():
             return
         byte_len = qimage_byte_count(img)
         if byte_len <= 0:
             return
-        bits = img.bits()
-        bits.setsize(byte_len)
-        rgba = bytearray(bits)
-        for i in range(0, len(rgba), 4):
-            rgba[i], rgba[i + 2] = rgba[i + 2], rgba[i]
+        ptr = img.constBits()
+        ptr.setsize(byte_len)
         node = doc.createNode("Heliodon Ref", "paintlayer")
-        node.setPixelData(QByteArray(bytes(rgba)), 0, 0, img.width(), img.height())
-        doc.rootNode().addChildNode(node, None)
+        if self._prefs.ref_opacity_pct < 100 and hasattr(node, "setOpacity"):
+            node.setOpacity(max(0, min(255, int(round(self._prefs.ref_opacity_pct * 2.55)))))
+        w_i, h_i = img.width(), img.height()
+        cx = max(0, (int(doc.width()) - w_i) // 2)
+        cy = max(0, (int(doc.height()) - h_i) // 2)
+        node.setPixelData(QByteArray(bytes(ptr)), cx, cy, w_i, h_i)
+        active = doc.activeNode() if hasattr(doc, "activeNode") else None
+        parent = (
+            active.parentNode()
+            if active is not None and hasattr(active, "parentNode") and active.parentNode() is not None
+            else doc.rootNode()
+        )
+        parent.addChildNode(node, active)
         doc.refreshProjection()
+        self._viewport.show_toast("Stamped Heliodon Ref Layer")
 
     # ------------------------------------------------------------------
     # Watchers & Lifecycle
     # ------------------------------------------------------------------
     def _setup_watchers(self) -> None:
-        self._watcher = QFileSystemWatcher([str(self._presets_dir)], self)
-        self._watcher.directoryChanged.connect(lambda _p: self._sync_ui_from_bridge())
+        models_dir = user_models_dir(self._data_dir)
+        models_dir.mkdir(parents=True, exist_ok=True)
+        self._watcher = QFileSystemWatcher([str(self._presets_dir), str(models_dir)], self)
+        self._watcher.directoryChanged.connect(lambda _p: self._watch_debounce.start())
 
         self._sync_timer = QTimer(self)
         self._sync_timer.setInterval(750)
@@ -1717,6 +2110,13 @@ class HeliodonDocker(KritaDockBase):
     def _shutdown_bridge(self) -> None:
         if self._overlay_active:
             self._exit_canvas_overlay()
+        if self._prefs_save_timer.isActive():
+            self._prefs_save_timer.stop()
+            self._save_prefs()
+        self._sync_write_timer.stop()
+        self._watch_debounce.stop()
+        self._scalar_timer.stop()
+        self._patch_timer.stop()
         self._sync_timer.stop()
         self._snap_timer.stop()
         self._viewport.stop_timers()

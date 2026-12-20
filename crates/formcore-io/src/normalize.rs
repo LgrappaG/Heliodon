@@ -118,7 +118,7 @@ pub fn ensure_valid_normals(mesh: &mut FormMesh, force_recompute: bool) {
 }
 
 /// Generates fallback orthogonal tangents when UVs are degenerate or MikkTSpace cannot compute them.
-fn ensure_fallback_tangents(mesh: &mut FormMesh) {
+pub fn ensure_fallback_tangents(mesh: &mut FormMesh) {
     for v in &mut mesh.vertices {
         let t = Vec3::new(v.tangent[0], v.tangent[1], v.tangent[2]);
         if !t.is_finite() || t.length_squared() < 1e-6 {
@@ -135,6 +135,22 @@ fn ensure_fallback_tangents(mesh: &mut FormMesh) {
     }
 }
 
+/// Runs normal validation/synthesis and MikkTSpace tangent generation without altering vertex positions.
+pub fn finalize_normals_and_tangents(
+    mesh: &mut FormMesh,
+    recompute_missing_normals: bool,
+    compute_mikktspace: bool,
+) {
+    if recompute_missing_normals {
+        ensure_valid_normals(mesh, false);
+    }
+    if compute_mikktspace && mesh.indices.len() >= 3 {
+        let mut adapter = MikkTSpaceAdapter { mesh };
+        let _ = mikktspace::generate_tangents(&mut adapter);
+    }
+    ensure_fallback_tangents(mesh);
+}
+
 /// Runs the Auto-Normalizer + `meshoptimizer-rs` optimization pipeline.
 pub fn normalize_and_optimize_mesh(
     mesh: &mut FormMesh,
@@ -147,14 +163,7 @@ pub fn normalize_and_optimize_mesh(
     if unit_sphere {
         mesh.normalize_to_unit_sphere();
     }
-    if recompute_missing_normals {
-        ensure_valid_normals(mesh, false);
-    }
-    if compute_mikktspace && mesh.indices.len() >= 3 {
-        let mut adapter = MikkTSpaceAdapter { mesh };
-        let _ = mikktspace::generate_tangents(&mut adapter);
-    }
-    ensure_fallback_tangents(mesh);
+    finalize_normals_and_tangents(mesh, recompute_missing_normals, compute_mikktspace);
     report
 }
 

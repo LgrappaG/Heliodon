@@ -26,9 +26,12 @@ import {
   savePresetAtomic,
 } from "../lib/tauriBridge";
 import {
+  applyHandPresetLocal,
   createDefaultState,
+  isHandAsset,
   normalizeLegacyState,
   orbitLightById,
+  resetHandPoseLocal,
   updateLightById,
 } from "../types/heliodon";
 
@@ -277,5 +280,39 @@ describe("Heliodon Desktop Design Tokens, Gizmos & Interactive State", () => {
       deltaYawDeg: -45,
       deltaPitchDeg: 35,
     });
+  });
+
+  it("hydrates legacy state without hand_pose and applies hand presets while preserving mirror_left", () => {
+    expect(isHandAsset("hand_right")).toBe(true);
+    expect(isHandAsset("model1")).toBe(false);
+
+    const legacy = createDefaultState();
+    delete (legacy.asset as { hand_pose?: unknown }).hand_pose;
+    const norm = normalizeLegacyState(legacy);
+    expect(norm.asset.hand_pose.anatomical_limits).toBe(true);
+    expect(norm.asset.hand_pose.mirror_left).toBe(false);
+    expect(norm.asset.hand_pose.fingers.length).toBe(5);
+
+    const mirrored = { ...norm.asset.hand_pose, mirror_left: true, anatomical_limits: false };
+    const fist = applyHandPresetLocal(mirrored, "fist");
+    expect(fist.curl).toBeGreaterThan(0.9);
+    expect(fist.thumb_opposition).toBeGreaterThan(0.45);
+    expect(fist.fingers[0].mcp_deg).toBe(0);
+    expect(fist.fingers[0].splay).toBe(-2);
+    expect(fist.fingers[0].twist).toBe(-4);
+    expect(fist.mirror_left).toBe(true);
+    expect(fist.anatomical_limits).toBe(false);
+
+    const pinch = applyHandPresetLocal(mirrored, "pinch");
+    expect(pinch.thumb_opposition).toBeGreaterThan(0.6);
+    expect(pinch.fingers[0].dip_deg).toBe(28);
+    expect(pinch.fingers[1].curl).toBeCloseTo(0.24, 4);
+    expect(pinch.mirror_left).toBe(true);
+    expect(pinch.anatomical_limits).toBe(false);
+
+    const reset = resetHandPoseLocal(fist);
+    expect(reset.curl).toBe(0);
+    expect(reset.mirror_left).toBe(true);
+    expect(reset.anatomical_limits).toBe(false);
   });
 });

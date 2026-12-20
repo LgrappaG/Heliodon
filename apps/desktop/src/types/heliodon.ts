@@ -22,6 +22,62 @@ export interface Euler3 {
   roll: number;
 }
 
+export type HandFingerIndex = 0 | 1 | 2 | 3 | 4;
+export type HandPartSelection = "wrist" | HandFingerIndex;
+export type HandPresetId =
+  | "relaxed"
+  | "open"
+  | "fist"
+  | "point"
+  | "pinch"
+  | "peace"
+  | "grasp"
+  | "cup";
+
+export interface FingerPoseOverride {
+  curl: number;
+  splay: number;
+  twist: number;
+  mcp_deg: number;
+  pip_deg: number;
+  dip_deg: number;
+  pinned: boolean;
+}
+
+export interface HandPoseState {
+  curl: number;
+  spread: number;
+  thumb_opposition: number;
+  palm_cup: number;
+  wrist_tilt: number;
+  wrist_turn: number;
+  wrist_roll: number;
+  mirror_left: boolean;
+  fingers: [
+    FingerPoseOverride,
+    FingerPoseOverride,
+    FingerPoseOverride,
+    FingerPoseOverride,
+    FingerPoseOverride,
+  ];
+  anatomical_limits: boolean;
+}
+
+export interface ProjectedFingerCapsule {
+  finger: HandFingerIndex;
+  points: Array<[number, number]>;
+  depth: number;
+}
+
+export interface ThumbIkDragResponse {
+  stateJson: string;
+  tipScreen: [number, number];
+  targetScreen: [number, number];
+  tipViewDepth: number;
+  snappedFinger: HandFingerIndex | null;
+  reachError: number;
+}
+
 export interface CameraSlot {
   yaw_deg: number;
   pitch_deg: number;
@@ -90,6 +146,7 @@ export interface HeliodonState {
       shoulder_l: Euler3;
       shoulder_r: Euler3;
     };
+    hand_pose: HandPoseState;
     ground_plane_enabled: boolean;
   };
   camera: {
@@ -216,6 +273,192 @@ export interface PresetFile {
   material: HeliodonState["material"];
   camera?: HeliodonState["camera"];
   value_study?: HeliodonState["value_study"];
+  hand_pose?: HandPoseState;
+}
+
+export const HAND_PRESETS: ReadonlyArray<{ id: HandPresetId; label: string }> = [
+  { id: "relaxed", label: "Relaxed" },
+  { id: "open", label: "Open" },
+  { id: "fist", label: "Fist" },
+  { id: "point", label: "Point" },
+  { id: "pinch", label: "Pinch" },
+  { id: "peace", label: "Peace" },
+  { id: "grasp", label: "Grasp" },
+  { id: "cup", label: "Cup" },
+];
+
+export function isHandAsset(assetId: string): boolean {
+  return assetId === "hand_right" || assetId.startsWith("hand_");
+}
+
+export function createDefaultFingerOverride(): FingerPoseOverride {
+  return {
+    curl: 0,
+    splay: 0,
+    twist: 0,
+    mcp_deg: 0,
+    pip_deg: 0,
+    dip_deg: 0,
+    pinned: false,
+  };
+}
+
+export function createDefaultHandPose(): HandPoseState {
+  return {
+    curl: 0,
+    spread: 0,
+    thumb_opposition: 0,
+    palm_cup: 0,
+    wrist_tilt: 0,
+    wrist_turn: 0,
+    wrist_roll: 0,
+    mirror_left: false,
+    fingers: [
+      createDefaultFingerOverride(),
+      createDefaultFingerOverride(),
+      createDefaultFingerOverride(),
+      createDefaultFingerOverride(),
+      createDefaultFingerOverride(),
+    ],
+    anatomical_limits: true,
+  };
+}
+
+export function normalizeHandPose(raw?: Partial<HandPoseState> | null): HandPoseState {
+  const def = createDefaultHandPose();
+  if (!raw) return def;
+  const rawFingers = Array.isArray(raw.fingers) ? raw.fingers : [];
+  const fingers = [0, 1, 2, 3, 4].map((idx) => ({
+    ...createDefaultFingerOverride(),
+    ...(rawFingers[idx] ?? {}),
+  })) as HandPoseState["fingers"];
+  return {
+    ...def,
+    ...raw,
+    mirror_left: raw.mirror_left ?? false,
+    anatomical_limits: raw.anatomical_limits ?? true,
+    fingers,
+  };
+}
+
+export function resetHandPoseLocal(pose: HandPoseState): HandPoseState {
+  return {
+    ...createDefaultHandPose(),
+    mirror_left: pose.mirror_left,
+    anatomical_limits: pose.anatomical_limits,
+  };
+}
+
+export function applyHandPresetLocal(pose: HandPoseState, presetId: HandPresetId): HandPoseState {
+  const next = resetHandPoseLocal(pose);
+  switch (presetId) {
+    case "relaxed":
+      next.curl = 0.14;
+      next.spread = 0.06;
+      next.thumb_opposition = 0.2;
+      next.palm_cup = 0.12;
+      next.wrist_tilt = -4;
+      break;
+    case "open":
+      next.curl = 0;
+      next.spread = 0.65;
+      next.thumb_opposition = 0;
+      next.fingers[0].splay = 10;
+      next.fingers[0].mcp_deg = -6;
+      for (let fi = 1; fi < 5; fi++) {
+        next.fingers[fi].mcp_deg = -12;
+        next.fingers[fi].pip_deg = -12;
+        next.fingers[fi].dip_deg = -8;
+      }
+      break;
+    case "fist":
+      next.curl = 0.96;
+      next.spread = -0.08;
+      next.thumb_opposition = 0.5;
+      next.palm_cup = 0.35;
+      next.fingers[0].mcp_deg = 0;
+      next.fingers[0].splay = -2;
+      next.fingers[0].twist = -4;
+      next.fingers[0].pip_deg = 24;
+      next.fingers[0].dip_deg = 10;
+      break;
+    case "point":
+      next.curl = 0.92;
+      next.spread = -0.05;
+      next.thumb_opposition = 0.48;
+      next.palm_cup = 0.3;
+      next.fingers[0].mcp_deg = 0;
+      next.fingers[0].splay = -2;
+      next.fingers[0].twist = -4;
+      next.fingers[0].pip_deg = 24;
+      next.fingers[0].dip_deg = 10;
+      next.fingers[1].curl = -0.98;
+      next.fingers[1].mcp_deg = -10;
+      next.fingers[1].pip_deg = -10;
+      next.fingers[1].dip_deg = -6;
+      next.fingers[1].splay = 3;
+      break;
+    case "pinch":
+      next.curl = 0.16;
+      next.spread = 0.12;
+      next.thumb_opposition = 0.8;
+      next.palm_cup = 0.22;
+      next.fingers[0].mcp_deg = 14;
+      next.fingers[0].splay = 4;
+      next.fingers[0].twist = 10;
+      next.fingers[0].pip_deg = 14;
+      next.fingers[0].dip_deg = 28;
+      next.fingers[1].curl = 0.24;
+      next.fingers[1].splay = -6;
+      next.fingers[1].pip_deg = 10;
+      next.fingers[1].dip_deg = 14;
+      break;
+    case "peace":
+      next.curl = 0.92;
+      next.spread = 0;
+      next.thumb_opposition = 0.64;
+      next.palm_cup = 0.32;
+      next.fingers[0].mcp_deg = 6;
+      next.fingers[0].splay = -4;
+      next.fingers[0].twist = -4;
+      next.fingers[0].pip_deg = 30;
+      next.fingers[0].dip_deg = 12;
+      next.fingers[1].curl = -0.98;
+      next.fingers[1].mcp_deg = -10;
+      next.fingers[1].pip_deg = -10;
+      next.fingers[1].dip_deg = -6;
+      next.fingers[1].splay = 11;
+      next.fingers[2].curl = -0.98;
+      next.fingers[2].mcp_deg = -10;
+      next.fingers[2].pip_deg = -10;
+      next.fingers[2].dip_deg = -6;
+      next.fingers[2].splay = -9;
+      break;
+    case "grasp":
+      next.curl = 0.52;
+      next.spread = 0.14;
+      next.thumb_opposition = 0.64;
+      next.palm_cup = 0.4;
+      next.wrist_tilt = 6;
+      next.fingers[0].mcp_deg = 8;
+      next.fingers[0].splay = 4;
+      next.fingers[0].twist = 4;
+      next.fingers[0].pip_deg = 8;
+      next.fingers[0].dip_deg = 12;
+      break;
+    case "cup":
+      next.curl = 0.34;
+      next.spread = -0.24;
+      next.thumb_opposition = 0.38;
+      next.palm_cup = 0.92;
+      next.wrist_tilt = 8;
+      next.fingers[0].mcp_deg = 4;
+      next.fingers[0].splay = 0;
+      next.fingers[0].pip_deg = 4;
+      next.fingers[0].dip_deg = 6;
+      break;
+  }
+  return next;
 }
 
 export function createDefaultState(): HeliodonState {
@@ -247,6 +490,7 @@ export function createDefaultState(): HeliodonState {
         shoulder_l: { yaw: 0, pitch: 0, roll: 0 },
         shoulder_r: { yaw: 0, pitch: 0, roll: 0 },
       },
+      hand_pose: createDefaultHandPose(),
       ground_plane_enabled: false,
     },
     camera: {
@@ -341,7 +585,11 @@ export function normalizeLegacyState(raw: HeliodonState): HeliodonState {
       ...raw.ui,
       gizmos_auto_hide: raw.ui?.gizmos_auto_hide ?? false,
     },
-    asset: { ...def.asset, ...raw.asset },
+    asset: {
+      ...def.asset,
+      ...raw.asset,
+      hand_pose: normalizeHandPose(raw.asset?.hand_pose),
+    },
     camera: {
       ...def.camera,
       ...raw.camera,

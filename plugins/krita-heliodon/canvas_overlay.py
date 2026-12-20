@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Callable
 
 from .atelier_icons import render_icon
+from .atelier_widgets import ScrubSlider
 from .qt_compat import (
     CURSOR_CLOSED_HAND,
     CURSOR_OPEN_HAND,
@@ -15,7 +16,10 @@ from .qt_compat import (
     WA_TRANSLUCENT_BG,
     WIN_FRAMELESS,
     WIN_TOOL,
+    WIN_TRANSPARENT_INPUT,
     QFrame,
+    QGraphicsOpacityEffect,
+    QGuiApplication,
     QPushButton,
     QSize,
     QWidget,
@@ -126,6 +130,8 @@ class CanvasOverlayWindow(QWidget):
     gizmos_toggled = pyqtSignal()
     exit_requested = pyqtSignal()
     geometry_persisted = pyqtSignal(int, int, int, int)
+    opacity_changed = pyqtSignal(int)
+    click_through_toggled = pyqtSignal(bool)
 
     MIN_W = 220
     MAX_W = 760
@@ -142,6 +148,9 @@ class CanvasOverlayWindow(QWidget):
         self._mode = "simple"
         self._gizmos_on = True
         self._drawer_open = False
+        self._click_through = False
+        self._opacity_pct = 100
+        self._hovered = False
         self._ov_w = 340
         self._ov_h = 380
 
@@ -156,8 +165,20 @@ class CanvasOverlayWindow(QWidget):
         self._drawer_frame.setAttribute(WA_STYLED_BG, True)
         self._drawer_frame.setVisible(False)
 
-        # Top center stack: Move handle + Light gizmo toggle directly below
-        self._btn_move = _DragHandleBtn(self._emit_geometry_persisted, self)
+        self._opacity_slider = ScrubSlider(
+            "Overlay Opacity",
+            25,
+            100,
+            1,
+            100,
+            default_value=100,
+            unit="%",
+            parent=self._drawer_frame,
+        )
+        self._opacity_slider.value_changed.connect(self._on_opacity_slider_changed)
+
+        # Top center stack: Move handle + Light gizmo toggle + Click-through toggle
+        self._btn_move = _DragHandleBtn(self._on_move_finished, self)
         self._btn_move.setObjectName("OverlayPillBtn")
         self._btn_move.setToolTip("Drag to move floating 3D overlay")
 
@@ -166,8 +187,16 @@ class CanvasOverlayWindow(QWidget):
         self._btn_gizmo.setCheckable(True)
         self._btn_gizmo.setChecked(True)
         self._btn_gizmo.setCursor(CURSOR_POINTING)
-        self._btn_gizmo.setToolTip("Show/hide light gizmo (light still illuminates model when hidden)")
+        self._btn_gizmo.setToolTip("Show/hide light gizmo (G)")
         self._btn_gizmo.clicked.connect(self.gizmos_toggled.emit)
+
+        self._btn_click_through = QPushButton(self)
+        self._btn_click_through.setObjectName("OverlayPillBtn")
+        self._btn_click_through.setCheckable(True)
+        self._btn_click_through.setChecked(False)
+        self._btn_click_through.setCursor(CURSOR_POINTING)
+        self._btn_click_through.setToolTip("Click-through to Krita canvas underneath (use dock to restore)")
+        self._btn_click_through.clicked.connect(self._toggle_click_through)
 
         # Bottom center pair: Toggle bottom menu drawer + Exit back to dock
         self._btn_drawer = QPushButton(self)
@@ -186,10 +215,24 @@ class CanvasOverlayWindow(QWidget):
 
         # Subtle bottom-right viewport resize grip
         self._resize_grip = _ResizeGripBtn(
-            self._on_resize_delta, self._emit_geometry_persisted, self
+            self._on_resize_delta, self._on_move_finished, self
         )
         self._resize_grip.setObjectName("OverlayResizeGrip")
         self._resize_grip.setToolTip("Drag to resize floating viewport")
+
+        self._pill_effects: list[QGraphicsOpacityEffect] = []
+        for pill in (
+            self._btn_move,
+            self._btn_gizmo,
+            self._btn_click_through,
+            self._btn_drawer,
+            self._btn_exit,
+            self._resize_grip,
+        ):
+            eff = QGraphicsOpacityEffect(pill)
+            pill.setGraphicsEffect(eff)
+            self._pill_effects.append(eff)
+        self._update_pill_fade()
 
         self._apply_theme_styles()
 
@@ -207,18 +250,80 @@ class CanvasOverlayWindow(QWidget):
     def set_theme_and_mode(self, theme_name: str, mode: str) -> None:
         self._theme = theme_name
         self._mode = mode
+        self._opacity_slider.set_theme(theme_name)
         self._apply_theme_styles()
 
     def set_gizmos_visible(self, visible: bool) -> None:
         self._gizmos_on = bool(visible)
         self._btn_gizmo.setChecked(self._gizmos_on)
 
+    def set_overlay_opacity_pct(self, pct: int, emit: bool = False) -> None:
+        clamped = max(25, min(100, int(pct)))
+        self._opacity_pct = clamped
+        self._opacity_slider.set_value(float(clamped), emit=False)
+        self.setWindowOpacity(float(clamped) / 100.0)
+        if emit:
+            self.opacity_changed.emit(clamped)
+
+    def _on_opacity_slider_changed(self, val: float) -> None:
+        self.set_overlay_opacity_pct(int(round(val)), emit=True)
+
+    def set_click_through(self, enabled: bool) -> None:
+        flag = bool(enabled)
+        if self._click_through == flag:
+            return
+        self._click_through = flag
+        self._btn_click_through.setChecked(flag)
+        was_vis = self.isVisible()
+        self.setWindowFlag(WIN_TRANSPARENT_INPUT, flag)
+        if was_vis:
+            self.show()
+
+    def _toggle_click_through(self) -> None:
+        nxt = not self._click_through
+        self.set_click_through(nxt)
+        self.click_through_toggled.emit(nxt)
+
     def set_drawer_open(self, open_: bool) -> None:
         self._drawer_open = bool(open_)
         self._btn_drawer.setChecked(self._drawer_open)
         self._drawer_frame.setVisible(self._drawer_open)
         self._refresh_icons()
+        self._update_pill_fade()
         self.relayout()
+
+    def _update_pill_fade(self) -> None:
+        alpha = 0.96 if (self._hovered or self._drawer_open) else 0.24
+        for eff in self._pill_effects:
+            eff.setOpacity(alpha)
+
+    def enterEvent(self, ev: object) -> None:
+        self._hovered = True
+        self._update_pill_fade()
+        super().enterEvent(ev)  # type: ignore[arg-type]
+
+    def leaveEvent(self, ev: object) -> None:
+        self._hovered = False
+        self._update_pill_fade()
+        super().leaveEvent(ev)  # type: ignore[arg-type]
+
+    def clamp_to_screen(self) -> None:
+        screen = QGuiApplication.screenAt(self.pos()) or QGuiApplication.primaryScreen()
+        if screen is None:
+            return
+        avail = screen.availableGeometry()
+        w = self.width() or self._ov_w
+        h = self.height() or self._ov_h
+        max_x = max(avail.left(), avail.right() - w + 1)
+        max_y = max(avail.top(), avail.bottom() - h + 1)
+        cx = max(avail.left(), min(max_x, int(self.x())))
+        cy = max(avail.top(), min(max_y, int(self.y())))
+        if cx != self.x() or cy != self.y():
+            self.move(cx, cy)
+
+    def _on_move_finished(self) -> None:
+        self.clamp_to_screen()
+        self._emit_geometry_persisted()
 
     def _toggle_drawer(self) -> None:
         self.set_drawer_open(not self._drawer_open)
@@ -247,6 +352,7 @@ class CanvasOverlayWindow(QWidget):
         for pill in (
             self._btn_move,
             self._btn_gizmo,
+            self._btn_click_through,
             self._btn_drawer,
             self._btn_exit,
             self._resize_grip,
@@ -282,6 +388,8 @@ class CanvasOverlayWindow(QWidget):
         self._btn_move.setIconSize(QSize(13, 13))
         self._btn_gizmo.setIcon(render_icon("gizmo", c["text_primary"], 13))
         self._btn_gizmo.setIconSize(QSize(13, 13))
+        self._btn_click_through.setIcon(render_icon("lock", c["text_primary"], 13))
+        self._btn_click_through.setIconSize(QSize(13, 13))
         chev = "chevron_down" if self._drawer_open else "chevron_up"
         self._btn_drawer.setIcon(render_icon(chev, c["text_primary"], 13))
         self._btn_drawer.setIconSize(QSize(13, 13))
@@ -297,10 +405,11 @@ class CanvasOverlayWindow(QWidget):
         if self._viewport is not None:
             self._viewport.setGeometry(vp_x, 0, self._ov_w, self._ov_h)
 
-        # Top center stack: Move arrow (top) + Light gizmo toggle right underneath
+        # Top center row: Move arrow (top) + Light gizmo & Click-through toggles underneath
         center_x = vp_x + self._ov_w // 2
         self._btn_move.setGeometry(center_x - 16, 6, 32, 22)
-        self._btn_gizmo.setGeometry(center_x - 16, 32, 32, 22)
+        self._btn_gizmo.setGeometry(center_x - 34, 32, 32, 22)
+        self._btn_click_through.setGeometry(center_x + 2, 32, 32, 22)
 
         # Bottom center pair inside viewport bottom edge: Drawer toggle + Exit overlay
         bot_y = self._ov_h - 30
@@ -315,6 +424,9 @@ class CanvasOverlayWindow(QWidget):
             drawer_y = self._ov_h + 4
             cur_y = 6
             inner_w = win_w - 12
+            self._opacity_slider.setGeometry(6, cur_y, inner_w, 26)
+            self._opacity_slider.setVisible(True)
+            cur_y += 30
             if self._sample_strip is not None and self._sample_strip.isVisible():
                 self._sample_strip.setGeometry(6, cur_y, inner_w, 34)
                 cur_y += 38
@@ -342,11 +454,13 @@ class CanvasOverlayWindow(QWidget):
         for pill in (
             self._btn_move,
             self._btn_gizmo,
+            self._btn_click_through,
             self._btn_drawer,
             self._btn_exit,
             self._resize_grip,
         ):
             pill.raise_()
+        self.clamp_to_screen()
 
     def closeEvent(self, ev: object) -> None:
         self.exit_requested.emit()

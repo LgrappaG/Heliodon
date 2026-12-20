@@ -35,7 +35,7 @@ const RESOLUTION_CAP_OPTIONS: ReadonlyArray<{ value: RenderResolutionCap; label:
   { value: 4096, label: "Native" },
 ];
 
-export const SettingsModal: React.FC<SettingsModalProps> = ({
+const SettingsModalInner: React.FC<SettingsModalProps> = ({
   open,
   settings,
   userModels,
@@ -51,11 +51,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [tab, setTab] = useState<SettingsTab>("general");
   const [recordingAction, setRecordingAction] = useState<ShortcutAction | null>(null);
   const [confirmSceneReset, setConfirmSceneReset] = useState(false);
+  const [confirmDeleteModelId, setConfirmDeleteModelId] = useState<string | null>(null);
 
   useEffect(() => {
     if (!open) {
       setRecordingAction(null);
       setConfirmSceneReset(false);
+      setConfirmDeleteModelId(null);
     }
   }, [open]);
 
@@ -235,6 +237,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     min={25}
                     max={100}
                     step={1}
+                    defaultValue={85}
                     unit="%"
                     onChange={(v) => onUpdateSettings({ compactOpacity: Number((v / 100).toFixed(2)) })}
                   />
@@ -253,6 +256,43 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     onChange={(e) => onUpdateSettings({ liveSyncEnabled: e.target.checked })}
                   />
                 </label>
+
+                <div className="settings-row">
+                  <div className="settings-row-text">
+                    <span className="settings-row-label">Render Quality Preset</span>
+                    <span className="settings-row-desc">
+                      High Quality: 4x MSAA, 2048px shadows, full-res drag · High Performance: 1x MSAA, 1024px shadows, adaptive drag
+                    </span>
+                  </div>
+                  <div className="seg-group">
+                    <button
+                      type="button"
+                      className={`seg-btn ${settings.qualityPreset === "high_quality" ? "is-active" : ""}`}
+                      onClick={() =>
+                        onUpdateSettings({
+                          qualityPreset: "high_quality",
+                          lowMemoryMode: false,
+                          renderResolutionCap: 1920,
+                        })
+                      }
+                    >
+                      High Quality
+                    </button>
+                    <button
+                      type="button"
+                      className={`seg-btn ${settings.qualityPreset === "high_performance" ? "is-active" : ""}`}
+                      onClick={() =>
+                        onUpdateSettings({
+                          qualityPreset: "high_performance",
+                          lowMemoryMode: true,
+                          renderResolutionCap: 1280,
+                        })
+                      }
+                    >
+                      High Performance
+                    </button>
+                  </div>
+                </div>
 
                 <div className="settings-row">
                   <div className="settings-row-text">
@@ -441,15 +481,37 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                               >
                                 {isActive ? "Loaded" : "Load"}
                               </button>
-                              <button
-                                type="button"
-                                className="btn-icon btn-xs"
-                                title="Delete imported model"
-                                aria-label={`Delete ${model.filename}`}
-                                onClick={() => onDeleteUserModel(model.assetId)}
-                              >
-                                <IconTrash size={12} />
-                              </button>
+                              {confirmDeleteModelId === model.assetId ? (
+                                <>
+                                  <button
+                                    type="button"
+                                    className="btn-xs btn-secondary"
+                                    onClick={() => setConfirmDeleteModelId(null)}
+                                  >
+                                    Cancel
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="btn-xs btn-danger"
+                                    onClick={() => {
+                                      setConfirmDeleteModelId(null);
+                                      onDeleteUserModel(model.assetId);
+                                    }}
+                                  >
+                                    Confirm
+                                  </button>
+                                </>
+                              ) : (
+                                <button
+                                  type="button"
+                                  className="btn-icon btn-xs"
+                                  title="Delete imported model"
+                                  aria-label={`Delete ${model.filename}`}
+                                  onClick={() => setConfirmDeleteModelId(model.assetId)}
+                                >
+                                  <IconTrash size={12} />
+                                </button>
+                              )}
                             </div>
                           </div>
                         );
@@ -465,3 +527,5 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     </div>
   );
 };
+
+export const SettingsModal = React.memo(SettingsModalInner);

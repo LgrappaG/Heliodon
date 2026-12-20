@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::ffi::{c_char, CStr};
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -29,8 +29,8 @@ use formcore::{
     GizmoController, HeadlessConfig, HeliodonState, StateController,
 };
 use formcore_io::{
-    build_skinned_matrices, import_mesh_from_file, load_asset_from_manifest, load_radiance_hdr,
-    AssetManifest, HdrImage, RigBoneMap, RigRegion,
+    build_skinned_matrices, import_mesh_from_file, load_asset_from_manifest, load_builtin_shared,
+    load_radiance_hdr, AssetManifest, HdrImage, RigBoneMap, RigRegion,
 };
 
 pub const FC_ABI_VERSION: u32 = 1;
@@ -111,7 +111,7 @@ struct SnapshotRequest {
     dpr: f32,
     transparent_bg: bool,
     skin_override: Option<formcore::uniforms::SkinningUniforms>,
-    pending_mesh: Option<FormMesh>,
+    pending_mesh: Option<Arc<FormMesh>>,
     pending_hdri: Option<HdrImage>,
     async_job_id: Option<u64>,
     reply: Option<mpsc::Sender<AsyncSnapResult>>,
@@ -125,8 +125,8 @@ struct SharedState {
     user_assets_dir: PathBuf,
     loaded_user_assets: Vec<String>,
     rig_map: Option<RigBoneMap>,
-    cached_mesh: FormMesh,
-    pending_mesh: Option<FormMesh>,
+    cached_mesh: Arc<FormMesh>,
+    pending_mesh: Option<Arc<FormMesh>>,
     pending_hdri: Option<HdrImage>,
     gizmo: GizmoController,
     prev_sample_state: Option<HeliodonState>,
@@ -267,21 +267,45 @@ impl Drop for WorkerAliveGuard {
     }
 }
 
-fn complete_snapshot_request(shared: &RenderShared, req: SnapshotRequest, res: AsyncSnapResult) {
-    if let Some(job_id) = req.async_job_id {
+fn complete_snapshot_ids(
+    shared: &RenderShared,
+    async_job_id: Option<u64>,
+    reply: Option<mpsc::Sender<AsyncSnapResult>>,
+    res: AsyncSnapResult,
+) {
+    if let Some(job_id) = async_job_id {
         let mut async_map = shared
             .async_snapshots
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         async_map.insert(job_id, Some(res));
-    } else if let Some(tx) = req.reply {
+    } else if let Some(tx) = reply {
         let _ = tx.send(res);
     }
+}
+
+fn load_asset_shared_fast(
+    manifest: &AssetManifest,
+    asset_id: &str,
+    user_dir: &Path,
+) -> Result<(Arc<FormMesh>, Option<RigBoneMap>), (FcStatus, String)> {
+    if matches!(
+        asset_id,
+        "model1" | "model2" | "model3" | "model4" | "model5" | "hand_right"
+    ) {
+        if let Ok(Some((mesh_arc, _))) = load_builtin_shared(asset_id) {
+            return Ok((mesh_arc, None));
+        }
+    }
+    let loaded = load_asset_from_manifest(manifest, asset_id, user_dir)
+        .map_err(|e| (FcStatus::ErrAssetNotFound, e.to_string()))?;
+    Ok((Arc::new(loaded.mesh), loaded.rig_map))
 }
 
 fn render_worker_loop(mut engine: FormCoreEngine, shared: Arc<RenderShared>) {
     let _alive_guard = WorkerAliveGuard(Arc::clone(&shared));
     let mut seq = 0_u64;
+    let mut back_buf: Vec<u8> = Vec::new();
     loop {
         let (job_snapshot, render_job) = {
             let mut guard = match shared.state.lock() {
@@ -342,40 +366,53 @@ fn render_worker_loop(mut engine: FormCoreEngine, shared: Arc<RenderShared>) {
         if let Some(mut req) = job_snapshot {
             if let Some(ref hdr) = req.pending_hdri {
                 if let Err(e) = engine.set_custom_hdri(hdr.width, hdr.height, &hdr.rgba32f) {
-                    complete_snapshot_request(
+                    complete_snapshot_ids(
                         &shared,
-                        req,
+                        req.async_job_id,
+                        req.reply,
                         Err((FcStatus::ErrIo, format!("HDR upload failed: {e}"))),
                     );
                     continue;
                 }
             }
-            if let Some(ref mesh) = req.pending_mesh.take() {
-                if let Err(e) = engine.set_mesh(mesh) {
-                    complete_snapshot_request(
+            if let Some(mesh) = req.pending_mesh.take() {
+                if let Err(e) = engine.set_mesh_shared(mesh) {
+                    complete_snapshot_ids(
                         &shared,
-                        req,
+                        req.async_job_id,
+                        req.reply,
                         Err((FcStatus::ErrIo, format!("mesh upload failed: {e}"))),
                     );
                     continue;
                 }
             }
-            let res = engine
-                .render_full_to_rgba8(
-                    &req.state,
-                    req.skin_override.as_ref(),
-                    None,
-                    req.width,
-                    req.height,
-                    req.dpr,
-                    req.transparent_bg,
-                )
-                .map_err(|e| (FcStatus::ErrGpuInit, format!("snapshot render failed: {e}")))
-                .and_then(|frame| {
-                    encode_rgba8_png(frame.width, frame.height, &frame.rgba8)
-                        .map_err(|e| (FcStatus::ErrIo, format!("PNG encode failed: {e}")))
-                });
-            complete_snapshot_request(&shared, req, res);
+            let _ = req.dpr;
+            let async_job_id = req.async_job_id;
+            let reply = req.reply.take();
+            match engine.render_snapshot_to_rgba8(
+                &req.state,
+                req.skin_override.as_ref(),
+                req.width,
+                req.height,
+                req.transparent_bg,
+            ) {
+                Ok(frame) => {
+                    let shared_enc = Arc::clone(&shared);
+                    thread::spawn(move || {
+                        let encoded = encode_rgba8_png(frame.width, frame.height, &frame.rgba8)
+                            .map_err(|e| (FcStatus::ErrIo, format!("PNG encode failed: {e}")));
+                        complete_snapshot_ids(&shared_enc, async_job_id, reply, encoded);
+                    });
+                }
+                Err(e) => {
+                    complete_snapshot_ids(
+                        &shared,
+                        async_job_id,
+                        reply,
+                        Err((FcStatus::ErrGpuInit, format!("snapshot render failed: {e}"))),
+                    );
+                }
+            }
             continue;
         }
 
@@ -397,14 +434,14 @@ fn render_worker_loop(mut engine: FormCoreEngine, shared: Arc<RenderShared>) {
                     continue;
                 }
             }
-            if let Some(ref mesh) = pending_mesh {
-                if let Err(e) = engine.set_mesh(mesh) {
+            if let Some(mesh) = pending_mesh {
+                if let Err(e) = engine.set_mesh_shared(mesh) {
                     set_last_error(&shared, format!("mesh upload failed: {e}"));
                     continue;
                 }
             }
             let gizmos_ref = gizmo_pair.as_ref().map(|(f, b)| (f, b));
-            match engine.render_full_to_rgba8(
+            match engine.render_full_to_rgba8_into(
                 &state,
                 skin.as_ref(),
                 gizmos_ref,
@@ -412,15 +449,18 @@ fn render_worker_loop(mut engine: FormCoreEngine, shared: Arc<RenderShared>) {
                 height,
                 dpr,
                 viewport_transparent,
+                false,
+                0,
+                &mut back_buf,
             ) {
-                Ok(frame) => {
+                Ok((w, h, tier_level)) => {
                     seq = seq.saturating_add(1);
                     if let Ok(mut mb) = shared.mailbox.lock() {
                         mb.frame_seq = seq;
-                        mb.width_px = frame.width;
-                        mb.height_px = frame.height;
-                        mb.tier_level = frame.tier_level;
-                        mb.rgba8 = frame.rgba8;
+                        mb.width_px = w;
+                        mb.height_px = h;
+                        mb.tier_level = tier_level;
+                        std::mem::swap(&mut mb.rgba8, &mut back_buf);
                         mb.has_new_frame = true;
                     }
                 }
@@ -548,8 +588,10 @@ pub unsafe extern "C" fn fc_create_offscreen(
                 user_assets_dir,
                 loaded_user_assets: Vec::new(),
                 rig_map: None,
-                cached_mesh: generate_procedural("proc_sphere")
-                    .ok_or_else(|| (FcStatus::ErrAssetNotFound, "proc_sphere missing".into()))?,
+                cached_mesh: Arc::new(
+                    generate_procedural("proc_sphere")
+                        .ok_or_else(|| (FcStatus::ErrAssetNotFound, "proc_sphere missing".into()))?,
+                ),
                 pending_mesh: None,
                 pending_hdri: None,
                 gizmo: GizmoController::default(),
@@ -1279,10 +1321,7 @@ pub unsafe extern "C" fn fc_apply_state_json(
             )
         };
         let loaded_if_changed = if parsed_state.asset.asset_id != prev_asset_id {
-            Some(
-                load_asset_from_manifest(&manifest, &parsed_state.asset.asset_id, &user_assets_dir)
-                    .map_err(|e| (FcStatus::ErrAssetNotFound, e.to_string()))?,
-            )
+            Some(load_asset_shared_fast(&manifest, &parsed_state.asset.asset_id, &user_assets_dir)?)
         } else {
             None
         };
@@ -1293,11 +1332,11 @@ pub unsafe extern "C" fn fc_apply_state_json(
             .lock()
             .map_err(|_| (FcStatus::ErrPanicCaught, "state lock poisoned".into()))?;
         let mut next_state = parsed_state;
-        if let Some(loaded) = loaded_if_changed {
-            next_state.asset.asset_id = loaded.mesh.asset_id.clone();
-            guard.rig_map = loaded.rig_map;
-            guard.cached_mesh = loaded.mesh.clone();
-            guard.pending_mesh = Some(loaded.mesh);
+        if let Some((mesh_arc, rig_map)) = loaded_if_changed {
+            next_state.asset.asset_id = mesh_arc.asset_id.clone();
+            guard.rig_map = rig_map;
+            guard.cached_mesh = Arc::clone(&mesh_arc);
+            guard.pending_mesh = Some(mesh_arc);
         }
         *guard.controller.state_mut() = next_state;
         guard.render_requested = true;
@@ -1370,18 +1409,17 @@ pub unsafe extern "C" fn fc_load_asset_by_id(
                 .map_err(|_| (FcStatus::ErrPanicCaught, "state lock poisoned".into()))?;
             (guard.manifest.clone(), guard.user_assets_dir.clone())
         };
-        let loaded = load_asset_from_manifest(&manifest, asset_id, &user_assets_dir)
-            .map_err(|e| (FcStatus::ErrAssetNotFound, e.to_string()))?;
-        let resolved_id = loaded.mesh.asset_id.clone();
+        let (mesh_arc, rig_map) = load_asset_shared_fast(&manifest, asset_id, &user_assets_dir)?;
+        let resolved_id = mesh_arc.asset_id.clone();
 
         let mut guard = ctx_ref
             .shared
             .state
             .lock()
             .map_err(|_| (FcStatus::ErrPanicCaught, "state lock poisoned".into()))?;
-        guard.rig_map = loaded.rig_map;
-        guard.cached_mesh = loaded.mesh.clone();
-        guard.pending_mesh = Some(loaded.mesh);
+        guard.rig_map = rig_map;
+        guard.cached_mesh = Arc::clone(&mesh_arc);
+        guard.pending_mesh = Some(mesh_arc);
         guard.controller.state_mut().asset.asset_id = resolved_id;
         guard.render_requested = true;
         ctx_ref.shared.wake.notify_one();
@@ -1470,9 +1508,10 @@ pub unsafe extern "C" fn fc_import_asset_file(
             if !guard.loaded_user_assets.contains(&asset_id) {
                 guard.loaded_user_assets.push(asset_id.clone());
             }
+            let mesh_arc = Arc::new(loaded.mesh);
             guard.rig_map = loaded.rig_map;
-            guard.cached_mesh = loaded.mesh.clone();
-            guard.pending_mesh = Some(loaded.mesh);
+            guard.cached_mesh = Arc::clone(&mesh_arc);
+            guard.pending_mesh = Some(mesh_arc);
             guard.controller.state_mut().asset.asset_id = asset_id.clone();
             guard.render_requested = true;
             ctx_ref.shared.wake.notify_one();
@@ -1669,7 +1708,7 @@ pub unsafe extern "C" fn fc_preset_load(ctx: *mut FcContext, preset_id_utf8: *co
         let id = unsafe { read_c_str(preset_id_utf8)? };
         // SAFETY: `ctx` verified non-null.
         let ctx_ref = unsafe { &*ctx };
-        let (preset_store, avail, mut next_state, manifest, user_assets_dir) = {
+        let (preset_store, avail, mut next_state, prev_asset_id, manifest, user_assets_dir) = {
             let guard = ctx_ref
                 .shared
                 .state
@@ -1679,6 +1718,7 @@ pub unsafe extern "C" fn fc_preset_load(ctx: *mut FcContext, preset_id_utf8: *co
                 guard.preset_store.clone(),
                 guard.loaded_user_assets.clone(),
                 guard.controller.state().clone(),
+                guard.controller.state().asset.asset_id.clone(),
                 guard.manifest.clone(),
                 guard.user_assets_dir.clone(),
             )
@@ -1689,18 +1729,23 @@ pub unsafe extern "C" fn fc_preset_load(ctx: *mut FcContext, preset_id_utf8: *co
         apply_preset_to_state(&preset, &mut next_state, &avail)
             .map_err(|e| (FcStatus::ErrInvalidArg, e.to_string()))?;
         let target_asset = next_state.asset.asset_id.clone();
-        let loaded = load_asset_from_manifest(&manifest, &target_asset, &user_assets_dir)
-            .map_err(|e| (FcStatus::ErrAssetNotFound, e.to_string()))?;
-        next_state.asset.asset_id = loaded.mesh.asset_id.clone();
+        let loaded_if_changed = if target_asset != prev_asset_id {
+            Some(load_asset_shared_fast(&manifest, &target_asset, &user_assets_dir)?)
+        } else {
+            None
+        };
 
         let mut guard = ctx_ref
             .shared
             .state
             .lock()
             .map_err(|_| (FcStatus::ErrPanicCaught, "state lock poisoned".into()))?;
-        guard.rig_map = loaded.rig_map;
-        guard.cached_mesh = loaded.mesh.clone();
-        guard.pending_mesh = Some(loaded.mesh);
+        if let Some((mesh_arc, rig_map)) = loaded_if_changed {
+            next_state.asset.asset_id = mesh_arc.asset_id.clone();
+            guard.rig_map = rig_map;
+            guard.cached_mesh = Arc::clone(&mesh_arc);
+            guard.pending_mesh = Some(mesh_arc);
+        }
         *guard.controller.state_mut() = next_state;
         guard.render_requested = true;
         ctx_ref.shared.wake.notify_one();
@@ -1767,10 +1812,7 @@ pub unsafe extern "C" fn fc_session_sync_read(ctx: *mut FcContext, out_applied: 
             .map_err(|e| (FcStatus::ErrIo, e.to_string()))?;
         let loaded_if_changed = if let Some(ref new_state) = newer {
             if new_state.asset.asset_id != prev_asset_id {
-                Some(
-                    load_asset_from_manifest(&manifest, &new_state.asset.asset_id, &user_assets_dir)
-                        .map_err(|e| (FcStatus::ErrAssetNotFound, e.to_string()))?,
-                )
+                Some(load_asset_shared_fast(&manifest, &new_state.asset.asset_id, &user_assets_dir)?)
             } else {
                 None
             }
@@ -1786,11 +1828,11 @@ pub unsafe extern "C" fn fc_session_sync_read(ctx: *mut FcContext, out_applied: 
                 .map_err(|_| (FcStatus::ErrPanicCaught, "state lock poisoned".into()))?;
             guard.session_sync = session_sync;
             if let Some(mut new_state) = newer {
-                if let Some(loaded) = loaded_if_changed {
-                    new_state.asset.asset_id = loaded.mesh.asset_id.clone();
-                    guard.rig_map = loaded.rig_map;
-                    guard.cached_mesh = loaded.mesh.clone();
-                    guard.pending_mesh = Some(loaded.mesh);
+                if let Some((mesh_arc, rig_map)) = loaded_if_changed {
+                    new_state.asset.asset_id = mesh_arc.asset_id.clone();
+                    guard.rig_map = rig_map;
+                    guard.cached_mesh = Arc::clone(&mesh_arc);
+                    guard.pending_mesh = Some(mesh_arc);
                 }
                 *guard.controller.state_mut() = new_state;
                 guard.render_requested = true;
@@ -1904,6 +1946,20 @@ pub unsafe extern "C" fn fc_snapshot_png_begin(
                 .async_snapshots
                 .lock()
                 .map_err(|_| (FcStatus::ErrPanicCaught, "async snapshot lock poisoned".into()))?;
+            while map.len() >= 8 {
+                if let Some(oldest_done) = map
+                    .iter()
+                    .filter(|(_, v)| v.is_some())
+                    .map(|(&k, _)| k)
+                    .min()
+                {
+                    map.remove(&oldest_done);
+                } else if let Some(&oldest_any) = map.keys().min() {
+                    map.remove(&oldest_any);
+                } else {
+                    break;
+                }
+            }
             map.insert(job_id, None);
         }
 

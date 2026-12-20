@@ -75,7 +75,8 @@
             "shoulder_l": { "$ref": "#/$defs/euler3" },
             "shoulder_r": { "$ref": "#/$defs/euler3" }
           }
-        }
+        },
+        "hand_pose": { "$ref": "#/$defs/handPose" }
       }
     },
     "camera": {
@@ -255,6 +256,40 @@
         "muted": { "type": "boolean" },
         "solo": { "type": "boolean" },
         "casts_shadow": { "type": "boolean" }
+      }
+    },
+    "fingerPoseOverride": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "curl": { "type": "number", "default": 0.0 },
+        "splay": { "type": "number", "default": 0.0 },
+        "twist": { "type": "number", "default": 0.0 },
+        "mcp_deg": { "type": "number", "default": 0.0 },
+        "pip_deg": { "type": "number", "default": 0.0 },
+        "dip_deg": { "type": "number", "default": 0.0 },
+        "pinned": { "type": "boolean", "default": false }
+      }
+    },
+    "handPose": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "curl": { "type": "number", "default": 0.0 },
+        "spread": { "type": "number", "default": 0.0 },
+        "thumb_opposition": { "type": "number", "default": 0.0 },
+        "palm_cup": { "type": "number", "default": 0.0 },
+        "wrist_tilt": { "type": "number", "default": 0.0 },
+        "wrist_turn": { "type": "number", "default": 0.0 },
+        "wrist_roll": { "type": "number", "default": 0.0 },
+        "mirror_left": { "type": "boolean", "default": false },
+        "anatomical_limits": { "type": "boolean", "default": true },
+        "fingers": {
+          "type": "array",
+          "minItems": 5,
+          "maxItems": 5,
+          "items": { "$ref": "#/$defs/fingerPoseOverride" }
+        }
       }
     }
   }

@@ -13,6 +13,8 @@ interface ColorSwatchInputProps {
   onChange: (hex: string) => void;
   ariaLabel: string;
   compact?: boolean;
+  onDragStart?: () => void;
+  onDragEnd?: () => void;
 }
 
 interface EyeDropperInstance {
@@ -35,12 +37,15 @@ const STUDIO_GEL_SWATCHES = [
 const POPOVER_W = 232;
 const POPOVER_H = 266;
 
-export const ColorSwatchInput: React.FC<ColorSwatchInputProps> = ({
+const ColorSwatchInputInner: React.FC<ColorSwatchInputProps> = ({
   value,
   onChange,
   ariaLabel,
   compact = false,
+  onDragStart,
+  onDragEnd,
 }) => {
+  const dragActiveRef = useRef(false);
   const normalized = /^#[0-9a-fA-F]{6}$/.test(value) ? value.toUpperCase() : "#FFFFFF";
   const [r255, g255, b255] = hexToRgb255(normalized);
 
@@ -224,11 +229,31 @@ export const ColorSwatchInput: React.FC<ColorSwatchInputProps> = ({
               onPointerDown={(e) => {
                 e.preventDefault();
                 e.currentTarget.setPointerCapture(e.pointerId);
+                if (!dragActiveRef.current) {
+                  dragActiveRef.current = true;
+                  onDragStart?.();
+                }
                 pickSvAt(e.clientX, e.clientY);
               }}
               onPointerMove={(e) => {
-                if (e.buttons !== 1) return;
+                if (!dragActiveRef.current || e.buttons !== 1) return;
                 pickSvAt(e.clientX, e.clientY);
+              }}
+              onPointerUp={(e) => {
+                if (!dragActiveRef.current) return;
+                dragActiveRef.current = false;
+                if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                  e.currentTarget.releasePointerCapture(e.pointerId);
+                }
+                onDragEnd?.();
+              }}
+              onPointerCancel={(e) => {
+                if (!dragActiveRef.current) return;
+                dragActiveRef.current = false;
+                if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                  e.currentTarget.releasePointerCapture(e.pointerId);
+                }
+                onDragEnd?.();
               }}
             >
               <span
@@ -247,11 +272,31 @@ export const ColorSwatchInput: React.FC<ColorSwatchInputProps> = ({
               onPointerDown={(e) => {
                 e.preventDefault();
                 e.currentTarget.setPointerCapture(e.pointerId);
+                if (!dragActiveRef.current) {
+                  dragActiveRef.current = true;
+                  onDragStart?.();
+                }
                 pickHueAt(e.clientX);
               }}
               onPointerMove={(e) => {
-                if (e.buttons !== 1) return;
+                if (!dragActiveRef.current || e.buttons !== 1) return;
                 pickHueAt(e.clientX);
+              }}
+              onPointerUp={(e) => {
+                if (!dragActiveRef.current) return;
+                dragActiveRef.current = false;
+                if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                  e.currentTarget.releasePointerCapture(e.pointerId);
+                }
+                onDragEnd?.();
+              }}
+              onPointerCancel={(e) => {
+                if (!dragActiveRef.current) return;
+                dragActiveRef.current = false;
+                if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                  e.currentTarget.releasePointerCapture(e.pointerId);
+                }
+                onDragEnd?.();
               }}
             >
               <span
@@ -367,3 +412,5 @@ export const ColorSwatchInput: React.FC<ColorSwatchInputProps> = ({
     </>
   );
 };
+
+export const ColorSwatchInput = React.memo(ColorSwatchInputInner);

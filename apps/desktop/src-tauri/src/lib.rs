@@ -6,26 +6,33 @@ use std::sync::{Arc, Mutex};
 
 static TMP_UPLOAD_SEQ: AtomicU64 = AtomicU64::new(1);
 
+use formcore::hand_rig::{
+    evaluate_hand_rig, project_hand_finger_capsules, solve_thumb_ik_screen_drag, HandEvalOutput,
+    HandFinger, HandPoseState, HandRigSkeleton, ProjectedFingerCapsule,
+};
 use formcore::procedural::generate_procedural;
-use formcore::state::{is_valid_logical_asset_id, sanitize_asset_id, spherical_to_dir, SourceApp};
+use formcore::state::{
+    is_valid_logical_asset_id, sanitize_asset_id, spherical_to_dir, SourceApp, TurntableDeg,
+};
 use formcore::storage::{
     default_heliodon_data_dir, PresetCategory, PresetFile, PresetSourceApp, PresetStore,
     SessionSync,
 };
-use formcore::uniforms::GizmoUniforms;
+use formcore::uniforms::{GizmoUniforms, SkinningUniforms};
 use formcore::{
     encode_rgba8_png, FormCoreEngine, FormMesh, GizmoController, HeadlessConfig, HeliodonState,
     StateController, SurfaceTargetProfile,
 };
 use formcore_io::{
-    import_mesh_from_file_with_budget, load_asset_from_manifest, load_radiance_hdr, AssetManifest,
-    MeshOptimizationBudget, MeshOptimizationReport,
+    build_skinned_matrices, import_mesh_from_file_with_budget, load_asset_from_manifest,
+    load_builtin_shared, load_radiance_hdr, AssetManifest, MeshOptimizationBudget,
+    MeshOptimizationReport, RigBoneMap,
 };
 use serde::Serialize;
-use tauri::ipc::Response;
+use tauri::ipc::{InvokeBody, Request, Response};
 
 const MAX_RENDER_DIM: u32 = 4096;
-const DEFAULT_SHADOW_MAP_SIZE: u32 = 1024;
+const DEFAULT_SHADOW_MAP_SIZE: u32 = 2048;
 const MAX_IMPORT_MESH_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_IPC_UPLOAD_BYTES: usize = 64 * 1024 * 1024;
 
@@ -164,15 +171,27 @@ mod win32 {
     }
 }
 
+struct CachedHandEval {
+    asset_id: String,
+    hand_pose: HandPoseState,
+    turntable: TurntableDeg,
+    eval: Arc<HandEvalOutput>,
+}
+
 struct InnerState {
     engine: Mutex<Option<FormCoreEngine>>,
     current_asset_id: Mutex<String>,
     cached_mesh: Mutex<Arc<FormMesh>>,
+    cached_rig_map: Mutex<Option<RigBoneMap>>,
+    cached_hand_rig: Mutex<Option<Arc<HandRigSkeleton>>>,
+    cached_hand_eval: Mutex<Option<CachedHandEval>>,
+    parsed_state_cache: Mutex<Option<(String, Arc<HeliodonState>)>>,
     gizmo: Mutex<GizmoController>,
     last_mesh_report: Mutex<Option<MeshOptimizationReport>>,
     window_opacity: Mutex<f32>,
     msaa_enabled: Mutex<bool>,
     shadow_map_size: Mutex<u32>,
+    saved_studio_bounds: Mutex<Option<(i32, i32, u32, u32)>>,
     data_dir: PathBuf,
     preset_store: PresetStore,
     session_sync: Mutex<SessionSync>,
@@ -200,11 +219,16 @@ impl AppState {
             engine: Mutex::new(None),
             current_asset_id: Mutex::new(String::from("proc_sphere")),
             cached_mesh: Mutex::new(default_mesh),
+            cached_rig_map: Mutex::new(None),
+            cached_hand_rig: Mutex::new(None),
+            cached_hand_eval: Mutex::new(None),
+            parsed_state_cache: Mutex::new(None),
             gizmo: Mutex::new(GizmoController::default()),
             last_mesh_report: Mutex::new(None),
             window_opacity: Mutex::new(1.0),
             msaa_enabled: Mutex::new(true),
             shadow_map_size: Mutex::new(DEFAULT_SHADOW_MAP_SIZE),
+            saved_studio_bounds: Mutex::new(None),
             preset_store: PresetStore::new(&data_dir),
             session_sync: Mutex::new(SessionSync::new(&data_dir, SourceApp::DesktopPc)),
             data_dir,
@@ -212,6 +236,21 @@ impl AppState {
             user_assets_dir,
         }))
     }
+}
+
+fn parse_state_cached(inner: &InnerState, state_json: &str) -> Result<Arc<HeliodonState>, String> {
+    if let Ok(guard) = inner.parsed_state_cache.lock() {
+        if let Some((ref raw, ref parsed)) = *guard {
+            if raw == state_json {
+                return Ok(Arc::clone(parsed));
+            }
+        }
+    }
+    let parsed = Arc::new(HeliodonState::from_json_str(state_json).map_err(|e| e.to_string())?);
+    if let Ok(mut guard) = inner.parsed_state_cache.lock() {
+        *guard = Some((state_json.to_string(), Arc::clone(&parsed)));
+    }
+    Ok(parsed)
 }
 
 fn lock_engine_recover(
@@ -310,7 +349,49 @@ fn pack_mesh_binary_frame(mesh: &FormMesh) -> Result<Vec<u8>, String> {
     Ok(frame)
 }
 
-fn sync_mesh_if_needed(inner: &InnerState, parsed: &HeliodonState) -> Result<Option<Arc<FormMesh>>, String> {
+fn store_loaded_rigs(
+    inner: &InnerState,
+    mesh: &Arc<FormMesh>,
+    rig_map: Option<RigBoneMap>,
+    hand_rig: Option<Arc<HandRigSkeleton>>,
+    asset_id: &str,
+) {
+    if let Ok(mut cached) = inner.cached_mesh.lock() {
+        *cached = Arc::clone(mesh);
+    }
+    if let Ok(mut rm) = inner.cached_rig_map.lock() {
+        *rm = rig_map;
+    }
+    if let Ok(mut hr) = inner.cached_hand_rig.lock() {
+        *hr = hand_rig;
+    }
+    if let Ok(mut he) = inner.cached_hand_eval.lock() {
+        *he = None;
+    }
+    if let Ok(mut cur) = inner.current_asset_id.lock() {
+        *cur = asset_id.to_string();
+    }
+}
+
+type SyncedMeshRig = (Arc<FormMesh>, Option<RigBoneMap>, Option<Arc<HandRigSkeleton>>);
+
+fn load_asset_fast(inner: &InnerState, asset_id: &str) -> Result<SyncedMeshRig, String> {
+    if let Ok(Some((mesh, hand_rig))) = load_builtin_shared(asset_id) {
+        return Ok((mesh, None, hand_rig));
+    }
+    let loaded = load_asset_from_manifest(&inner.manifest, asset_id, &inner.user_assets_dir)
+        .map_err(|e| e.to_string())?;
+    Ok((
+        Arc::new(loaded.mesh),
+        loaded.rig_map,
+        loaded.hand_rig.map(Arc::new),
+    ))
+}
+
+fn sync_mesh_if_needed(
+    inner: &InnerState,
+    parsed: &HeliodonState,
+) -> Result<Option<SyncedMeshRig>, String> {
     let needs_asset_load = {
         let cur = inner
             .current_asset_id
@@ -321,9 +402,61 @@ fn sync_mesh_if_needed(inner: &InnerState, parsed: &HeliodonState) -> Result<Opt
     if !needs_asset_load || !is_valid_logical_asset_id(&parsed.asset.asset_id) {
         return Ok(None);
     }
-    let loaded = load_asset_from_manifest(&inner.manifest, &parsed.asset.asset_id, &inner.user_assets_dir)
-        .map_err(|e| e.to_string())?;
-    Ok(Some(Arc::new(loaded.mesh)))
+    Ok(Some(load_asset_fast(inner, &parsed.asset.asset_id)?))
+}
+
+fn evaluate_hand_cached(
+    inner: &InnerState,
+    parsed: &HeliodonState,
+) -> Option<Arc<HandEvalOutput>> {
+    let skel = inner
+        .cached_hand_rig
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(Arc::clone))?;
+    if let Ok(guard) = inner.cached_hand_eval.lock() {
+        if let Some(ref cached) = *guard {
+            if cached.asset_id == parsed.asset.asset_id
+                && cached.hand_pose == parsed.asset.hand_pose
+                && cached.turntable == parsed.asset.turntable_deg
+            {
+                return Some(Arc::clone(&cached.eval));
+            }
+        }
+    }
+    let eval = Arc::new(evaluate_hand_rig(
+        &skel,
+        &parsed.asset.hand_pose,
+        &parsed.asset.turntable_deg,
+    ));
+    if let Ok(mut guard) = inner.cached_hand_eval.lock() {
+        *guard = Some(CachedHandEval {
+            asset_id: parsed.asset.asset_id.clone(),
+            hand_pose: parsed.asset.hand_pose.clone(),
+            turntable: parsed.asset.turntable_deg,
+            eval: Arc::clone(&eval),
+        });
+    }
+    Some(eval)
+}
+
+fn compute_skinning_for_state(
+    inner: &InnerState,
+    parsed: &HeliodonState,
+) -> Option<SkinningUniforms> {
+    if let Some(eval) = evaluate_hand_cached(inner, parsed) {
+        return Some(eval.skinning);
+    }
+    if let Ok(guard) = inner.cached_rig_map.lock() {
+        if let Some(ref map) = *guard {
+            return Some(build_skinned_matrices(
+                Some(map),
+                &parsed.asset.rig_pose_deg,
+                &parsed.asset.turntable_deg,
+            ));
+        }
+    }
+    None
 }
 
 #[derive(Serialize)]
@@ -390,7 +523,7 @@ async fn render_native_preview_rgba8(
 ) -> Result<Response, String> {
     let inner = Arc::clone(&state.0);
     tauri::async_runtime::spawn_blocking(move || {
-        let parsed = HeliodonState::from_json_str(&state_json).map_err(|e| e.to_string())?;
+        let parsed = parse_state_cached(&inner, &state_json)?;
         let clean_dpr = dpr.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(1.0).clamp(1.0, 4.0);
 
         let loaded_mesh = sync_mesh_if_needed(&inner, &parsed)?;
@@ -404,38 +537,37 @@ async fn render_native_preview_rgba8(
             None
         };
 
-        let rendered = {
+        let mut payload = Vec::new();
+        let (frame_w, frame_h) = {
             let mut engine_guard = lock_engine_recover(&inner.engine);
             let engine = ensure_engine(&mut engine_guard, &inner)?;
             let max_dim = MAX_RENDER_DIM.min(engine.max_texture_dimension_2d()).max(64);
             let w = width.clamp(64, max_dim);
             let h = height.clamp(64, max_dim);
-            if let Some(mesh) = loaded_mesh {
+            if let Some((mesh, rig_map, hand_rig)) = loaded_mesh {
                 engine.set_mesh_shared(Arc::clone(&mesh)).map_err(|e| e.to_string())?;
-                if let Ok(mut cached) = inner.cached_mesh.lock() {
-                    *cached = mesh;
-                }
-                if let Ok(mut cur) = inner.current_asset_id.lock() {
-                    *cur = parsed.asset.asset_id.clone();
-                }
+                store_loaded_rigs(&inner, &mesh, rig_map, hand_rig, &parsed.asset.asset_id);
             }
-            engine
-                .render_full_to_rgba8(
+            let skin_override = compute_skinning_for_state(&inner, &parsed);
+            let (rw, rh, _) = engine
+                .render_full_to_rgba8_into(
                     &parsed,
-                    None,
+                    skin_override.as_ref(),
                     gizmo_pair.as_ref().map(|(f, b)| (f, b)),
                     w,
                     h,
                     clean_dpr,
                     false,
+                    false,
+                    8,
+                    &mut payload,
                 )
-                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())?;
+            (rw, rh)
         };
 
-        let mut payload = Vec::with_capacity(8 + rendered.rgba8.len());
-        payload.extend_from_slice(&rendered.width.to_le_bytes());
-        payload.extend_from_slice(&rendered.height.to_le_bytes());
-        payload.extend_from_slice(&rendered.rgba8);
+        payload[0..4].copy_from_slice(&frame_w.to_le_bytes());
+        payload[4..8].copy_from_slice(&frame_h.to_le_bytes());
         Ok(Response::new(payload))
     })
     .await
@@ -446,10 +578,11 @@ async fn render_native_preview_rgba8(
 async fn set_render_quality(
     state: tauri::State<'_, AppState>,
     msaa_enabled: bool,
+    shadow_map_size: Option<u32>,
 ) -> Result<(), String> {
     let inner = Arc::clone(&state.0);
     tauri::async_runtime::spawn_blocking(move || {
-        let changed = {
+        let msaa_changed = {
             let mut flag = inner
                 .msaa_enabled
                 .lock()
@@ -461,9 +594,28 @@ async fn set_render_quality(
                 true
             }
         };
-        if changed {
+        let (shadow_changed, effective_shadow) = {
+            let mut guard = inner
+                .shadow_map_size
+                .lock()
+                .map_err(|_| "shadow_map_size lock poisoned".to_string())?;
+            if let Some(req) = shadow_map_size {
+                let target = req.clamp(512, 2048);
+                if *guard == target {
+                    (false, target)
+                } else {
+                    *guard = target;
+                    (true, target)
+                }
+            } else {
+                (false, *guard)
+            }
+        };
+        if msaa_changed || shadow_changed {
             let mut engine_guard = lock_engine_recover(&inner.engine);
-            *engine_guard = None;
+            if let Some(ref mut engine) = *engine_guard {
+                engine.set_quality_settings(msaa_enabled, Some(effective_shadow));
+            }
         }
         Ok(())
     })
@@ -504,17 +656,19 @@ fn render_png_internal(
     let max_dim = MAX_RENDER_DIM.min(engine.max_texture_dimension_2d()).max(64);
     let w = width.clamp(64, max_dim);
     let h = height.clamp(64, max_dim);
-    if let Some(mesh) = loaded_mesh {
+    if let Some((mesh, rig_map, hand_rig)) = loaded_mesh {
         engine.set_mesh_shared(Arc::clone(&mesh)).map_err(|e| e.to_string())?;
-        if let Ok(mut cached) = inner.cached_mesh.lock() {
-            *cached = mesh;
-        }
-        if let Ok(mut cur) = inner.current_asset_id.lock() {
-            *cur = parsed.asset.asset_id.clone();
-        }
+        store_loaded_rigs(inner, &mesh, rig_map, hand_rig, &parsed.asset.asset_id);
     }
+    let skin_override = compute_skinning_for_state(inner, &parsed);
     let rendered = engine
-        .render_full_to_rgba8(&parsed, None, None, w, h, 1.0, transparent_bg)
+        .render_snapshot_to_rgba8(
+            &parsed,
+            skin_override.as_ref(),
+            w,
+            h,
+            transparent_bg,
+        )
         .map_err(|e| e.to_string())?;
     encode_rgba8_png(rendered.width, rendered.height, &rendered.rgba8).map_err(|e| e.to_string())
 }
@@ -572,6 +726,51 @@ struct ProjectedGizmoDto {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+struct ViewportOverlaysDto {
+    gizmo_points: Vec<ProjectedGizmoDto>,
+    hand_fingers: Vec<ProjectedFingerCapsule>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ImportedMeshSummaryDto {
+    asset_id: String,
+    vertex_count: usize,
+    index_count: usize,
+    optimization_report: Option<MeshOptimizationReport>,
+}
+
+fn header_str(request: &Request<'_>, name: &str) -> Option<String> {
+    request
+        .headers()
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string())
+}
+
+fn decode_percent_ascii(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                out.push(((hi << 4) | lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct UserModelDto {
     asset_id: String,
     filename: String,
@@ -623,6 +822,13 @@ fn set_compact_mode(
         if window.is_maximized().unwrap_or(false) {
             let _ = window.unmaximize();
         }
+        if let (Ok(pos), Ok(size)) = (window.outer_position(), window.inner_size()) {
+            if size.width >= 480 && size.height >= 420 {
+                if let Ok(mut guard) = state.0.saved_studio_bounds.lock() {
+                    *guard = Some((pos.x, pos.y, size.width, size.height));
+                }
+            }
+        }
         let _ = window.set_maximizable(false);
         window.set_decorations(false).map_err(|e| e.to_string())?;
         window
@@ -637,9 +843,22 @@ fn set_compact_mode(
         window
             .set_min_size(Some(tauri::LogicalSize::new(320.0, 380.0)))
             .map_err(|e| e.to_string())?;
-        window
-            .set_size(tauri::LogicalSize::new(1280.0, 800.0))
-            .map_err(|e| e.to_string())?;
+        let saved = state
+            .0
+            .saved_studio_bounds
+            .lock()
+            .ok()
+            .and_then(|g| *g);
+        if let Some((x, y, w, h)) = saved {
+            window
+                .set_size(tauri::PhysicalSize::new(w, h))
+                .map_err(|e| e.to_string())?;
+            let _ = window.set_position(tauri::PhysicalPosition::new(x, y));
+        } else {
+            window
+                .set_size(tauri::LogicalSize::new(1280.0, 800.0))
+                .map_err(|e| e.to_string())?;
+        }
     }
     let opacity = *state
         .0
@@ -691,8 +910,8 @@ fn native_gizmo_pointer_move(
     alt_held: bool,
     ctrl_held: bool,
 ) -> Result<GizmoActionResultDto, String> {
-    let parsed = HeliodonState::from_json_str(&state_json).map_err(|e| e.to_string())?;
-    let mut ctrl = StateController::new(parsed);
+    let parsed = parse_state_cached(&state.0, &state_json)?;
+    let mut ctrl = StateController::new((*parsed).clone());
     let mesh = Arc::clone(
         &*state
             .0
@@ -734,7 +953,7 @@ fn native_gizmo_pointer_move(
 
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
-fn native_gizmo_pointer_down(
+async fn native_gizmo_pointer_down(
     state: tauri::State<'_, AppState>,
     state_json: String,
     x_logical: f32,
@@ -747,52 +966,55 @@ fn native_gizmo_pointer_down(
     ctrl_held: bool,
     selected_light_idx: Option<usize>,
 ) -> Result<GizmoActionResultDto, String> {
-    let parsed = HeliodonState::from_json_str(&state_json).map_err(|e| e.to_string())?;
-    let mut ctrl = StateController::new(parsed);
-    let mesh = Arc::clone(
-        &*state
-            .0
-            .cached_mesh
+    let inner = Arc::clone(&state.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        let parsed = parse_state_cached(&inner, &state_json)?;
+        let mut ctrl = StateController::new((*parsed).clone());
+        let mesh = Arc::clone(
+            &*inner
+                .cached_mesh
+                .lock()
+                .map_err(|_| "mesh lock poisoned".to_string())?,
+        );
+        let mut g = inner
+            .gizmo
             .lock()
-            .map_err(|_| "mesh lock poisoned".to_string())?,
-    );
-    let mut g = state
-        .0
-        .gizmo
-        .lock()
-        .map_err(|_| "gizmo lock poisoned".to_string())?;
-    if let Some(sel) = selected_light_idx {
-        let len = ctrl.state().lighting.lights.len();
-        if len > 0 {
-            g.selected_idx = sel.min(len - 1);
+            .map_err(|_| "gizmo lock poisoned".to_string())?;
+        if let Some(sel) = selected_light_idx {
+            let len = ctrl.state().lighting.lights.len();
+            if len > 0 {
+                g.selected_idx = sel.min(len - 1);
+            }
         }
-    }
-    let hit = g.pointer_down(
-        &mut ctrl,
-        &mesh,
-        x_logical,
-        y_logical,
-        view_w.max(1.0),
-        view_h.max(1.0),
-        button,
-        shift_held,
-        alt_held,
-        ctrl_held,
-    );
-    let hover_info = build_hover_dto(&g, ctrl.state(), view_w, view_h);
-    let state_json = if hit.is_some() {
-        Some(ctrl.export_json().map_err(|e| e.to_string())?)
-    } else {
-        None
-    };
-    Ok(GizmoActionResultDto {
-        changed: hit.is_some(),
-        hit_light: hit.map(|i| i as i32).unwrap_or(-1),
-        animating: g.is_animating(),
-        hit: hit.is_some(),
-        state_json,
-        hover_info,
+        let hit = g.pointer_down(
+            &mut ctrl,
+            &mesh,
+            x_logical,
+            y_logical,
+            view_w.max(1.0),
+            view_h.max(1.0),
+            button,
+            shift_held,
+            alt_held,
+            ctrl_held,
+        );
+        let hover_info = build_hover_dto(&g, ctrl.state(), view_w, view_h);
+        let state_json = if hit.is_some() {
+            Some(ctrl.export_json().map_err(|e| e.to_string())?)
+        } else {
+            None
+        };
+        Ok(GizmoActionResultDto {
+            changed: hit.is_some(),
+            hit_light: hit.map(|i| i as i32).unwrap_or(-1),
+            animating: g.is_animating(),
+            hit: hit.is_some(),
+            state_json,
+            hover_info,
+        })
     })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -802,7 +1024,7 @@ fn native_gizmo_pointer_enter(
     view_w: f32,
     view_h: f32,
 ) -> Result<GizmoActionResultDto, String> {
-    let parsed = HeliodonState::from_json_str(&state_json).map_err(|e| e.to_string())?;
+    let parsed = parse_state_cached(&state.0, &state_json)?;
     let mut g = state
         .0
         .gizmo
@@ -827,7 +1049,7 @@ fn native_gizmo_projected_points(
     view_w: f32,
     view_h: f32,
 ) -> Result<Vec<ProjectedGizmoDto>, String> {
-    let parsed = HeliodonState::from_json_str(&state_json).map_err(|e| e.to_string())?;
+    let parsed = parse_state_cached(&state.0, &state_json)?;
     let g = state
         .0
         .gizmo
@@ -840,14 +1062,49 @@ fn native_gizmo_projected_points(
 }
 
 #[tauri::command]
+fn native_viewport_overlays(
+    state: tauri::State<'_, AppState>,
+    state_json: String,
+    view_w: f32,
+    view_h: f32,
+    include_hand: bool,
+) -> Result<ViewportOverlaysDto, String> {
+    let parsed = parse_state_cached(&state.0, &state_json)?;
+    let gizmo_points = {
+        let g = state
+            .0
+            .gizmo
+            .lock()
+            .map_err(|_| "gizmo lock poisoned".to_string())?;
+        g.projected_gizmo_points(&parsed, view_w.max(1.0), view_h.max(1.0))
+            .into_iter()
+            .map(|(idx, x, y, depth)| ProjectedGizmoDto { idx, x, y, depth })
+            .collect()
+    };
+    let hand_fingers = if include_hand {
+        if let Some(eval) = evaluate_hand_cached(&state.0, &parsed) {
+            project_hand_finger_capsules(&eval, &parsed, view_w, view_h)
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+    Ok(ViewportOverlaysDto {
+        gizmo_points,
+        hand_fingers,
+    })
+}
+
+#[tauri::command]
 fn native_gizmo_pointer_up(
     state: tauri::State<'_, AppState>,
     state_json: String,
     view_w: f32,
     view_h: f32,
 ) -> Result<GizmoActionResultDto, String> {
-    let parsed = HeliodonState::from_json_str(&state_json).map_err(|e| e.to_string())?;
-    let mut ctrl = StateController::new(parsed);
+    let parsed = parse_state_cached(&state.0, &state_json)?;
+    let mut ctrl = StateController::new((*parsed).clone());
     let mut g = state
         .0
         .gizmo
@@ -872,7 +1129,7 @@ fn native_gizmo_pointer_leave(
     view_w: f32,
     view_h: f32,
 ) -> Result<GizmoActionResultDto, String> {
-    let parsed = HeliodonState::from_json_str(&state_json).map_err(|e| e.to_string())?;
+    let parsed = parse_state_cached(&state.0, &state_json)?;
     let mut g = state
         .0
         .gizmo
@@ -898,8 +1155,8 @@ fn native_gizmo_scroll_intensity(
     view_w: f32,
     view_h: f32,
 ) -> Result<GizmoActionResultDto, String> {
-    let parsed = HeliodonState::from_json_str(&state_json).map_err(|e| e.to_string())?;
-    let mut ctrl = StateController::new(parsed);
+    let parsed = parse_state_cached(&state.0, &state_json)?;
+    let mut ctrl = StateController::new((*parsed).clone());
     let mut g = state
         .0
         .gizmo
@@ -923,7 +1180,7 @@ fn native_gizmo_scroll_intensity(
 }
 
 #[tauri::command]
-fn native_gizmo_place_highlight(
+async fn native_gizmo_place_highlight(
     state: tauri::State<'_, AppState>,
     state_json: String,
     x_logical: f32,
@@ -931,46 +1188,49 @@ fn native_gizmo_place_highlight(
     view_w: f32,
     view_h: f32,
 ) -> Result<GizmoActionResultDto, String> {
-    let parsed = HeliodonState::from_json_str(&state_json).map_err(|e| e.to_string())?;
-    let mut ctrl = StateController::new(parsed);
-    let mesh = Arc::clone(
-        &*state
-            .0
-            .cached_mesh
+    let inner = Arc::clone(&state.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        let parsed = parse_state_cached(&inner, &state_json)?;
+        let mut ctrl = StateController::new((*parsed).clone());
+        let mesh = Arc::clone(
+            &*inner
+                .cached_mesh
+                .lock()
+                .map_err(|_| "mesh lock poisoned".to_string())?,
+        );
+        let mut g = inner
+            .gizmo
             .lock()
-            .map_err(|_| "mesh lock poisoned".to_string())?,
-    );
-    let mut g = state
-        .0
-        .gizmo
-        .lock()
-        .map_err(|_| "gizmo lock poisoned".to_string())?;
-    let idx = g
-        .selected_idx
-        .min(ctrl.state().lighting.lights.len().saturating_sub(1));
-    let hit = g.place_highlight_on_mesh(
-        &mut ctrl,
-        &mesh,
-        x_logical,
-        y_logical,
-        view_w.max(1.0),
-        view_h.max(1.0),
-        idx,
-    );
-    let hover_info = build_hover_dto(&g, ctrl.state(), view_w, view_h);
-    let next_json = if hit {
-        Some(ctrl.export_json().map_err(|e| e.to_string())?)
-    } else {
-        None
-    };
-    Ok(GizmoActionResultDto {
-        changed: hit,
-        hit_light: idx as i32,
-        animating: g.is_animating(),
-        hit,
-        state_json: next_json,
-        hover_info,
+            .map_err(|_| "gizmo lock poisoned".to_string())?;
+        let idx = g
+            .selected_idx
+            .min(ctrl.state().lighting.lights.len().saturating_sub(1));
+        let hit = g.place_highlight_on_mesh(
+            &mut ctrl,
+            &mesh,
+            x_logical,
+            y_logical,
+            view_w.max(1.0),
+            view_h.max(1.0),
+            idx,
+        );
+        let hover_info = build_hover_dto(&g, ctrl.state(), view_w, view_h);
+        let next_json = if hit {
+            Some(ctrl.export_json().map_err(|e| e.to_string())?)
+        } else {
+            None
+        };
+        Ok(GizmoActionResultDto {
+            changed: hit,
+            hit_light: idx as i32,
+            animating: g.is_animating(),
+            hit,
+            state_json: next_json,
+            hover_info,
+        })
     })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -979,7 +1239,7 @@ fn native_gizmo_tick_fade(
     state_json: String,
     dt_ms: f32,
 ) -> Result<bool, String> {
-    let parsed = HeliodonState::from_json_str(&state_json).map_err(|e| e.to_string())?;
+    let parsed = parse_state_cached(&state.0, &state_json)?;
     let mut g = state
         .0
         .gizmo
@@ -1010,20 +1270,16 @@ async fn import_mesh_binary(
         }
         let payload = pack_mesh_binary_frame(&loaded.mesh)?;
         let mesh_arc = Arc::new(loaded.mesh);
-        if let Ok(mut cached) = inner.cached_mesh.lock() {
-            *cached = Arc::clone(&mesh_arc);
-        }
+        let rig_map = loaded.rig_map;
+        let hand_rig = loaded.hand_rig.map(Arc::new);
+        let loaded_id = mesh_arc.asset_id.clone();
         {
             let mut engine_guard = lock_engine_recover(&inner.engine);
             let engine = ensure_engine(&mut engine_guard, &inner)?;
             engine
                 .set_mesh_shared(Arc::clone(&mesh_arc))
                 .map_err(|e| e.to_string())?;
-            let mut cur = inner
-                .current_asset_id
-                .lock()
-                .map_err(|_| "asset state lock poisoned".to_string())?;
-            *cur = mesh_arc.asset_id.clone();
+            store_loaded_rigs(&inner, &mesh_arc, rig_map, hand_rig, &loaded_id);
         }
         Ok(Response::new(payload))
     })
@@ -1038,21 +1294,14 @@ async fn select_asset(state: tauri::State<'_, AppState>, asset_id: String) -> Re
         if !is_valid_logical_asset_id(&asset_id) {
             return Err(format!("invalid logical asset_id '{asset_id}'"));
         }
-        let loaded = load_asset_from_manifest(&inner.manifest, &asset_id, &inner.user_assets_dir)
-            .map_err(|e| e.to_string())?;
-        let mesh_arc = Arc::new(loaded.mesh);
-        if let Ok(mut cached) = inner.cached_mesh.lock() {
-            *cached = Arc::clone(&mesh_arc);
-        }
+        let (mesh_arc, rig_map, hand_rig) = load_asset_fast(&inner, &asset_id)?;
         {
             let mut engine_guard = lock_engine_recover(&inner.engine);
             let engine = ensure_engine(&mut engine_guard, &inner)?;
-            engine.set_mesh_shared(mesh_arc).map_err(|e| e.to_string())?;
-            let mut cur = inner
-                .current_asset_id
-                .lock()
-                .map_err(|_| "asset state lock poisoned".to_string())?;
-            *cur = asset_id;
+            engine
+                .set_mesh_shared(Arc::clone(&mesh_arc))
+                .map_err(|e| e.to_string())?;
+            store_loaded_rigs(&inner, &mesh_arc, rig_map, hand_rig, &asset_id);
         }
         Ok(())
     })
@@ -1070,22 +1319,15 @@ async fn load_asset_binary(
         if !is_valid_logical_asset_id(&asset_id) {
             return Err(format!("invalid logical asset_id '{asset_id}'"));
         }
-        let loaded = load_asset_from_manifest(&inner.manifest, &asset_id, &inner.user_assets_dir)
-            .map_err(|e| e.to_string())?;
-        let payload = pack_mesh_binary_frame(&loaded.mesh)?;
-        let mesh_arc = Arc::new(loaded.mesh);
-        if let Ok(mut cached) = inner.cached_mesh.lock() {
-            *cached = Arc::clone(&mesh_arc);
-        }
+        let (mesh_arc, rig_map, hand_rig) = load_asset_fast(&inner, &asset_id)?;
+        let payload = pack_mesh_binary_frame(&mesh_arc)?;
         {
             let mut engine_guard = lock_engine_recover(&inner.engine);
             let engine = ensure_engine(&mut engine_guard, &inner)?;
-            engine.set_mesh_shared(mesh_arc).map_err(|e| e.to_string())?;
-            let mut cur = inner
-                .current_asset_id
-                .lock()
-                .map_err(|_| "asset state lock poisoned".to_string())?;
-            *cur = asset_id;
+            engine
+                .set_mesh_shared(Arc::clone(&mesh_arc))
+                .map_err(|e| e.to_string())?;
+            store_loaded_rigs(&inner, &mesh_arc, rig_map, hand_rig, &asset_id);
         }
         Ok(Response::new(payload))
     })
@@ -1096,11 +1338,23 @@ async fn load_asset_binary(
 #[tauri::command]
 async fn import_mesh_bytes(
     state: tauri::State<'_, AppState>,
-    filename: String,
-    bytes: Vec<u8>,
-    optimize_enabled: Option<bool>,
-    max_tris: Option<usize>,
-) -> Result<Response, String> {
+    request: Request<'_>,
+) -> Result<ImportedMeshSummaryDto, String> {
+    let bytes: Vec<u8> = match request.body() {
+        InvokeBody::Raw(raw) => raw.clone(),
+        InvokeBody::Json(_) => {
+            return Err("expected raw binary upload body for import_mesh_bytes".to_string());
+        }
+    };
+    let filename = header_str(&request, "x-file-name")
+        .map(|s| decode_percent_ascii(&s))
+        .ok_or_else(|| "missing x-file-name header".to_string())?;
+    let optimize_enabled = header_str(&request, "x-optimize-enabled")
+        .map(|s| s != "false" && s != "0")
+        .unwrap_or(true);
+    let max_tris = header_str(&request, "x-max-tris")
+        .and_then(|s| s.parse::<usize>().ok());
+
     let inner = Arc::clone(&state.0);
     tauri::async_runtime::spawn_blocking(move || {
         if bytes.is_empty() || bytes.len() > MAX_IPC_UPLOAD_BYTES {
@@ -1134,7 +1388,7 @@ async fn import_mesh_bytes(
         }
 
         let budget = MeshOptimizationBudget {
-            enabled: optimize_enabled.unwrap_or(true),
+            enabled: optimize_enabled,
             max_tris: max_tris.unwrap_or(45_000).clamp(1_000, 500_000),
             ..Default::default()
         };
@@ -1143,24 +1397,27 @@ async fn import_mesh_bytes(
         if let Ok(mut rep) = inner.last_mesh_report.lock() {
             *rep = loaded.optimization;
         }
-        let payload = pack_mesh_binary_frame(&loaded.mesh)?;
+        let vertex_count = loaded.mesh.vertices.len();
+        let index_count = loaded.mesh.indices.len();
+        let optimization_report = loaded.optimization;
         let mesh_arc = Arc::new(loaded.mesh);
-        if let Ok(mut cached) = inner.cached_mesh.lock() {
-            *cached = Arc::clone(&mesh_arc);
-        }
+        let rig_map = loaded.rig_map;
+        let hand_rig = loaded.hand_rig.map(Arc::new);
+        let loaded_id = mesh_arc.asset_id.clone();
         {
             let mut engine_guard = lock_engine_recover(&inner.engine);
             let engine = ensure_engine(&mut engine_guard, &inner)?;
             engine
                 .set_mesh_shared(Arc::clone(&mesh_arc))
                 .map_err(|e| e.to_string())?;
-            let mut cur = inner
-                .current_asset_id
-                .lock()
-                .map_err(|_| "asset state lock poisoned".to_string())?;
-            *cur = mesh_arc.asset_id.clone();
+            store_loaded_rigs(&inner, &mesh_arc, rig_map, hand_rig, &loaded_id);
         }
-        Ok(Response::new(payload))
+        Ok(ImportedMeshSummaryDto {
+            asset_id: loaded_id,
+            vertex_count,
+            index_count,
+            optimization_report,
+        })
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1292,16 +1549,25 @@ async fn save_settings_json(
 #[tauri::command]
 async fn import_hdri_bytes(
     state: tauri::State<'_, AppState>,
-    filename: String,
-    bytes: Vec<u8>,
+    request: Request<'_>,
 ) -> Result<String, String> {
+    let bytes: Vec<u8> = match request.body() {
+        InvokeBody::Raw(raw) => raw.clone(),
+        InvokeBody::Json(_) => {
+            return Err("expected raw binary upload body for import_hdri_bytes".to_string());
+        }
+    };
+    let filename = header_str(&request, "x-file-name")
+        .map(|s| decode_percent_ascii(&s))
+        .ok_or_else(|| "missing x-file-name header".to_string())?;
+
     let inner = Arc::clone(&state.0);
     tauri::async_runtime::spawn_blocking(move || {
         if bytes.is_empty() || bytes.len() > MAX_IPC_UPLOAD_BYTES {
             return Err("uploaded HDRI must be 1 byte..=64 MiB".to_string());
         }
-        let clean_name = filename.trim();
-        let ext = Path::new(clean_name)
+        let clean_name = filename.trim().to_string();
+        let ext = Path::new(&clean_name)
             .extension()
             .and_then(|e| e.to_str())
             .map(|s| s.to_ascii_lowercase())
@@ -1315,7 +1581,7 @@ async fn import_hdri_bytes(
         engine
             .set_custom_hdri(hdr.width, hdr.height, &hdr.rgba32f)
             .map_err(|e| e.to_string())?;
-        Ok(clean_name.to_string())
+        Ok(clean_name)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1396,6 +1662,154 @@ async fn delete_preset(
 }
 
 #[tauri::command]
+async fn set_hand_pose_param(
+    state_json: String,
+    param: String,
+    value: f32,
+    finger: Option<u8>,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut parsed = HeliodonState::from_json_str(&state_json).map_err(|e| e.to_string())?;
+        let finger_enum = match finger {
+            Some(f) => Some(
+                HandFinger::from_u8(f)
+                    .ok_or_else(|| format!("invalid hand finger index {f}"))?,
+            ),
+            None => None,
+        };
+        parsed
+            .asset
+            .hand_pose
+            .set_param(&param, value, finger_enum)
+            .map_err(|e| e.to_string())?;
+        parsed.to_json_string().map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn apply_hand_preset(state_json: String, preset_id: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut parsed = HeliodonState::from_json_str(&state_json).map_err(|e| e.to_string())?;
+        parsed
+            .asset
+            .hand_pose
+            .apply_preset(&preset_id)
+            .map_err(|e| e.to_string())?;
+        parsed.to_json_string().map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn reset_hand_pose(state_json: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut parsed = HeliodonState::from_json_str(&state_json).map_err(|e| e.to_string())?;
+        parsed.asset.hand_pose.reset_keeping_handedness();
+        parsed.to_json_string().map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ThumbIkDragResponse {
+    state_json: String,
+    tip_screen: [f32; 2],
+    target_screen: [f32; 2],
+    tip_view_depth: f32,
+    snapped_finger: Option<u8>,
+    reach_error: f32,
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn solve_thumb_ik_drag(
+    state: tauri::State<'_, AppState>,
+    state_json: String,
+    cursor_x: f32,
+    cursor_y: f32,
+    view_w: f32,
+    view_h: f32,
+    shift_held: bool,
+    depth_offset: f32,
+    anchor_depth: Option<f32>,
+) -> Result<Option<ThumbIkDragResponse>, String> {
+    let inner = Arc::clone(&state.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut parsed = HeliodonState::from_json_str(&state_json).map_err(|e| e.to_string())?;
+        if let Some((mesh, rig_map, hand_rig)) = sync_mesh_if_needed(&inner, &parsed)? {
+            let mut engine_guard = lock_engine_recover(&inner.engine);
+            let engine = ensure_engine(&mut engine_guard, &inner)?;
+            engine
+                .set_mesh_shared(Arc::clone(&mesh))
+                .map_err(|e| e.to_string())?;
+            store_loaded_rigs(&inner, &mesh, rig_map, hand_rig, &parsed.asset.asset_id);
+        }
+        let skel_opt = inner
+            .cached_hand_rig
+            .lock()
+            .map_err(|_| "hand rig lock poisoned".to_string())?
+            .clone();
+        let Some(skel) = skel_opt else {
+            return Ok(None);
+        };
+        let info = solve_thumb_ik_screen_drag(
+            &skel,
+            &mut parsed,
+            cursor_x,
+            cursor_y,
+            view_w,
+            view_h,
+            shift_held,
+            depth_offset,
+            anchor_depth,
+        );
+        let out_json = parsed.to_json_string().map_err(|e| e.to_string())?;
+        Ok(Some(ThumbIkDragResponse {
+            state_json: out_json,
+            tip_screen: info.tip_screen,
+            target_screen: info.target_screen,
+            tip_view_depth: info.tip_view_depth,
+            snapped_finger: info.snapped_finger,
+            reach_error: info.reach_error,
+        }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn native_hand_projected_bones(
+    state: tauri::State<'_, AppState>,
+    state_json: String,
+    view_w: f32,
+    view_h: f32,
+) -> Result<Vec<ProjectedFingerCapsule>, String> {
+    let inner = Arc::clone(&state.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        let parsed = parse_state_cached(&inner, &state_json)?;
+        if let Some((mesh, rig_map, hand_rig)) = sync_mesh_if_needed(&inner, &parsed)? {
+            let mut engine_guard = lock_engine_recover(&inner.engine);
+            let engine = ensure_engine(&mut engine_guard, &inner)?;
+            engine
+                .set_mesh_shared(Arc::clone(&mesh))
+                .map_err(|e| e.to_string())?;
+            store_loaded_rigs(&inner, &mesh, rig_map, hand_rig, &parsed.asset.asset_id);
+        }
+        let Some(eval) = evaluate_hand_cached(&inner, &parsed) else {
+            return Ok(Vec::new());
+        };
+        Ok(project_hand_finger_capsules(&eval, &parsed, view_w, view_h))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 async fn poll_session_sync(state: tauri::State<'_, AppState>) -> Result<Option<String>, String> {
     let inner = Arc::clone(&state.0);
     tauri::async_runtime::spawn_blocking(move || {
@@ -1459,6 +1873,7 @@ pub fn run() {
             native_gizmo_pointer_enter,
             native_gizmo_pointer_leave,
             native_gizmo_projected_points,
+            native_viewport_overlays,
             native_gizmo_scroll_intensity,
             native_gizmo_place_highlight,
             native_gizmo_tick_fade,
@@ -1477,6 +1892,11 @@ pub fn run() {
             delete_preset,
             poll_session_sync,
             write_session_sync,
+            set_hand_pose_param,
+            apply_hand_preset,
+            reset_hand_pose,
+            native_hand_projected_bones,
+            solve_thumb_ik_drag,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Heliodon Studio");

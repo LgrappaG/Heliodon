@@ -580,8 +580,9 @@ class AtelierValueHud(QFrame):
     def _apply_mode_visibility(self) -> None:
         is_simple = self._mode == "simple"
         self._mode_btns["off"].setText("Color" if is_simple else "Off")
-        for vm in ("rec709", "notan_2t", "notan_5t", "silhouette"):
+        for vm in ("rec709", "notan_5t", "silhouette"):
             self._mode_btns[vm].setVisible(not is_simple)
+        self._mode_btns["notan_2t"].setVisible(True)
         for w in (self._simple_div1, self._simple_squint, self._simple_div2, self._simple_n5):
             w.setVisible(is_simple)
         self._adv_divider.setVisible(not is_simple)

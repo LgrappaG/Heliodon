@@ -311,7 +311,10 @@ class KritaUiPrefs:
     active_tab: str = "lighting"
     value_hud_visible: bool = True
     invert_orbit_x: bool = False
+    live_sync_enabled: bool = False
     ref_opacity_pct: int = 100
+    overlay_opacity_pct: int = 100
+    overlay_click_through: bool = False
     overlay_w: int = 340
     overlay_h: int = 380
     overlay_x: int | None = None
@@ -349,6 +352,10 @@ class KritaUiPrefs:
             ov_y = int(ov_y_raw) if ov_y_raw is not None else None
         except (TypeError, ValueError):
             ov_x, ov_y = None, None
+        try:
+            ov_op = max(25, min(100, int(raw.get("overlay_opacity_pct", 100))))
+        except (TypeError, ValueError):
+            ov_op = 100
         return cls(
             mode=mode if mode in ("simple", "advanced") else "simple",
             theme=theme if theme in ("dark_studio", "editorial_light") else "dark_studio",
@@ -356,7 +363,10 @@ class KritaUiPrefs:
             active_tab=active_tab if active_tab in ("lighting", "assets", "material", "rig", "presets") else "lighting",
             value_hud_visible=bool(raw.get("value_hud_visible", True)),
             invert_orbit_x=bool(raw.get("invert_orbit_x", False)),
+            live_sync_enabled=bool(raw.get("live_sync_enabled", False)),
             ref_opacity_pct=ref_op,
+            overlay_opacity_pct=ov_op,
+            overlay_click_through=bool(raw.get("overlay_click_through", False)),
             overlay_w=ov_w,
             overlay_h=ov_h,
             overlay_x=ov_x,
@@ -375,7 +385,10 @@ class KritaUiPrefs:
             "active_tab": self.active_tab,
             "value_hud_visible": self.value_hud_visible,
             "invert_orbit_x": bool(self.invert_orbit_x),
+            "live_sync_enabled": bool(self.live_sync_enabled),
             "ref_opacity_pct": max(10, min(100, int(self.ref_opacity_pct))),
+            "overlay_opacity_pct": max(25, min(100, int(self.overlay_opacity_pct))),
+            "overlay_click_through": bool(self.overlay_click_through),
             "overlay_w": max(220, min(760, int(self.overlay_w))),
             "overlay_h": max(240, min(840, int(self.overlay_h))),
             "overlay_x": self.overlay_x,
@@ -410,11 +423,17 @@ def import_presets_bundle_json(src_path: Path, presets_dir: Path) -> int:
 
     presets_dir.mkdir(parents=True, exist_ok=True)
     imported = 0
+    seen_ids: set[str] = set()
     for item in items:
         if not isinstance(item, dict) or "lighting" not in item or "material" not in item:
             continue
-        pid = str(item.get("id") or uuid.uuid4())
-        safe_id = re.sub(r"[^A-Za-z0-9_-]", "_", pid)[:64] or str(uuid.uuid4())
+        raw_id = item.get("id")
+        cand = re.sub(r"[^A-Za-z0-9_-]", "_", str(raw_id))[:64] if raw_id else ""
+        if not cand or cand in seen_ids or (presets_dir / f"{cand}.json").exists():
+            safe_id = str(uuid.uuid4())
+        else:
+            safe_id = cand
+        seen_ids.add(safe_id)
         entry = {
             "schema_version": 1,
             "id": safe_id,

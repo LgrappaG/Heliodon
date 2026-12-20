@@ -47,6 +47,7 @@ const POST_OVERLAY_TERMINATOR: u32             = 1u;
 const POST_OVERLAY_CALIBRATED_GRAY_FRAME: u32  = 2u;
 const POST_OVERLAY_CALIBRATED_GRAY_BG: u32     = 4u;
 const POST_OVERLAY_FLIP_H: u32                 = 8u;
+const POST_OVERLAY_GIZMOS_ACTIVE: u32        = 16u;
 
 // Gizmo state flags (GizmoLightGpu.kind_state.y)
 const GIZMO_STATE_SELECTED: u32   = 1u;
@@ -59,6 +60,9 @@ const GIZMO_STATE_SHOW_GAUGE: u32 = 32u;
 // Rig tier (SkinningUniforms.skin_meta.y)
 const RIG_TIER_STATIC_TURNTABLE: u32 = 0u;
 const RIG_TIER_SKINNED_64: u32       = 1u;
+
+// Skinning flags (SkinningUniforms.skin_meta.z)
+const SKIN_FLAG_MIRROR_X: u32 = 1u;
 
 // Total size: 256 bytes (16 * 16)
 struct CameraUniforms {
@@ -110,10 +114,16 @@ struct PostProcessUniforms {
     resolution_info: vec4<f32>,         // offset 64 (16B): x=w_px, y=h_px, z=1/w_px, w=1/h_px
 };
 
-// Total size: 4112 bytes (64*64 + 16)
+// Total size: 32 bytes (2 * 16)
+struct DualQuat {
+    real: vec4<f32>, // offset 0  (16B): unit rotation quaternion (x, y, z, w)
+    dual: vec4<f32>, // offset 16 (16B): 0.5 * quat_mul(vec4(tx, ty, tz, 0.0), real)
+};
+
+// Total size: 2064 bytes (64*32 + 16)
 struct SkinningUniforms {
-    joint_matrices: array<mat4x4<f32>, 64>, // offset 0    (4096B)
-    skin_meta: vec4<u32>,                   // offset 4096 (16B): x=joint_count, y=rig_tier, z=reserved0, w=reserved1
+    joint_dual_quats: array<DualQuat, 64>, // offset 0    (2048B)
+    skin_meta: vec4<u32>,                  // offset 2048 (16B): x=joint_count, y=rig_tier, z=flags(SKIN_FLAG_*), w=reserved1
 };
 
 // Total size: 64 bytes (4 * 16)
@@ -144,20 +154,82 @@ struct VertexInput {
     @location(5) joint_weights: vec4<f32>,
 };
 
-fn compute_skin_matrix(indices: vec4<u32>, weights: vec4<f32>) -> mat4x4<f32> {
+struct SkinnedVertex {
+    pos: vec3<f32>,
+    normal: vec3<f32>,
+    tangent: vec4<f32>,
+};
+
+fn skin_dual_quat(
+    pos: vec3<f32>,
+    normal: vec3<f32>,
+    tangent: vec4<f32>,
+    joints: vec4<u32>,
+    weights: vec4<f32>,
+) -> SkinnedVertex {
+    var qr: vec4<f32>;
+    var qd: vec4<f32>;
+
     if (skinning.skin_meta.y == RIG_TIER_SKINNED_64) {
-        let m0 = skinning.joint_matrices[min(indices.x, 63u)] * weights.x;
-        let m1 = skinning.joint_matrices[min(indices.y, 63u)] * weights.y;
-        let m2 = skinning.joint_matrices[min(indices.z, 63u)] * weights.z;
-        let m3 = skinning.joint_matrices[min(indices.w, 63u)] * weights.w;
-        return m0 + m1 + m2 + m3;
+        let dq0 = skinning.joint_dual_quats[min(joints.x, 63u)];
+        let dq1 = skinning.joint_dual_quats[min(joints.y, 63u)];
+        let dq2 = skinning.joint_dual_quats[min(joints.z, 63u)];
+        let dq3 = skinning.joint_dual_quats[min(joints.w, 63u)];
+
+        // Mandatory antipodal hemisphere check: pick first active influence as reference.
+        var ref_real = dq0.real;
+        if (weights.x > 0.0) {
+            ref_real = dq0.real;
+        } else if (weights.y > 0.0) {
+            ref_real = dq1.real;
+        } else if (weights.z > 0.0) {
+            ref_real = dq2.real;
+        } else if (weights.w > 0.0) {
+            ref_real = dq3.real;
+        }
+
+        let s0 = select(1.0, -1.0, dot(ref_real, dq0.real) < 0.0);
+        let s1 = select(1.0, -1.0, dot(ref_real, dq1.real) < 0.0);
+        let s2 = select(1.0, -1.0, dot(ref_real, dq2.real) < 0.0);
+        let s3 = select(1.0, -1.0, dot(ref_real, dq3.real) < 0.0);
+
+        let b_real = dq0.real * (weights.x * s0)
+                   + dq1.real * (weights.y * s1)
+                   + dq2.real * (weights.z * s2)
+                   + dq3.real * (weights.w * s3);
+        let b_dual = dq0.dual * (weights.x * s0)
+                   + dq1.dual * (weights.y * s1)
+                   + dq2.dual * (weights.z * s2)
+                   + dq3.dual * (weights.w * s3);
+
+        let len_r = length(b_real);
+        let valid = len_r > 1e-6;
+        let inv_len = 1.0 / max(len_r, 1e-6);
+        qr = select(vec4<f32>(0.0, 0.0, 0.0, 1.0), b_real * inv_len, valid);
+        qd = select(vec4<f32>(0.0, 0.0, 0.0, 0.0), b_dual * inv_len, valid);
+    } else {
+        let dq0 = skinning.joint_dual_quats[0];
+        let len_r = length(dq0.real);
+        let valid = len_r > 1e-6;
+        let inv_len = 1.0 / max(len_r, 1e-6);
+        qr = select(vec4<f32>(0.0, 0.0, 0.0, 1.0), dq0.real * inv_len, valid);
+        qd = select(vec4<f32>(0.0, 0.0, 0.0, 0.0), dq0.dual * inv_len, valid);
     }
-    return skinning.joint_matrices[0];
+
+    let v_rot = pos + 2.0 * cross(qr.xyz, cross(qr.xyz, pos) + qr.w * pos);
+    let t_vec = 2.0 * (qr.w * qd.xyz - qd.w * qr.xyz + cross(qr.xyz, qd.xyz));
+    var skinned_pos = v_rot + t_vec;
+
+    // Post-skinning X reflection for mirror_left (never baked into rigid DualQuats).
+    if ((skinning.skin_meta.z & SKIN_FLAG_MIRROR_X) != 0u) {
+        skinned_pos = vec3<f32>(-skinned_pos.x, skinned_pos.y, skinned_pos.z);
+    }
+
+    return SkinnedVertex(skinned_pos, normal, tangent);
 }
 
 @vertex
 fn vs_shadow(in: VertexInput) -> @builtin(position) vec4<f32> {
-    let model_mat = compute_skin_matrix(in.joint_indices, in.joint_weights);
-    let world_pos = (model_mat * vec4<f32>(in.position, 1.0)).xyz;
-    return light_rig.key_light_view_proj * vec4<f32>(world_pos, 1.0);
+    let skinned = skin_dual_quat(in.position, in.normal, in.tangent, in.joint_indices, in.joint_weights);
+    return light_rig.key_light_view_proj * vec4<f32>(skinned.pos, 1.0);
 }

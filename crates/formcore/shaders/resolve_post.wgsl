@@ -47,6 +47,7 @@ const POST_OVERLAY_TERMINATOR: u32             = 1u;
 const POST_OVERLAY_CALIBRATED_GRAY_FRAME: u32  = 2u;
 const POST_OVERLAY_CALIBRATED_GRAY_BG: u32     = 4u;
 const POST_OVERLAY_FLIP_H: u32                 = 8u;
+const POST_OVERLAY_GIZMOS_ACTIVE: u32        = 16u;
 
 // Gizmo state flags (GizmoLightGpu.kind_state.y)
 const GIZMO_STATE_SELECTED: u32   = 1u;
@@ -59,6 +60,9 @@ const GIZMO_STATE_SHOW_GAUGE: u32 = 32u;
 // Rig tier (SkinningUniforms.skin_meta.y)
 const RIG_TIER_STATIC_TURNTABLE: u32 = 0u;
 const RIG_TIER_SKINNED_64: u32       = 1u;
+
+// Skinning flags (SkinningUniforms.skin_meta.z)
+const SKIN_FLAG_MIRROR_X: u32 = 1u;
 
 // Total size: 256 bytes (16 * 16)
 struct CameraUniforms {
@@ -110,10 +114,16 @@ struct PostProcessUniforms {
     resolution_info: vec4<f32>,         // offset 64 (16B): x=w_px, y=h_px, z=1/w_px, w=1/h_px
 };
 
-// Total size: 4112 bytes (64*64 + 16)
+// Total size: 32 bytes (2 * 16)
+struct DualQuat {
+    real: vec4<f32>, // offset 0  (16B): unit rotation quaternion (x, y, z, w)
+    dual: vec4<f32>, // offset 16 (16B): 0.5 * quat_mul(vec4(tx, ty, tz, 0.0), real)
+};
+
+// Total size: 2064 bytes (64*32 + 16)
 struct SkinningUniforms {
-    joint_matrices: array<mat4x4<f32>, 64>, // offset 0    (4096B)
-    skin_meta: vec4<u32>,                   // offset 4096 (16B): x=joint_count, y=rig_tier, z=reserved0, w=reserved1
+    joint_dual_quats: array<DualQuat, 64>, // offset 0    (2048B)
+    skin_meta: vec4<u32>,                  // offset 2048 (16B): x=joint_count, y=rig_tier, z=flags(SKIN_FLAG_*), w=reserved1
 };
 
 // Total size: 64 bytes (4 * 16)
@@ -240,6 +250,22 @@ fn linear_srgb_to_oklab_l(rgb: vec3<f32>) -> f32 {
     return clamp(0.21045426 * l_ + 0.7936178 * m_ - 0.004072047 * s_, 0.0, 1.0);
 }
 
+const VOGEL_SQUINT_13: array<vec3<f32>, 13> = array<vec3<f32>, 13>(
+    vec3<f32>(0.1961161, 0.0000000, 0.9188656),
+    vec3<f32>(-0.2504717, 0.2294527, 0.7758111),
+    vec3<f32>(0.0383387, -0.4368499, 0.6550282),
+    vec3<f32>(0.3157035, 0.4117792, 0.5530495),
+    vec3<f32>(-0.5793546, -0.1024796, 0.4669475),
+    vec3<f32>(0.5488152, -0.3491114, 0.3942503),
+    vec3<f32>(-0.1835678, 0.6828637, 0.3328711),
+    vec3<f32>(-0.3500842, -0.6740654, 0.2810477),
+    vec3<f32>(0.7595423, 0.2773834, 0.2372925),
+    vec3<f32>(-0.7901771, 0.3261739, 0.2003494),
+    vec3<f32>(0.3809174, -0.8139989, 0.1691578),
+    vec3<f32>(0.2814887, 0.8974294, 0.1428223),
+    vec3<f32>(-0.8484096, -0.4916703, 0.1205869),
+);
+
 @fragment
 fn fs_resolve(in: FsOut) -> @location(0) vec4<f32> {
     let overlay_flags = post.modes_packed.z;
@@ -247,10 +273,16 @@ fn fs_resolve(in: FsOut) -> @location(0) vec4<f32> {
     let sample_uv = select(in.uv, vec2<f32>(1.0 - in.uv.x, in.uv.y), flip_h);
 
     let base_hdr = textureSampleLevel(hdr_tex, linear_sampler, sample_uv, 0.0);
-    let term_mask = textureSampleLevel(terminator_tex, linear_sampler, sample_uv, 0.0).r;
-    let gizmo_sample = textureSampleLevel(gizmo_tex, linear_sampler, sample_uv, 0.0);
+    var term_mask = 0.0;
+    if ((overlay_flags & POST_OVERLAY_TERMINATOR) != 0u) {
+        term_mask = textureSampleLevel(terminator_tex, linear_sampler, sample_uv, 0.0).r;
+    }
+    var gizmo_sample = vec4<f32>(0.0);
+    if ((overlay_flags & POST_OVERLAY_GIZMOS_ACTIVE) != 0u) {
+        gizmo_sample = textureSampleLevel(gizmo_tex, linear_sampler, sample_uv, 0.0);
+    }
 
-    // Single-pass 21-tap IGN-rotated Gaussian-weighted optical Squint blur (premultiplied HDR).
+    // Single-pass 13-tap IGN-rotated Gaussian-weighted optical Squint blur (premultiplied HDR).
     let squint_amt = clamp(post.value_notan_params.w, 0.0, 1.0);
     var alpha = clamp(base_hdr.a, 0.0, 1.0);
     var mesh_hdr = select(vec3<f32>(0.0), base_hdr.rgb / max(alpha, 1e-4), alpha > 0.001);
@@ -260,38 +292,40 @@ fn fs_resolve(in: FsOut) -> @location(0) vec4<f32> {
         let uv_scale = px_radius * post.resolution_info.zw;
         let ign = fract(52.9829189 * fract(dot(in.clip_pos.xy, vec2<f32>(0.06711056, 0.00583715))));
         let rot = ign * 6.2831853;
+        let cr = cos(rot);
+        let sr = sin(rot);
         var acc_rgb = vec3<f32>(0.0);
         var acc_a = 0.0;
         var acc_w = 0.0;
-        for (var k: u32 = 0u; k < 21u; k = k + 1u) {
-            let fk = f32(k);
-            let r = sqrt((fk + 0.5) / 21.0);
-            let angle = fk * 2.3999632 + rot;
-            let w = exp(-2.2 * r * r);
-            let offset = vec2<f32>(cos(angle), sin(angle)) * (r * uv_scale);
-            let tap_uv = clamp(sample_uv + offset, vec2<f32>(0.001), vec2<f32>(0.999));
+        for (var k: u32 = 0u; k < 13u; k = k + 1u) {
+            let v = VOGEL_SQUINT_13[k];
+            let rot_dir = vec2<f32>(v.x * cr - v.y * sr, v.x * sr + v.y * cr);
+            let tap_uv = clamp(sample_uv + rot_dir * uv_scale, vec2<f32>(0.001), vec2<f32>(0.999));
             let tap = textureSampleLevel(hdr_tex, linear_sampler, tap_uv, 0.0);
             let tap_a = clamp(tap.a, 0.0, 1.0);
-            acc_rgb = acc_rgb + tap.rgb * w;
-            acc_a = acc_a + tap_a * w;
-            acc_w = acc_w + w;
+            acc_rgb = acc_rgb + tap.rgb * v.z;
+            acc_a = acc_a + tap_a * v.z;
+            acc_w = acc_w + v.z;
         }
         alpha = clamp(acc_a / max(acc_w, 1e-4), 0.0, 1.0);
         mesh_hdr = acc_rgb / max(acc_a, 1e-4);
+        // Gentle squint contrast push on mesh values to merge mid-tones.
+        if (alpha > 0.001) {
+            mesh_hdr = max(pow(max(mesh_hdr, vec3<f32>(1e-5)), vec3<f32>(post.terminator_color_squint.w)), vec3<f32>(0.0));
+        }
     }
 
     let is_transparent_export = post.backdrop_color_alpha.w > 0.5;
-    if (is_transparent_export && alpha < 0.01 && gizmo_sample.a <= 0.001) {
-        return vec4<f32>(0.0, 0.0, 0.0, 0.0);
-    }
 
-    if (squint_amt > 0.001) {
-        // Gentle squint contrast push on mesh values to merge mid-tones.
-        mesh_hdr = max(pow(max(mesh_hdr, vec3<f32>(1e-5)), vec3<f32>(post.terminator_color_squint.w)), vec3<f32>(0.0));
+    // Tonemap ONLY foreground pixels and ONLY the active tonemapper (uniform control flow).
+    var mesh_tonemapped = vec3<f32>(0.0);
+    if (alpha > 0.001) {
+        if (post.modes_packed.x == TONEMAP_AGX) {
+            mesh_tonemapped = tonemap_agx(mesh_hdr);
+        } else {
+            mesh_tonemapped = tonemap_neutral(mesh_hdr);
+        }
     }
-
-    // Tonemap ONLY un-premultiplied mesh HDR radiance so MSAA edges & backdrops (#1D1F24 / #808080) have zero fringe.
-    let mesh_tonemapped = select(tonemap_neutral(mesh_hdr), tonemap_agx(mesh_hdr), post.modes_packed.x == TONEMAP_AGX);
     var col = select(
         mix(post.backdrop_color_alpha.xyz, mesh_tonemapped, alpha),
         mesh_tonemapped,
@@ -300,10 +334,6 @@ fn fs_resolve(in: FsOut) -> @location(0) vec4<f32> {
 
     // Value / Notan Suite (uniform-control-flow derivatives for smooth anti-aliased Notan bands).
     let value_mode = post.modes_packed.y;
-    let bias = post.value_notan_params.x;
-    let l_star = clamp(linear_srgb_to_oklab_l(mesh_tonemapped) + bias, 0.0, 1.0);
-    let aa_notan = clamp(fwidth(l_star) * 0.75, 0.002, 0.025);
-
     if (value_mode == VALUE_MODE_REC709) {
         let y = dot(col, vec3<f32>(0.2126, 0.7152, 0.0722));
         col = vec3<f32>(y);
@@ -311,6 +341,9 @@ fn fs_resolve(in: FsOut) -> @location(0) vec4<f32> {
         let l_comp = linear_srgb_to_oklab_l(col);
         col = vec3<f32>(srgb_to_linear_scalar(l_comp));
     } else if (value_mode == VALUE_MODE_NOTAN_2T || value_mode == VALUE_MODE_NOTAN_3T || value_mode == VALUE_MODE_NOTAN_5T) {
+        let bias = post.value_notan_params.x;
+        let l_star = clamp(linear_srgb_to_oklab_l(mesh_tonemapped) + bias, 0.0, 1.0);
+        let aa_notan = clamp(fwidth(l_star) * 0.75, 0.002, 0.025);
         var q_srgb = l_star;
         if (value_mode == VALUE_MODE_NOTAN_2T) {
             let t1 = smoothstep(0.50 - aa_notan, 0.50 + aa_notan, l_star);
@@ -329,7 +362,7 @@ fn fs_resolve(in: FsOut) -> @location(0) vec4<f32> {
         let notan_lin = vec3<f32>(srgb_to_linear_scalar(q_srgb));
         col = select(mix(post.backdrop_color_alpha.xyz, notan_lin, alpha), notan_lin, is_transparent_export);
     } else if (value_mode == VALUE_MODE_SILHOUETTE) {
-        let is_cal_gray = (post.modes_packed.z & POST_OVERLAY_CALIBRATED_GRAY_BG) != 0u;
+        let is_cal_gray = (overlay_flags & POST_OVERLAY_CALIBRATED_GRAY_BG) != 0u;
         let sil_lin = select(srgb_to_linear_scalar(0.90), srgb_to_linear_scalar(0.09), is_cal_gray);
         col = select(mix(post.backdrop_color_alpha.xyz, vec3<f32>(sil_lin), alpha), vec3<f32>(sil_lin), is_transparent_export);
     }
@@ -342,6 +375,9 @@ fn fs_resolve(in: FsOut) -> @location(0) vec4<f32> {
 
     // Composite Diegetic 3D Light Gizmo overlay ON TOP (snapshots pass gizmos=None so PNG exports stay clean).
     var out_alpha = select(1.0, alpha, is_transparent_export);
+    if (is_transparent_export && alpha < 0.01 && gizmo_sample.a <= 0.001) {
+        return vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    }
     if (gizmo_sample.a > 0.001) {
         let g_a = clamp(gizmo_sample.a, 0.0, 1.0);
         if (is_transparent_export) {

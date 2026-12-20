@@ -47,6 +47,7 @@ const POST_OVERLAY_TERMINATOR: u32             = 1u;
 const POST_OVERLAY_CALIBRATED_GRAY_FRAME: u32  = 2u;
 const POST_OVERLAY_CALIBRATED_GRAY_BG: u32     = 4u;
 const POST_OVERLAY_FLIP_H: u32                 = 8u;
+const POST_OVERLAY_GIZMOS_ACTIVE: u32        = 16u;
 
 // Gizmo state flags (GizmoLightGpu.kind_state.y)
 const GIZMO_STATE_SELECTED: u32   = 1u;
@@ -59,6 +60,9 @@ const GIZMO_STATE_SHOW_GAUGE: u32 = 32u;
 // Rig tier (SkinningUniforms.skin_meta.y)
 const RIG_TIER_STATIC_TURNTABLE: u32 = 0u;
 const RIG_TIER_SKINNED_64: u32       = 1u;
+
+// Skinning flags (SkinningUniforms.skin_meta.z)
+const SKIN_FLAG_MIRROR_X: u32 = 1u;
 
 // Total size: 256 bytes (16 * 16)
 struct CameraUniforms {
@@ -110,10 +114,16 @@ struct PostProcessUniforms {
     resolution_info: vec4<f32>,         // offset 64 (16B): x=w_px, y=h_px, z=1/w_px, w=1/h_px
 };
 
-// Total size: 4112 bytes (64*64 + 16)
+// Total size: 32 bytes (2 * 16)
+struct DualQuat {
+    real: vec4<f32>, // offset 0  (16B): unit rotation quaternion (x, y, z, w)
+    dual: vec4<f32>, // offset 16 (16B): 0.5 * quat_mul(vec4(tx, ty, tz, 0.0), real)
+};
+
+// Total size: 2064 bytes (64*32 + 16)
 struct SkinningUniforms {
-    joint_matrices: array<mat4x4<f32>, 64>, // offset 0    (4096B)
-    skin_meta: vec4<u32>,                   // offset 4096 (16B): x=joint_count, y=rig_tier, z=reserved0, w=reserved1
+    joint_dual_quats: array<DualQuat, 64>, // offset 0    (2048B)
+    skin_meta: vec4<u32>,                  // offset 2048 (16B): x=joint_count, y=rig_tier, z=flags(SKIN_FLAG_*), w=reserved1
 };
 
 // Total size: 64 bytes (4 * 16)

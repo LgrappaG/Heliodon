@@ -366,10 +366,10 @@ def test_value_hud_toggle_paste_opacity_and_canvas_overlay_mode() -> None:
             app.processEvents()
             assert docker._value_hud.isVisible()
 
-            # 2. PasteRefStrip toggles open and apply_png_opacity preserves transparent bg while scaling opaque pixels
+            # 2. 1-click Paste Ref button + PasteRefStrip options toggle + apply_png_opacity
             assert docker._sheet._btn_overlay.x() < docker._sheet._mode_seg.x()
             assert not docker._paste_ref_strip.isVisible()
-            docker._sheet._btn_paste.click()
+            docker._sheet._btn_paste_opts.click()
             app.processEvents()
             assert docker._paste_ref_strip.isVisible()
             assert docker._paste_ref_strip.height() == 36
@@ -503,6 +503,96 @@ def test_orbit_parity_and_invert_mouse_orbit_pref() -> None:
             docker._viewport._flush_drag()
             yaw4 = docker._bridge.export_state()["camera"]["yaw_deg"]
             assert yaw4 > yaw3
+        finally:
+            if docker is not None:
+                docker.close()
+                docker._shutdown_bridge()
+            if prev_appdata is None:
+                os.environ.pop("APPDATA", None)
+            else:
+                os.environ["APPDATA"] = prev_appdata
+
+
+def test_wave3_krita_ergonomics_and_fast_paths() -> None:
+    app = _app()
+    from krita_heliodon.qt_compat import KEY_ESCAPE, LEFT_BUTTON, MOD_ALT, QPointF
+    from krita_heliodon.state_sync import import_presets_bundle_json
+
+    try:
+        from PyQt6.QtTest import QTest  # type: ignore[import-not-found]
+    except ImportError:
+        from PyQt5.QtTest import QTest  # type: ignore[import-not-found]
+
+    # 1. Relative ScrubSlider: click at far left does NOT jump value; Alt+Click resets
+    sl = ScrubSlider("Key", 0.0, 100.0, 1.0, 60.0, default_value=25.0)
+    sl.resize(200, 28)
+    sl.show()
+    app.processEvents()
+    QTest.mousePress(sl, LEFT_BUTTON, pos=sl.rect().topLeft())
+    assert sl.value() == 60.0  # relative scrub: no click-jump!
+    QTest.mouseRelease(sl, LEFT_BUTTON, pos=sl.rect().topLeft())
+    QTest.mousePress(sl, LEFT_BUTTON, modifier=MOD_ALT, pos=sl.rect().center())
+    assert sl.value() == 25.0
+
+    # 2. Bundle import assigns unique UUIDv4 when preset ID already exists
+    with tempfile.TemporaryDirectory(prefix="heliodon_bundle_uuid_") as tmp_dir:
+        presets_dir = Path(tmp_dir) / "presets"
+        bundle = Path(tmp_dir) / "bundle.json"
+        import json
+
+        bundle.write_text(
+            json.dumps(
+                [
+                    {
+                        "id": "same_id_1",
+                        "name": "Study A",
+                        "lighting": {"exposure_ev": 0.0, "lights": []},
+                        "material": {"preset": "matte_clay"},
+                    }
+                ]
+            ),
+            encoding="utf-8",
+        )
+        n1 = import_presets_bundle_json(bundle, presets_dir)
+        n2 = import_presets_bundle_json(bundle, presets_dir)
+        assert n1 == 1 and n2 == 1
+        assert len(list(presets_dir.glob("*.json"))) == 2
+
+    # 3. 2T HUD parity in Simple mode, Overlay 2.0 opacity & click-through, scalar fast path
+    prev_appdata = os.environ.get("APPDATA")
+    with tempfile.TemporaryDirectory(prefix="heliodon_wave3_") as tmp_dir:
+        os.environ["APPDATA"] = tmp_dir
+        docker: HeliodonDocker | None = None
+        try:
+            docker = HeliodonDocker()
+            docker.resize(320, 680)
+            docker.show()
+            app.processEvents()
+
+            assert docker._mode == "simple"
+            assert docker._value_hud._mode_btns["notan_2t"].isVisibleTo(docker._value_hud)
+            assert docker._value_hud.width() <= 310
+
+            docker._toggle_canvas_overlay()
+            app.processEvents()
+            ov = docker._canvas_overlay
+            assert ov is not None
+            ov.set_overlay_opacity_pct(65, emit=True)
+            docker._prefs_save_timer.stop()
+            docker._save_prefs()
+            assert round(ov.windowOpacity(), 2) == 0.65
+            assert KritaUiPrefs.load(docker._data_dir).overlay_opacity_pct == 65
+
+            ov._btn_click_through.click()
+            app.processEvents()
+            assert ov._click_through is True
+            assert docker._prefs.overlay_click_through is True
+            docker._btn_toggle_click_through.click()
+            app.processEvents()
+            assert ov._click_through is False
+            ov._btn_exit.click()
+            app.processEvents()
+            del QPointF, KEY_ESCAPE
         finally:
             if docker is not None:
                 docker.close()

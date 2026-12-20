@@ -46,6 +46,7 @@ pub const POST_OVERLAY_TERMINATOR: u32 = 1 << 0;
 pub const POST_OVERLAY_CALIBRATED_GRAY_FRAME: u32 = 1 << 1;
 pub const POST_OVERLAY_CALIBRATED_GRAY_BG: u32 = 1 << 2;
 pub const POST_OVERLAY_FLIP_H: u32 = 1 << 3;
+pub const POST_OVERLAY_GIZMOS_ACTIVE: u32 = 1 << 4;
 
 pub const GIZMO_STATE_SELECTED: u32 = 1 << 0;
 pub const GIZMO_STATE_HOVERED: u32 = 1 << 1;
@@ -56,6 +57,64 @@ pub const GIZMO_STATE_SHOW_GAUGE: u32 = 1 << 5;
 
 pub const RIG_TIER_STATIC_TURNTABLE: u32 = 0;
 pub const RIG_TIER_SKINNED_64: u32 = 1;
+
+pub const SKIN_FLAG_MIRROR_X: u32 = 1 << 0;
+
+/// 32-byte rigid dual quaternion for volume-preserving GPU skinning.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "bytemuck", derive(bytemuck::Pod, bytemuck::Zeroable))]
+pub struct DualQuat {
+    pub real: [f32; 4], // unit rotation quaternion (x, y, z, w)
+    pub dual: [f32; 4], // 0.5 * quat_mul([tx, ty, tz, 0.0], real)
+}
+
+pub const IDENTITY_DUAL_QUAT: DualQuat = DualQuat {
+    real: [0.0, 0.0, 0.0, 1.0],
+    dual: [0.0, 0.0, 0.0, 0.0],
+};
+
+impl Default for DualQuat {
+    fn default() -> Self {
+        IDENTITY_DUAL_QUAT
+    }
+}
+
+impl DualQuat {
+    /// Builds a unit rigid dual quaternion from rotation quaternion `(x, y, z, w)` and translation `[tx, ty, tz]`.
+    pub fn from_rotation_translation(rotation: [f32; 4], translation: [f32; 3]) -> Self {
+        if rotation.iter().any(|v| !v.is_finite()) || translation.iter().any(|v| !v.is_finite()) {
+            return IDENTITY_DUAL_QUAT;
+        }
+        let len_sq = rotation[0] * rotation[0]
+            + rotation[1] * rotation[1]
+            + rotation[2] * rotation[2]
+            + rotation[3] * rotation[3];
+        if !len_sq.is_finite() || len_sq <= 1e-12 {
+            return IDENTITY_DUAL_QUAT;
+        }
+        let inv_len = 1.0 / len_sq.sqrt();
+        let rx = rotation[0] * inv_len;
+        let ry = rotation[1] * inv_len;
+        let rz = rotation[2] * inv_len;
+        let rw = rotation[3] * inv_len;
+
+        let [tx, ty, tz] = translation;
+        let dx = 0.5 * (tx * rw + ty * rz - tz * ry);
+        let dy = 0.5 * (-tx * rz + ty * rw + tz * rx);
+        let dz = 0.5 * (tx * ry - ty * rx + tz * rw);
+        let dw = 0.5 * (-tx * rx - ty * ry - tz * rz);
+
+        let dual = [dx, dy, dz, dw];
+        if dual.iter().any(|v| !v.is_finite()) {
+            return IDENTITY_DUAL_QUAT;
+        }
+        Self {
+            real: [rx, ry, rz, rw],
+            dual,
+        }
+    }
+}
 
 pub const IDENTITY_MAT4: [[f32; 4]; 4] = [
     [1.0, 0.0, 0.0, 0.0],
@@ -129,12 +188,12 @@ pub struct PostProcessUniforms {
     pub resolution_info: [f32; 4],
 }
 
-/// Mirror of WGSL `SkinningUniforms` (4112 bytes).
+/// Mirror of WGSL `SkinningUniforms` (2064 bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "bytemuck", derive(bytemuck::Pod, bytemuck::Zeroable))]
 pub struct SkinningUniforms {
-    pub joint_matrices: [[[f32; 4]; 4]; MAX_JOINTS],
+    pub joint_dual_quats: [DualQuat; MAX_JOINTS],
     pub skin_meta: [u32; 4],
 }
 
@@ -192,7 +251,7 @@ impl Default for GizmoUniforms {
 impl Default for SkinningUniforms {
     fn default() -> Self {
         Self {
-            joint_matrices: [IDENTITY_MAT4; MAX_JOINTS],
+            joint_dual_quats: [IDENTITY_DUAL_QUAT; MAX_JOINTS],
             skin_meta: [0, RIG_TIER_STATIC_TURNTABLE, 0, 0],
         }
     }
@@ -250,11 +309,16 @@ const _: () = {
     assert!(offset_of!(PostProcessUniforms, modes_packed) == 48);
     assert!(offset_of!(PostProcessUniforms, resolution_info) == 64);
 
-    assert!(size_of::<SkinningUniforms>() == 4112);
+    assert!(size_of::<DualQuat>() == 32);
+    assert!(size_of::<DualQuat>() % 16 == 0);
+    assert!(offset_of!(DualQuat, real) == 0);
+    assert!(offset_of!(DualQuat, dual) == 16);
+
+    assert!(size_of::<SkinningUniforms>() == 2064);
     assert!(size_of::<SkinningUniforms>() % 16 == 0);
     assert!(size_of::<SkinningUniforms>() <= WEBGPU_MIN_UNIFORM_SIZE_LIMIT);
-    assert!(offset_of!(SkinningUniforms, joint_matrices) == 0);
-    assert!(offset_of!(SkinningUniforms, skin_meta) == 4096);
+    assert!(offset_of!(SkinningUniforms, joint_dual_quats) == 0);
+    assert!(offset_of!(SkinningUniforms, skin_meta) == 2048);
 
     assert!(size_of::<GizmoLightGpu>() == 64);
     assert!(size_of::<GizmoLightGpu>() % 16 == 0);
@@ -281,7 +345,8 @@ mod tests {
         assert_eq!(size_of::<LightRigUniforms>(), 448);
         assert_eq!(size_of::<MaterialUniforms>(), 64);
         assert_eq!(size_of::<PostProcessUniforms>(), 80);
-        assert_eq!(size_of::<SkinningUniforms>(), 4112);
+        assert_eq!(size_of::<DualQuat>(), 32);
+        assert_eq!(size_of::<SkinningUniforms>(), 2064);
         assert_eq!(size_of::<GizmoLightGpu>(), 64);
         assert_eq!(size_of::<GizmoUniforms>(), 272);
 
@@ -290,16 +355,19 @@ mod tests {
         assert_eq!(offset_of!(LightRigUniforms, hemi_sky_intensity), 400);
         assert_eq!(offset_of!(LightRigUniforms, blocker_params), 432);
         assert_eq!(offset_of!(PostProcessUniforms, resolution_info), 64);
-        assert_eq!(offset_of!(SkinningUniforms, skin_meta), 4096);
+        assert_eq!(offset_of!(DualQuat, real), 0);
+        assert_eq!(offset_of!(DualQuat, dual), 16);
+        assert_eq!(offset_of!(SkinningUniforms, joint_dual_quats), 0);
+        assert_eq!(offset_of!(SkinningUniforms, skin_meta), 2048);
         assert_eq!(offset_of!(GizmoUniforms, gizmo_meta), 256);
     }
 
     #[test]
-    fn default_skinning_has_identity_matrices() {
+    fn default_skinning_has_identity_dual_quats() {
         let skin = SkinningUniforms::default();
-        assert_eq!(skin.joint_matrices.len(), MAX_JOINTS);
-        assert_eq!(skin.joint_matrices[0], IDENTITY_MAT4);
-        assert_eq!(skin.joint_matrices[MAX_JOINTS - 1], IDENTITY_MAT4);
+        assert_eq!(skin.joint_dual_quats.len(), MAX_JOINTS);
+        assert_eq!(skin.joint_dual_quats[0], IDENTITY_DUAL_QUAT);
+        assert_eq!(skin.joint_dual_quats[MAX_JOINTS - 1], IDENTITY_DUAL_QUAT);
         assert_eq!(skin.skin_meta[1], RIG_TIER_STATIC_TURNTABLE);
     }
 }

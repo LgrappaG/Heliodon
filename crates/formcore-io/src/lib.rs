@@ -13,15 +13,21 @@ use std::collections::HashMap;
 use std::path::Path;
 
 pub use formcore as formcore_mesh;
+use formcore::hand_rig::HandRigSkeleton;
 use formcore::state::{is_valid_logical_asset_id, sanitize_asset_id};
 use formcore::{generate_procedural, FormMesh};
 use serde::Deserialize;
 
-pub use builtin::{load_builtin_mesh, resolve_builtin_head_alias};
+pub use builtin::{
+    load_builtin_mesh, load_builtin_mesh_and_hand_rig, load_builtin_shared,
+    resolve_builtin_head_alias, CachedBuiltinAsset,
+};
 pub use hdr::{load_radiance_hdr, HdrImage};
 pub use normalize::{normalize_and_optimize_mesh, normalize_mesh};
 pub use optimize::{optimize_mesh, MeshOptimizationBudget, MeshOptimizationReport};
-pub use rig::{build_skinned_matrices, RigBoneMap, RigRegion};
+pub use rig::{
+    build_skinned_matrices, is_hand_joint_set, map_hand_joint_name, RigBoneMap, RigRegion,
+};
 
 #[derive(Debug)]
 pub enum IoError {
@@ -64,6 +70,7 @@ impl From<serde_json::Error> for IoError {
 pub struct LoadedAsset {
     pub mesh: FormMesh,
     pub rig_map: Option<RigBoneMap>,
+    pub hand_rig: Option<HandRigSkeleton>,
     pub used_fallback: bool,
     pub optimization: Option<MeshOptimizationReport>,
 }
@@ -134,19 +141,26 @@ pub fn import_mesh_from_file_with_budget(
         })
         .unwrap_or_else(|| "imported_asset".to_string());
 
-    let (mesh, rig_map, optimization) = match ext.as_str() {
-        "glb" | "gltf" => import_gltf::load_gltf_file_with_budget(path, &id, manifest_bone_map, budget)?,
+    let (mesh, rig_map, hand_rig, optimization) = match ext.as_str() {
+        "glb" | "gltf" => {
+            import_gltf::load_gltf_file_full(path, &id, manifest_bone_map, budget)?
+        }
         "obj" => {
             let (m, rep) = import_obj::load_obj_file_with_budget(path, &id, budget)?;
-            (m, None, rep)
+            (m, None, None, rep)
         }
-        "fbx" => import_fbx::load_fbx_file_with_budget(path, &id, manifest_bone_map, budget)?,
+        "fbx" => {
+            let (m, r, rep) =
+                import_fbx::load_fbx_file_with_budget(path, &id, manifest_bone_map, budget)?;
+            (m, r, None, rep)
+        }
         other => return Err(IoError::UnsupportedFormat(other.to_string())),
     };
 
     Ok(LoadedAsset {
         mesh,
         rig_map,
+        hand_rig,
         used_fallback: false,
         optimization: Some(optimization),
     })
@@ -165,12 +179,16 @@ pub fn load_asset_from_manifest(
         )));
     }
 
-    // Direct embedded human head models (`model1..5`).
-    if matches!(asset_id, "model1" | "model2" | "model3" | "model4" | "model5") {
-        if let Some(mesh) = load_builtin_mesh(asset_id)? {
+    // Direct embedded human head models (`model1..5`) and articulated hand (`hand_right`).
+    if matches!(
+        asset_id,
+        "model1" | "model2" | "model3" | "model4" | "model5" | "hand_right"
+    ) {
+        if let Some((mesh, hand_rig)) = load_builtin_mesh_and_hand_rig(asset_id)? {
             return Ok(LoadedAsset {
                 mesh,
                 rig_map: None,
+                hand_rig,
                 used_fallback: false,
                 optimization: None,
             });
@@ -187,10 +205,11 @@ pub fn load_asset_from_manifest(
                 }
             }
         }
-        if let Some(mesh) = load_builtin_mesh(asset_id)? {
+        if let Some((mesh, hand_rig)) = load_builtin_mesh_and_hand_rig(asset_id)? {
             return Ok(LoadedAsset {
                 mesh,
                 rig_map: None,
+                hand_rig,
                 used_fallback: false,
                 optimization: None,
             });
@@ -201,6 +220,7 @@ pub fn load_asset_from_manifest(
         return Ok(LoadedAsset {
             mesh: proc_mesh,
             rig_map: None,
+            hand_rig: None,
             used_fallback: false,
             optimization: None,
         });
@@ -238,6 +258,7 @@ pub fn load_asset_from_manifest(
         return Ok(LoadedAsset {
             mesh: fallback_mesh,
             rig_map: None,
+            hand_rig: None,
             used_fallback: true,
             optimization: None,
         });
@@ -256,6 +277,7 @@ pub fn load_asset_from_manifest(
     Ok(LoadedAsset {
         mesh: fallback,
         rig_map: None,
+        hand_rig: None,
         used_fallback: true,
         optimization: None,
     })
@@ -355,5 +377,316 @@ mod tests {
         for v in &mesh.vertices {
             assert!(Vec3::from_array(v.position).length() <= 0.5001);
         }
+    }
+
+    #[test]
+    fn loads_embedded_hand_right_rig_and_evaluates_all_presets() {
+        use formcore::hand_rig::{
+            evaluate_hand_rig, solve_thumb_ik_world, HandFinger, HandJointId,
+        };
+        use formcore::state::TurntableDeg;
+        use formcore::uniforms::RIG_TIER_SKINNED_64;
+
+        let manifest = AssetManifest::from_embedded().unwrap();
+        let empty_dir = std::env::temp_dir().join("heliodon_hand_test_empty");
+        let _ = std::fs::create_dir_all(&empty_dir);
+
+        let loaded = load_asset_from_manifest(&manifest, "hand_right", &empty_dir).unwrap();
+        assert!(!loaded.used_fallback);
+        assert_eq!(loaded.mesh.rig_tier, RIG_TIER_SKINNED_64);
+        assert!(loaded.mesh.vertices.len() > 10_000);
+        for v in &loaded.mesh.vertices {
+            let p = Vec3::from_array(v.position);
+            assert!(p.is_finite() && p.length() <= 0.505, "unexpected vertex {p:?}");
+            assert!(Vec3::from_array(v.normal).is_finite());
+        }
+
+        let skel = loaded.hand_rig.expect("hand_right must produce HandRigSkeleton");
+        assert_eq!(skel.joints.len(), 22);
+        assert!(
+            skel.unmapped_joints.is_empty(),
+            "all 22 deform bones should map cleanly, unmapped={:?}",
+            skel.unmapped_joints
+        );
+
+        // Verify all 4 thumb joints have orthogonal local_flex_axis and local_splay_axis.
+        for j in skel.joints.iter().filter(|j| j.joint_id.and_then(|id| id.finger()) == Some(HandFinger::Thumb)) {
+            let f = Vec3::from_array(j.local_flex_axis);
+            let s = Vec3::from_array(j.local_splay_axis);
+            assert!(
+                f.dot(s).abs() < 0.05,
+                "thumb joint {} flex/splay axes are not orthogonal: dot={}",
+                j.name,
+                f.dot(s)
+            );
+        }
+
+        let rest_pose = formcore::hand_rig::HandPoseState::default();
+        let rest_eval = evaluate_hand_rig(&skel, &rest_pose, &TurntableDeg::default());
+        assert_eq!(rest_eval.skinning.skin_meta[0], 22);
+        assert_eq!(rest_eval.skinning.skin_meta[1], RIG_TIER_SKINNED_64);
+
+        // At rest pose, every joint dual quaternion should represent identity (q or -q).
+        for (ji, dq) in rest_eval
+            .skinning
+            .joint_dual_quats
+            .iter()
+            .take(22)
+            .enumerate()
+        {
+            let w_abs = dq.real[3].abs();
+            assert!(
+                (w_abs - 1.0).abs() < 1e-3 && dq.dual.iter().all(|v| v.abs() < 1e-3),
+                "rest skin dual_quat[{ji}]={dq:?} != identity",
+            );
+        }
+
+        let tip_of = |eval: &formcore::hand_rig::HandEvalOutput, f: usize| -> Vec3 {
+            eval.finger_tip_world_positions[f]
+                .map(Vec3::from_array)
+                .expect("finger tip position must be computed")
+        };
+
+        let rest_t03 = Vec3::from_array(
+            rest_eval.joint_world_positions[rest_eval.finger_joint_indices[0][2].unwrap()],
+        );
+
+        // Evaluate all 8 presets: verify finite dual quats, Pinch proximity, no web-crater drop, and frontal wrap.
+        for preset_id in ["relaxed", "open", "fist", "point", "pinch", "peace", "grasp", "cup"] {
+            let mut p = rest_pose.clone();
+            p.apply_preset(preset_id).unwrap();
+            let ev = evaluate_hand_rig(&skel, &p, &TurntableDeg::default());
+            for dq in ev.skinning.joint_dual_quats.iter().take(22) {
+                let norm_sq: f32 = dq.real.iter().map(|v| v * v).sum();
+                assert!(
+                    (norm_sq - 1.0).abs() < 1e-4
+                        && dq.real.iter().all(|v| v.is_finite())
+                        && dq.dual.iter().all(|v| v.is_finite())
+                );
+            }
+            if preset_id == "pinch" {
+                let dist = (tip_of(&ev, 0) - tip_of(&ev, 1)).length();
+                assert!(dist < 0.10, "pinch thumb-to-index distance too large: {dist}");
+            }
+            if matches!(preset_id, "fist" | "point" | "peace") {
+                let t03 = Vec3::from_array(
+                    ev.joint_world_positions[ev.finger_joint_indices[0][2].unwrap()],
+                );
+                assert!(
+                    t03.y >= rest_t03.y - 0.04,
+                    "{preset_id} thumb_03 plunged downward into web crater: t03.y={} vs rest={}",
+                    t03.y,
+                    rest_t03.y
+                );
+            }
+            if preset_id == "fist" {
+                let t03 = Vec3::from_array(
+                    ev.joint_world_positions[ev.finger_joint_indices[0][2].unwrap()],
+                );
+                let idx_mcp = Vec3::from_array(
+                    ev.joint_world_positions[ev.finger_joint_indices[1][0].unwrap()],
+                );
+                let t04 = Vec3::from_array(
+                    ev.joint_world_positions[ev.finger_joint_indices[0][3].unwrap()],
+                );
+                let t_tip = tip_of(&ev, 0);
+                let idx_pip = Vec3::from_array(
+                    ev.joint_world_positions[ev.finger_joint_indices[1][1].unwrap()],
+                );
+                let mid_pip = Vec3::from_array(
+                    ev.joint_world_positions[ev.finger_joint_indices[2][1].unwrap()],
+                );
+                let rng_pip = Vec3::from_array(
+                    ev.joint_world_positions[ev.finger_joint_indices[3][1].unwrap()],
+                );
+                assert!(
+                    t03.x > idx_mcp.x,
+                    "fist outer thumb MCP knuckle x={} should stay radial/outside index_01 x={}",
+                    t03.x,
+                    idx_mcp.x
+                );
+                assert!(
+                    t_tip.x > rng_pip.x,
+                    "fist thumb tip x={} overshot ring_02 x={} (should stay short around middle)",
+                    t_tip.x,
+                    rng_pip.x
+                );
+                assert!(
+                    t04.z > idx_pip.z && t04.z > mid_pip.z,
+                    "fist thumb_04 z={} should sit in front of index_02 z={} and middle_02 z={}",
+                    t04.z,
+                    idx_pip.z,
+                    mid_pip.z
+                );
+            }
+            if preset_id == "point" {
+                let t03 = Vec3::from_array(
+                    ev.joint_world_positions[ev.finger_joint_indices[0][2].unwrap()],
+                );
+                let idx_mcp = Vec3::from_array(
+                    ev.joint_world_positions[ev.finger_joint_indices[1][0].unwrap()],
+                );
+                let t04 = Vec3::from_array(
+                    ev.joint_world_positions[ev.finger_joint_indices[0][3].unwrap()],
+                );
+                let mid_pip = Vec3::from_array(
+                    ev.joint_world_positions[ev.finger_joint_indices[2][1].unwrap()],
+                );
+                assert!(
+                    t03.x > idx_mcp.x,
+                    "point outer thumb MCP knuckle x={} should stay radial/outside index_01 x={}",
+                    t03.x,
+                    idx_mcp.x
+                );
+                assert!(
+                    t04.z > mid_pip.z,
+                    "point thumb_04 z={} should sit in front of middle_02 z={}",
+                    t04.z,
+                    mid_pip.z
+                );
+            }
+            if preset_id == "peace" {
+                let t04 = Vec3::from_array(
+                    ev.joint_world_positions[ev.finger_joint_indices[0][3].unwrap()],
+                );
+                let rng_pip = Vec3::from_array(
+                    ev.joint_world_positions[ev.finger_joint_indices[3][1].unwrap()],
+                );
+                assert!(
+                    t04.z > rng_pip.z,
+                    "peace thumb_04 z={} should sit in front of ring_02 z={}",
+                    t04.z,
+                    rng_pip.z
+                );
+            }
+        }
+
+        // Verify real-mesh thumb IK drives the thumb toward the relaxed index fingertip cleanly.
+        let mut ik_pose = rest_pose.clone();
+        ik_pose.fingers[1].curl = 0.45;
+        let idx_ev = evaluate_hand_rig(&skel, &ik_pose, &TurntableDeg::default());
+        let idx_tip = tip_of(&idx_ev, 1);
+        let cmc_pos = Vec3::from_array(
+            idx_ev.joint_world_positions[skel
+                .joints
+                .iter()
+                .position(|j| j.joint_id == Some(HandJointId::PalmThumb))
+                .unwrap()],
+        );
+        let target = idx_tip + (cmc_pos - idx_tip).normalize() * 0.03;
+        let ik_err = solve_thumb_ik_world(&skel, &mut ik_pose, &TurntableDeg::default(), target);
+        assert!(ik_err < 0.035, "real-mesh thumb IK error too large: {ik_err}");
+
+        let mut wrist_bent = rest_pose;
+        wrist_bent.wrist_tilt = 75.0;
+        let bent_eval = evaluate_hand_rig(&skel, &wrist_bent, &TurntableDeg::default());
+        for dq in bent_eval.skinning.joint_dual_quats.iter().take(22) {
+            let norm_sq: f32 = dq.real.iter().map(|v| v * v).sum();
+            assert!((norm_sq - 1.0).abs() < 1e-4 && dq.dual.iter().all(|v| v.is_finite()));
+        }
+
+        let _ = std::fs::remove_dir_all(&empty_dir);
+    }
+
+    #[test]
+    #[ignore = "renders multi-angle PNG contact sheets for visual inspection"]
+    fn render_hand_pose_contact_sheet() {
+        use crate::import_gltf::load_gltf_file_full;
+        use formcore::hand_rig::{evaluate_hand_rig, HandPoseState};
+        use formcore::pipeline::{encode_rgba8_png, FormCoreEngine, HeadlessConfig};
+        use formcore::state::{HeliodonState, TurntableDeg};
+
+        let glb_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("assets")
+            .join("builtin")
+            .join("hand_right.glb");
+        let (mesh, _rig, skel_opt, _rep) = load_gltf_file_full(
+            &glb_path,
+            "hand_right",
+            None,
+            MeshOptimizationBudget::default(),
+        )
+        .expect("hand_right.glb must load");
+        let skel = skel_opt.expect("hand skeleton must be present");
+
+        let mut engine = FormCoreEngine::new_headless(HeadlessConfig::default())
+            .expect("headless wgpu engine must initialize");
+        engine.set_mesh(&mesh).expect("hand mesh must upload");
+
+        let out_dir = std::env::var("HELIODON_HAND_SHEET_DIR").unwrap_or_else(|_| {
+            std::env::temp_dir()
+                .join("heliodon_hand_renders")
+                .to_string_lossy()
+                .into_owned()
+        });
+        std::fs::create_dir_all(&out_dir).expect("create output directory");
+
+        let tile: u32 = 320;
+        let views: [(&str, f32, f32); 3] = [
+            ("front", 0.0, 6.0),
+            ("three_quarter", 42.0, 8.0),
+            ("side_radial", 82.0, 6.0),
+        ];
+
+        let mut render_sheet = |filename: &str, presets: &[Option<&str>]| {
+            let sheet_w = tile * 3;
+            let sheet_h = tile * (presets.len() as u32);
+            let mut sheet_rgba = vec![0_u8; (sheet_w * sheet_h * 4) as usize];
+
+            for (row, preset_opt) in presets.iter().enumerate() {
+                let mut pose = HandPoseState::default();
+                if let Some(pid) = preset_opt {
+                    pose.apply_preset(pid).unwrap();
+                }
+                let eval = evaluate_hand_rig(&skel, &pose, &TurntableDeg::default());
+
+                for (col, (_vname, yaw, pitch)) in views.iter().enumerate() {
+                    let mut state = HeliodonState::default();
+                    state.asset.asset_id = "hand_right".to_string();
+                    state.asset.hand_pose = pose.clone();
+                    state.camera.yaw_deg = *yaw;
+                    state.camera.pitch_deg = *pitch;
+                    state.camera.distance = 3.1;
+                    state.camera.focal_length_mm = 85;
+                    if let Some(light) = state.lighting.lights.first_mut() {
+                        light.azimuth_deg = 35.0;
+                        light.elevation_deg = 35.0;
+                        light.intensity = 2.6;
+                    }
+
+                    let frame = engine
+                        .render_full_to_rgba8(
+                            &state,
+                            Some(&eval.skinning),
+                            None,
+                            tile,
+                            tile,
+                            1.0,
+                            false,
+                        )
+                        .expect("headless render must succeed");
+
+                    for y in 0..tile {
+                        let src_off = ((y * tile) * 4) as usize;
+                        let dst_y = (row as u32) * tile + y;
+                        let dst_x = (col as u32) * tile;
+                        let dst_off = ((dst_y * sheet_w + dst_x) * 4) as usize;
+                        let row_bytes = (tile * 4) as usize;
+                        sheet_rgba[dst_off..dst_off + row_bytes]
+                            .copy_from_slice(&frame.rgba8[src_off..src_off + row_bytes]);
+                    }
+                }
+            }
+
+            let png = encode_rgba8_png(sheet_w, sheet_h, &sheet_rgba).expect("encode PNG");
+            let out_path = Path::new(&out_dir).join(filename);
+            std::fs::write(&out_path, png).expect("write PNG");
+            println!("Wrote {}", out_path.display());
+        };
+
+        render_sheet("sheet_a.png", &[None, Some("fist"), Some("point")]);
+        render_sheet("sheet_b.png", &[Some("peace"), Some("pinch"), Some("grasp")]);
     }
 }
