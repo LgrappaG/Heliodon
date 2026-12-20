@@ -1852,6 +1852,12 @@ async fn write_session_sync(
     .map_err(|e| e.to_string())?
 }
 
+#[cfg(all(not(debug_assertions), not(test)))]
+const _: () = assert!(
+    !tauri::is_dev(),
+    "Release builds must enable Tauri's `custom-protocol` feature (use `pnpm --dir apps/desktop tauri build --no-bundle`, not plain `cargo build --release`)."
+);
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
