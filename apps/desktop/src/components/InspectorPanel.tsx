@@ -4,9 +4,11 @@ import {
   kelvinToSrgbHex,
   linearRgbToHex,
 } from "../lib/colorUtils";
+import { complementaryBounceKelvin, middleTruncate } from "../lib/uiHelpers";
 import {
   isHandAsset,
   type Euler3,
+  type GoboMode,
   type HandFingerIndex,
   type HandPartSelection,
   type HandPresetId,
@@ -67,6 +69,19 @@ export const CLASSIC_PRESETS = [
   { id: "classic_rim_drama", label: "Rim Drama", short: "Rim" },
 ] as const;
 
+const SIMPLE_MATERIALS: ReadonlyArray<{
+  id: MaterialPreset;
+  label: string;
+  swatch: string;
+}> = [
+  { id: "matte_clay", label: "Matte Clay", swatch: "#9CA3AF" },
+  { id: "skin_sss", label: "Skin SSS", swatch: "#D69E7E" },
+  { id: "metallic", label: "Metallic", swatch: "#B8C2CE" },
+  { id: "fresnel", label: "Fresnel", swatch: "#3A748A" },
+  { id: "toon", label: "Toon", swatch: "#E2C379" },
+  { id: "custom", label: "Custom", swatch: "#7C9885" },
+];
+
 const MATERIALS: ReadonlyArray<{
   id: MaterialPreset;
   label: string;
@@ -76,7 +91,46 @@ const MATERIALS: ReadonlyArray<{
   { id: "skin_sss", label: "Skin SSS", swatch: "#D69E7E" },
   { id: "metallic", label: "Metallic", swatch: "#B8C2CE" },
   { id: "fresnel", label: "Fresnel", swatch: "#3A748A" },
+  { id: "toon", label: "Toon", swatch: "#E2C379" },
+  { id: "hair", label: "Hair", swatch: "#6E5340" },
+  { id: "cloth", label: "Cloth", swatch: "#6B8E9B" },
+  { id: "ceramic", label: "Ceramic", swatch: "#DCE3E8" },
+  { id: "matcap", label: "MatCap", swatch: "#C87D5C" },
   { id: "custom", label: "Custom", swatch: "#7C9885" },
+];
+
+const BUILTIN_GOBO_TILES: ReadonlyArray<{ id: Exclude<GoboMode, "off" | "custom">; label: string }> = [
+  { id: "window", label: "Window" },
+  { id: "blinds", label: "Blinds" },
+  { id: "foliage", label: "Foliage" },
+  { id: "arch", label: "Arch" },
+];
+
+const MATCAP_SPHERES: ReadonlyArray<{
+  id: number;
+  label: string;
+  gradient: string;
+}> = [
+  {
+    id: 0,
+    label: "Plaster",
+    gradient: "radial-gradient(circle at 34% 30%, #ECECE8 0%, #B8B5AF 45%, #555350 92%)",
+  },
+  {
+    id: 1,
+    label: "Terracotta",
+    gradient: "radial-gradient(circle at 34% 30%, #E79B74 0%, #BA6444 48%, #52291E 92%)",
+  },
+  {
+    id: 2,
+    label: "Ceramic",
+    gradient: "radial-gradient(circle at 32% 28%, #FFFFFF 0%, #A9BDC5 28%, #546A75 72%, #2B3942 96%)",
+  },
+  {
+    id: 3,
+    label: "Bronze",
+    gradient: "radial-gradient(circle at 36% 28%, #F4C892 0%, #B17946 42%, #472B17 90%)",
+  },
 ];
 
 const HDRIS: ReadonlyArray<{ id: HdriSource; label: string }> = [
@@ -144,6 +198,14 @@ interface InspectorPanelProps {
   onImportPresetsFile: (file: File) => void;
   onCopyPngClipboard: () => void;
   onExportPng: () => void;
+  onCopyContactSheet: () => void;
+  onExportContactSheet: () => void;
+  onImportPngCardFile: (file: File) => void;
+  onUploadGoboPng: (file: File) => void;
+  onClearGoboPng: () => void;
+  onUploadMatcapPng: (file: File) => void;
+  onClearMatcapPng: () => void;
+  onToggleWarmKeyCoolBounce: (enabled: boolean) => void;
   onSaveCameraSlot: (slotIdx: number) => void;
   onRecallCameraSlot: (slotIdx: number) => void;
 }
@@ -161,6 +223,56 @@ function friendlyLightName(light: LightEntry, index: number): string {
     default:
       return `Point ${index + 1}`;
   }
+}
+
+function renderGoboThumbSvg(mode: Exclude<GoboMode, "off" | "custom">) {
+  if (mode === "window") {
+    return (
+      <svg viewBox="0 0 32 32" className="gobo-tile-thumb" aria-hidden="true">
+        <rect width="32" height="32" fill="#181A1D" />
+        <rect x="4" y="4" width="11" height="11" fill="#ECEEF0" />
+        <rect x="17" y="4" width="11" height="11" fill="#ECEEF0" />
+        <rect x="4" y="17" width="11" height="11" fill="#ECEEF0" />
+        <rect x="17" y="17" width="11" height="11" fill="#ECEEF0" />
+      </svg>
+    );
+  }
+  if (mode === "blinds") {
+    return (
+      <svg viewBox="0 0 32 32" className="gobo-tile-thumb" aria-hidden="true">
+        <rect width="32" height="32" fill="#181A1D" />
+        <rect x="2" y="3" width="28" height="4" fill="#ECEEF0" />
+        <rect x="2" y="10" width="28" height="4" fill="#ECEEF0" />
+        <rect x="2" y="17" width="28" height="4" fill="#ECEEF0" />
+        <rect x="2" y="24" width="28" height="4" fill="#ECEEF0" />
+      </svg>
+    );
+  }
+  if (mode === "foliage") {
+    return (
+      <svg viewBox="0 0 32 32" className="gobo-tile-thumb" aria-hidden="true">
+        <rect width="32" height="32" fill="#181A1D" />
+        <path
+          d="M3 25 C10 19, 19 14, 29 7"
+          stroke="#494E58"
+          strokeWidth="1.4"
+          fill="none"
+          strokeLinecap="round"
+        />
+        <path d="M7 14 C10 10, 15 10, 16 14 C13 16, 9 16, 7 14 Z" fill="#ECEEF0" />
+        <path d="M16 9 C19 5, 25 5, 26 9 C23 11, 18 11, 16 9 Z" fill="#ECEEF0" />
+        <path d="M13 21 C17 17, 23 18, 23 22 C20 24, 15 24, 13 21 Z" fill="#ECEEF0" />
+        <path d="M21 15 C24 12, 28 13, 28 16 C26 18, 23 18, 21 15 Z" fill="#ECEEF0" />
+        <path d="M5 24 C7 21, 11 21, 11 25 C9 26, 6 26, 5 24 Z" fill="#ECEEF0" />
+      </svg>
+    );
+  }
+  return (
+    <svg viewBox="0 0 32 32" className="gobo-tile-thumb" aria-hidden="true">
+      <rect width="32" height="32" fill="#181A1D" />
+      <path d="M8 29V15a8 8 0 0 1 16 0v14H8Z" fill="#ECEEF0" />
+    </svg>
+  );
 }
 
 export function resolveLightDisplayHex(light: LightEntry): string {
@@ -209,10 +321,20 @@ const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
   onImportPresetsFile,
   onCopyPngClipboard,
   onExportPng,
+  onCopyContactSheet,
+  onExportContactSheet,
+  onImportPngCardFile,
+  onUploadGoboPng,
+  onClearGoboPng,
+  onUploadMatcapPng,
+  onClearMatcapPng,
+  onToggleWarmKeyCoolBounce,
   onSaveCameraSlot,
   onRecallCameraSlot,
 }) => {
   const [presetName, setPresetName] = useState("Portrait Study");
+  const [modelSearch, setModelSearch] = useState("");
+  const [presetSearch, setPresetSearch] = useState("");
   const [materialAccordionOpen, setMaterialAccordionOpen] = useState(false);
   const [rigAccordionOpen, setRigAccordionOpen] = useState(false);
   const [confirmDeleteModelId, setConfirmDeleteModelId] = useState<string | null>(null);
@@ -221,10 +343,15 @@ const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
   const meshInputRef = useRef<HTMLInputElement | null>(null);
   const hdriInputRef = useRef<HTMLInputElement | null>(null);
   const presetInputRef = useRef<HTMLInputElement | null>(null);
+  const goboInputRef = useRef<HTMLInputElement | null>(null);
+  const matcapInputRef = useRef<HTMLInputElement | null>(null);
+  const pngCardInputRef = useRef<HTMLInputElement | null>(null);
 
   const isSimple = state.ui.mode === "simple";
   const isHandActive = isHandAsset(state.asset.asset_id);
+  const isMatcap = state.material.preset === "matcap";
   const keyLight = state.lighting.lights[0];
+  const bounceKelvin = complementaryBounceKelvin(keyLight?.kelvin ?? 5200);
   const selectedLight =
     state.lighting.lights.find((l) => l.id === selectedLightId) ?? keyLight;
   const atCap = state.lighting.lights.length >= 4;
@@ -376,6 +503,39 @@ const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
           e.target.value = "";
         }}
       />
+      <input
+        ref={goboInputRef}
+        type="file"
+        accept=".png"
+        className="sr-only"
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          if (f) onUploadGoboPng(f);
+          e.target.value = "";
+        }}
+      />
+      <input
+        ref={matcapInputRef}
+        type="file"
+        accept=".png"
+        className="sr-only"
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          if (f) onUploadMatcapPng(f);
+          e.target.value = "";
+        }}
+      />
+      <input
+        ref={pngCardInputRef}
+        type="file"
+        accept=".png"
+        className="sr-only"
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          if (f) onImportPngCardFile(f);
+          e.target.value = "";
+        }}
+      />
 
       {isSimple ? (
         <>
@@ -439,7 +599,7 @@ const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
                     <optgroup label="Imported Models">
                       {userModels.map((m) => (
                         <option key={m.assetId} value={m.assetId}>
-                          {m.filename}
+                          {middleTruncate(m.filename, 26)}
                         </option>
                       ))}
                     </optgroup>
@@ -480,7 +640,13 @@ const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
               />
             )}
 
-            <section className="inspector-section">
+            {isMatcap && (
+              <div className="matcap-passive-banner" role="note">
+                MatCap uses baked lighting — scene lights &amp; terminator are paused. Switch Clay away from MatCap to relight.
+              </div>
+            )}
+
+            <section className={`inspector-section ${isMatcap ? "is-matcap-disabled" : ""}`}>
               <h2 className="section-label">Lighting Presets</h2>
               <div className="option-grid">
                 {CLASSIC_PRESETS.map((p) => (
@@ -498,7 +664,7 @@ const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
               </div>
             </section>
 
-            <section className="inspector-section">
+            <section className={`inspector-section ${isMatcap ? "is-matcap-disabled" : ""}`}>
               <h2 className="section-label">Key Light</h2>
               {renderLightColorControls(keyLight)}
               <ScrubSlider
@@ -543,6 +709,19 @@ const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
               <label className="checkbox-row">
                 <input
                   type="checkbox"
+                  checked={state.lighting.warm_key_cool_bounce_lock}
+                  onChange={(e) => onToggleWarmKeyCoolBounce(e.target.checked)}
+                />
+                <span>
+                  Warm Key ↔ Cool Bounce{" "}
+                  <span className="helper-tag tnum">
+                    ({Math.round(keyLight.kelvin)}K → {bounceKelvin}K)
+                  </span>
+                </span>
+              </label>
+              <label className="checkbox-row">
+                <input
+                  type="checkbox"
                   checked={!state.ui.gizmos_auto_hide}
                   onChange={(e) =>
                     onUpdateState((s) => ({
@@ -573,7 +752,7 @@ const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
                 </button>
               </div>
               <div className="option-grid">
-                {MATERIALS.map((m) => (
+                {SIMPLE_MATERIALS.map((m) => (
                   <button
                     key={m.id}
                     type="button"
@@ -662,7 +841,13 @@ const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
           <div className="folder-body inspector-scroll">
             {activeTab === "lighting" && (
               <>
-                <section className="inspector-section">
+                {isMatcap && (
+                  <div className="matcap-passive-banner" role="note">
+                    MatCap uses baked lighting — scene lights &amp; terminator are paused. Switch Clay away from MatCap to relight.
+                  </div>
+                )}
+
+                <section className={`inspector-section ${isMatcap ? "is-matcap-disabled" : ""}`}>
                   <div className="option-grid">
                     {CLASSIC_PRESETS.map((p) => (
                       <button
@@ -677,6 +862,19 @@ const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
                       </button>
                     ))}
                   </div>
+                  <label className="checkbox-row">
+                    <input
+                      type="checkbox"
+                      checked={state.lighting.warm_key_cool_bounce_lock}
+                      onChange={(e) => onToggleWarmKeyCoolBounce(e.target.checked)}
+                    />
+                    <span>
+                      Warm Key ↔ Cool Bounce{" "}
+                      <span className="helper-tag tnum">
+                        ({Math.round(keyLight.kelvin)}K → {bounceKelvin}K)
+                      </span>
+                    </span>
+                  </label>
 
                   <div className="light-list" role="listbox" aria-label="Multi-Light Rig">
                     {state.lighting.lights.map((light, idx) => {
@@ -789,7 +987,7 @@ const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
                   )}
                 </section>
 
-                <section className="inspector-section">
+                <section className={`inspector-section ${isMatcap ? "is-matcap-disabled" : ""}`}>
                   <div className="section-row-between">
                     <h2 className="section-label">Selected Light</h2>
                     <select
@@ -903,7 +1101,136 @@ const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
                   </label>
                 </section>
 
-                <section className="inspector-section">
+                <section className={`inspector-section ${isMatcap ? "is-matcap-disabled" : ""}`}>
+                  <div className="section-row-between">
+                    <h2 className="section-label">Gobo Projection</h2>
+                    <div className="row gap-xs">
+                      <button
+                        type="button"
+                        className={`mini-toggle ${
+                          state.lighting.gobo_mode === "off" ? "is-active" : ""
+                        }`}
+                        aria-pressed={state.lighting.gobo_mode === "off"}
+                        onClick={() =>
+                          onUpdateState((s) => ({
+                            ...s,
+                            lighting: { ...s.lighting, gobo_mode: "off" },
+                          }))
+                        }
+                      >
+                        Off
+                      </button>
+                      <button
+                        type="button"
+                        className={`mini-toggle ${
+                          state.lighting.gobo_mode === "custom" ? "is-active" : ""
+                        }`}
+                        title="Upload Custom Monochrome Gobo PNG"
+                        onClick={() => goboInputRef.current?.click()}
+                      >
+                        PNG…
+                      </button>
+                      {state.lighting.gobo_asset_id && (
+                        <button
+                          type="button"
+                          className="mini-toggle"
+                          title={`Clear ${state.lighting.gobo_asset_id}`}
+                          aria-label="Clear Custom Gobo PNG"
+                          onClick={onClearGoboPng}
+                        >
+                          ×
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  <div className="gobo-tile-grid" role="group" aria-label="Gobo Pattern Presets">
+                    {BUILTIN_GOBO_TILES.map((g) => (
+                      <button
+                        key={g.id}
+                        type="button"
+                        className={`gobo-tile-btn ${
+                          state.lighting.gobo_mode === g.id ? "is-active" : ""
+                        }`}
+                        aria-pressed={state.lighting.gobo_mode === g.id}
+                        onClick={() =>
+                          onUpdateState((s) => ({
+                            ...s,
+                            lighting: {
+                              ...s.lighting,
+                              gobo_mode: s.lighting.gobo_mode === g.id ? "off" : g.id,
+                            },
+                          }))
+                        }
+                      >
+                        {renderGoboThumbSvg(g.id)}
+                        <span>{g.label}</span>
+                      </button>
+                    ))}
+                  </div>
+                  {state.lighting.gobo_asset_id && (
+                    <div className="mesh-report-line middle-truncate-label">
+                      Custom: {middleTruncate(state.lighting.gobo_asset_id, 26)}
+                    </div>
+                  )}
+                  {state.lighting.gobo_mode !== "off" && (
+                    <>
+                      <ScrubSlider
+                        label="Gobo Scale"
+                        value={state.lighting.gobo_scale}
+                        min={0.25}
+                        max={4}
+                        step={0.05}
+                        defaultValue={1}
+                        decimals={2}
+                        unit="×"
+                        onDragStart={onSliderDragStart}
+                        onDragEnd={onSliderDragEnd}
+                        onChange={(v) =>
+                          onUpdateState((s) => ({
+                            ...s,
+                            lighting: { ...s.lighting, gobo_scale: v },
+                          }))
+                        }
+                      />
+                      <ScrubSlider
+                        label="Gobo Rotation"
+                        value={state.lighting.gobo_rotation_deg}
+                        min={0}
+                        max={360}
+                        step={1}
+                        defaultValue={0}
+                        unit="°"
+                        onDragStart={onSliderDragStart}
+                        onDragEnd={onSliderDragEnd}
+                        onChange={(v) =>
+                          onUpdateState((s) => ({
+                            ...s,
+                            lighting: { ...s.lighting, gobo_rotation_deg: v },
+                          }))
+                        }
+                      />
+                      <ScrubSlider
+                        label="Gobo Softness"
+                        value={Math.round(state.lighting.gobo_softness * 100)}
+                        min={0}
+                        max={100}
+                        step={1}
+                        defaultValue={25}
+                        unit="%"
+                        onDragStart={onSliderDragStart}
+                        onDragEnd={onSliderDragEnd}
+                        onChange={(pct) =>
+                          onUpdateState((s) => ({
+                            ...s,
+                            lighting: { ...s.lighting, gobo_softness: pct / 100 },
+                          }))
+                        }
+                      />
+                    </>
+                  )}
+                </section>
+
+                <section className={`inspector-section ${isMatcap ? "is-matcap-disabled" : ""}`}>
                   <div className="section-row-between">
                     <h2 className="section-label">Hemisphere Bounce</h2>
                     <button
@@ -1180,8 +1507,10 @@ const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
                       </button>
                     </div>
                   </div>
-                  <div className="color-field">
-                    <span className="control-label">Terminator Line</span>
+                  <div className={`color-field ${isMatcap ? "is-matcap-disabled" : ""}`}>
+                    <span className="control-label">
+                      Terminator Line {isMatcap ? "(Paused in MatCap)" : ""}
+                    </span>
                     <ColorSwatchInput
                       value={state.value_study.terminator_color_hex}
                       ariaLabel="Terminator Overlay Color"
@@ -1197,7 +1526,7 @@ const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
                   </div>
                 </section>
 
-                <section className="inspector-section">
+                <section className={`inspector-section ${isMatcap ? "is-matcap-disabled" : ""}`}>
                   <h2 className="section-label">Studio HDRIs</h2>
                   <div className="option-grid">
                     {HDRIS.map((h) => (
@@ -1226,10 +1555,13 @@ const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
                       className={`option-btn ${
                         state.lighting.hdri.source === "custom" ? "is-active" : ""
                       }`}
+                      title={customHdriName ?? "Import .hdr"}
                       onClick={() => hdriInputRef.current?.click()}
                     >
                       <IconUpload size={12} />
-                      <span>{customHdriName ?? "Import .hdr"}</span>
+                      <span className="middle-truncate-label">
+                        {customHdriName ? middleTruncate(customHdriName, 20) : "Import .hdr"}
+                      </span>
                     </button>
                   </div>
                 </section>
@@ -1498,20 +1830,37 @@ const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
 
                   {userModels.length > 0 && (
                     <div className="user-models-list">
-                      {userModels.map((model) => (
-                        <div
-                          key={model.assetId}
-                          className={`user-model-row ${
-                            state.asset.asset_id === model.assetId ? "is-active" : ""
-                          }`}
-                        >
-                          <button
-                            type="button"
-                            className="link-btn"
-                            onClick={() => onSelectAsset(model.assetId)}
+                      {userModels.length >= 10 && (
+                        <input
+                          type="search"
+                          className="list-search-input"
+                          placeholder="Filter imported models…"
+                          aria-label="Filter imported models"
+                          value={modelSearch}
+                          onChange={(e) => setModelSearch(e.target.value)}
+                        />
+                      )}
+                      {userModels
+                        .filter((m) =>
+                          !modelSearch.trim()
+                            ? true
+                            : m.filename.toLowerCase().includes(modelSearch.trim().toLowerCase())
+                        )
+                        .map((model) => (
+                          <div
+                            key={model.assetId}
+                            className={`user-model-row ${
+                              state.asset.asset_id === model.assetId ? "is-active" : ""
+                            }`}
                           >
-                            {model.filename}
-                          </button>
+                            <button
+                              type="button"
+                              className="link-btn middle-truncate-label"
+                              title={model.filename}
+                              onClick={() => onSelectAsset(model.assetId)}
+                            >
+                              {middleTruncate(model.filename, 24)}
+                            </button>
                           {confirmDeleteModelId === model.assetId ? (
                             <div className="row gap-xs">
                               <button
@@ -1629,6 +1978,217 @@ const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
                       </button>
                     ))}
                   </div>
+                </section>
+
+                {state.material.preset === "toon" && (
+                  <section className="inspector-section">
+                    <h2 className="section-label">Cel / Toon Shading</h2>
+                    <div className="toon-steps-row">
+                      <span className="control-label">Bands</span>
+                      <div className="seg-group" role="group" aria-label="Toon Steps">
+                        {[2, 3, 4, 5, 6].map((n) => (
+                          <button
+                            key={n}
+                            type="button"
+                            className={`seg-btn tnum ${
+                              state.material.toon_steps === n ? "is-active" : ""
+                            }`}
+                            onClick={() =>
+                              onUpdateState((s) => ({
+                                ...s,
+                                material: { ...s.material, toon_steps: n },
+                              }))
+                            }
+                          >
+                            {n}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    <ScrubSlider
+                      label="Step Hardness"
+                      value={Math.round(state.material.toon_hardness * 100)}
+                      min={0}
+                      max={100}
+                      step={1}
+                      defaultValue={85}
+                      unit="%"
+                      onDragStart={onSliderDragStart}
+                      onDragEnd={onSliderDragEnd}
+                      onChange={(pct) =>
+                        onUpdateState((s) => ({
+                          ...s,
+                          material: { ...s.material, toon_hardness: pct / 100 },
+                        }))
+                      }
+                    />
+                  </section>
+                )}
+
+                {state.material.preset === "hair" && (
+                  <section className="inspector-section">
+                    <h2 className="section-label">Hair Strand Specular</h2>
+                    <ScrubSlider
+                      label="Anisotropy"
+                      value={Math.round(state.material.hair_anisotropy * 100)}
+                      min={0}
+                      max={100}
+                      step={1}
+                      defaultValue={72}
+                      unit="%"
+                      onDragStart={onSliderDragStart}
+                      onDragEnd={onSliderDragEnd}
+                      onChange={(pct) =>
+                        onUpdateState((s) => ({
+                          ...s,
+                          material: { ...s.material, hair_anisotropy: pct / 100 },
+                        }))
+                      }
+                    />
+                  </section>
+                )}
+
+                {state.material.preset === "cloth" && (
+                  <section className="inspector-section">
+                    <h2 className="section-label">Fabric Grazing Sheen</h2>
+                    <ScrubSlider
+                      label="Cloth Sheen"
+                      value={Math.round(state.material.cloth_sheen * 100)}
+                      min={0}
+                      max={100}
+                      step={1}
+                      defaultValue={65}
+                      unit="%"
+                      onDragStart={onSliderDragStart}
+                      onDragEnd={onSliderDragEnd}
+                      onChange={(pct) =>
+                        onUpdateState((s) => ({
+                          ...s,
+                          material: { ...s.material, cloth_sheen: pct / 100 },
+                        }))
+                      }
+                    />
+                  </section>
+                )}
+
+                {state.material.preset === "ceramic" && (
+                  <section className="inspector-section">
+                    <h2 className="section-label">Ceramic Glaze</h2>
+                    <ScrubSlider
+                      label="Clearcoat"
+                      value={Math.round(state.material.ceramic_clearcoat * 100)}
+                      min={0}
+                      max={100}
+                      step={1}
+                      defaultValue={85}
+                      unit="%"
+                      onDragStart={onSliderDragStart}
+                      onDragEnd={onSliderDragEnd}
+                      onChange={(pct) =>
+                        onUpdateState((s) => ({
+                          ...s,
+                          material: { ...s.material, ceramic_clearcoat: pct / 100 },
+                        }))
+                      }
+                    />
+                  </section>
+                )}
+
+                {isMatcap && (
+                  <section className="inspector-section">
+                    <div className="section-row-between">
+                      <h2 className="section-label">MatCap Sphere</h2>
+                      <div className="row gap-xs">
+                        <button
+                          type="button"
+                          className="btn-secondary btn-xs"
+                          onClick={() => matcapInputRef.current?.click()}
+                        >
+                          <IconUpload size={11} />
+                          <span>PNG…</span>
+                        </button>
+                        {state.material.matcap_asset_id && (
+                          <button
+                            type="button"
+                            className="mini-toggle"
+                            title="Clear Custom MatCap PNG"
+                            aria-label="Clear Custom MatCap PNG"
+                            onClick={onClearMatcapPng}
+                          >
+                            ×
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    <div className="matcap-sphere-grid" role="group" aria-label="Built-in MatCap Spheres">
+                      {MATCAP_SPHERES.map((mc) => (
+                        <button
+                          key={mc.id}
+                          type="button"
+                          className={`matcap-tile-btn ${
+                            !state.material.matcap_asset_id &&
+                            state.material.matcap_preset_id === mc.id
+                              ? "is-active"
+                              : ""
+                          }`}
+                          onClick={() =>
+                            onUpdateState((s) => ({
+                              ...s,
+                              material: {
+                                ...s.material,
+                                preset: "matcap",
+                                matcap_preset_id: mc.id,
+                                matcap_asset_id: null,
+                              },
+                            }))
+                          }
+                        >
+                          <span
+                            className="matcap-sphere-thumb"
+                            style={{ background: mc.gradient }}
+                            aria-hidden="true"
+                          />
+                          <span>{mc.label}</span>
+                        </button>
+                      ))}
+                    </div>
+                    {state.material.matcap_asset_id && (
+                      <div className="mesh-report-line middle-truncate-label">
+                        Custom: {middleTruncate(state.material.matcap_asset_id, 26)}
+                      </div>
+                    )}
+                    <div className="matcap-passive-banner" role="note">
+                      Baked lighting active — scene lights, Gobo, and Terminator are disabled.
+                    </div>
+                  </section>
+                )}
+
+                <section className="inspector-section">
+                  <div className="section-row-between">
+                    <h2 className="section-label">Shadow Analysis</h2>
+                    <button
+                      type="button"
+                      disabled={isMatcap}
+                      className={`mini-toggle ${
+                        state.value_study.form_vs_cast_shadow_mode && !isMatcap ? "is-active" : ""
+                      }`}
+                      aria-pressed={state.value_study.form_vs_cast_shadow_mode && !isMatcap}
+                      onClick={() =>
+                        onUpdateState((s) => ({
+                          ...s,
+                          value_study: {
+                            ...s.value_study,
+                            form_vs_cast_shadow_mode: !s.value_study.form_vs_cast_shadow_mode,
+                          },
+                        }))
+                      }
+                    >
+                      {state.value_study.form_vs_cast_shadow_mode ? "On" : "Off"}
+                    </button>
+                  </div>
+                  <p className="helper-copy">
+                    Form vs Cast Shadow splits soft turning planes (slate) from cast occlusion (ochre).
+                  </p>
                 </section>
 
                 <section className="inspector-section">
@@ -2003,6 +2563,40 @@ const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
                       <span>Save PNG</span>
                     </button>
                   </div>
+                  <div className="row-inline">
+                    <button
+                      type="button"
+                      className="secondary-btn"
+                      style={{ flex: 1 }}
+                      onClick={onCopyContactSheet}
+                    >
+                      <IconCopy size={12} />
+                      <span>Copy Sheet</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="secondary-btn"
+                      style={{ flex: 1 }}
+                      onClick={onExportContactSheet}
+                    >
+                      <IconDownload size={12} />
+                      <span>Save Sheet</span>
+                    </button>
+                  </div>
+                  <div className="row-inline">
+                    <button
+                      type="button"
+                      className="secondary-btn"
+                      style={{ flex: 1 }}
+                      onClick={() => pngCardInputRef.current?.click()}
+                    >
+                      <IconUpload size={12} />
+                      <span>Load PNG Card</span>
+                    </button>
+                  </div>
+                  <p className="helper-copy">
+                    Every exported PNG embeds a portable heliodon_state_v2 Scene Card. Drop any Heliodon PNG onto the viewport to restore it.
+                  </p>
                 </section>
 
                 <section className="inspector-section">
@@ -2062,19 +2656,36 @@ const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
 
                 <section className="inspector-section">
                   <h2 className="section-label">Saved Presets ({presets.length})</h2>
+                  {presets.length >= 10 && (
+                    <input
+                      type="search"
+                      className="list-search-input"
+                      placeholder="Filter presets…"
+                      aria-label="Filter saved presets"
+                      value={presetSearch}
+                      onChange={(e) => setPresetSearch(e.target.value)}
+                    />
+                  )}
                   {presets.length === 0 ? (
                     <p className="helper-copy">
                       No saved presets yet. Save a lighting setup to share it with Krita and Android.
                     </p>
                   ) : (
-                    presets.map((p) => (
+                    presets
+                      .filter((p) =>
+                        !presetSearch.trim()
+                          ? true
+                          : p.name.toLowerCase().includes(presetSearch.trim().toLowerCase())
+                      )
+                      .map((p) => (
                       <div key={p.id} className="preset-row">
                         <button
                           type="button"
-                          className="link-btn"
+                          className="link-btn middle-truncate-label"
+                          title={p.name}
                           onClick={() => onLoadPreset(p.id)}
                         >
-                          {p.name}
+                          {middleTruncate(p.name, 24)}
                         </button>
                         {confirmDeletePresetId === p.id ? (
                           <div className="row gap-xs">

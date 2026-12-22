@@ -362,14 +362,16 @@ fn render_worker_loop(mut engine: FormCoreEngine, shared: Arc<RenderShared>) {
                 let pending_hdri = guard.pending_hdri.take();
                 let pending_gobo = guard.pending_gobo.take();
                 let pending_matcap = guard.pending_matcap.take();
-                let gizmo_pair: Option<(GizmoUniforms, GizmoUniforms)> = if state.ui.gizmos_visible {
-                    Some((
-                        guard.gizmo.build_gizmo_uniforms(&state, 0),
-                        guard.gizmo.build_gizmo_uniforms(&state, 1),
-                    ))
-                } else {
-                    None
-                };
+                let gizmo_pair: Option<(GizmoUniforms, GizmoUniforms)> =
+                    if state.ui.gizmos_visible && state.material.preset != MaterialPreset::MatCap
+                    {
+                        Some((
+                            guard.gizmo.build_gizmo_uniforms(&state, 0),
+                            guard.gizmo.build_gizmo_uniforms(&state, 1),
+                        ))
+                    } else {
+                        None
+                    };
                 Some((
                     state,
                     skin,

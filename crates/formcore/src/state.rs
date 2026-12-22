@@ -1599,7 +1599,7 @@ impl StateController {
 
         // Scene-independent orthographic Gobo projection centered on the primary subject origin.
         // Intentionally decoupled from `key_light_view_proj` / `ground_plane_enabled` / multi-slot bbox.
-        const GOBO_HALF_EXTENT: f32 = 0.62;
+        const GOBO_HALF_EXTENT: f32 = 0.40;
         let gobo_up = if key_dir.y.abs() > 0.98 { Vec3::Z } else { Vec3::Y };
         let gobo_view = look_at_mat4(key_dir * 2.0, Vec3::ZERO, gobo_up);
         let gobo_ortho = directx::orthographic(
@@ -1615,7 +1615,7 @@ impl StateController {
             lighting.gobo_mode.gpu_code() as f32,
             lighting.gobo_scale.clamp(0.25, 4.0),
             lighting.gobo_rotation_deg.to_radians(),
-            lighting.gobo_softness.clamp(0.0, 1.0) * 5.0,
+            lighting.gobo_softness.clamp(0.0, 1.0) * 5.5,
         ];
 
         LightRigUniforms {

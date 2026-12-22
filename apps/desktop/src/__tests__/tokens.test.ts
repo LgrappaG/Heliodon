@@ -34,6 +34,7 @@ import {
   resetHandPoseLocal,
   updateLightById,
 } from "../types/heliodon";
+import { complementaryBounceKelvin, middleTruncate } from "../lib/uiHelpers";
 
 interface ColorTokenEntry {
   value: string;
@@ -92,9 +93,70 @@ describe("Heliodon Desktop Design Tokens, Gizmos & Interactive State", () => {
     expect(stylesCss).toContain("radial-gradient(");
     expect(stylesCss).toContain(".folder-deck:has(");
     expect(stylesCss).toContain("scrollbar-width: none");
+    expect(stylesCss).not.toContain("999px");
+    expect(stylesCss).toContain(".theme-switching");
+    expect(stylesCss).toContain("scale: 0.97");
     expect(stylesCss).not.toContain(".munsell-ruler");
     expect(tokensCss).toContain('@font-face');
     expect(tokensCss).toContain('font-family: "Inter"');
+  });
+
+  it("keeps contracts/preset_schema.json synced with Wave 1A state_schema.json enums & upgrades legacy state", () => {
+    const presetSchema = JSON.parse(
+      fs.readFileSync(path.join(repoRoot, "contracts", "preset_schema.json"), "utf8")
+    ) as {
+      $defs: {
+        presetFile: { properties: Record<string, { $ref?: string }> };
+      };
+    };
+    const stateSchema = JSON.parse(
+      fs.readFileSync(path.join(repoRoot, "contracts", "state_schema.json"), "utf8")
+    ) as {
+      properties: {
+        lighting: { properties: { gobo_mode: { enum: string[] } } };
+        material: { properties: { preset: { enum: string[] } } };
+      };
+    };
+
+    expect(presetSchema.$defs.presetFile.properties.lighting.$ref).toBe(
+      "./state_schema.json#/properties/lighting"
+    );
+    expect(presetSchema.$defs.presetFile.properties.material.$ref).toBe(
+      "./state_schema.json#/properties/material"
+    );
+    expect(stateSchema.properties.lighting.properties.gobo_mode.enum).toEqual(
+      expect.arrayContaining(["off", "window", "blinds", "foliage", "arch", "custom"])
+    );
+    expect(stateSchema.properties.material.properties.preset.enum).toEqual(
+      expect.arrayContaining([
+        "matte_clay",
+        "skin_sss",
+        "metallic",
+        "fresnel",
+        "toon",
+        "hair",
+        "cloth",
+        "ceramic",
+        "matcap",
+        "custom",
+      ])
+    );
+
+    const legacy = createDefaultState() as unknown as Record<string, unknown>;
+    delete (legacy.lighting as Record<string, unknown>).gobo_mode;
+    delete (legacy.material as Record<string, unknown>).toon_steps;
+    delete (legacy.value_study as Record<string, unknown>).form_vs_cast_shadow_mode;
+    const upgraded = normalizeLegacyState(legacy as unknown as ReturnType<typeof createDefaultState>);
+    expect(upgraded.lighting.gobo_mode).toBe("off");
+    expect(upgraded.lighting.warm_key_cool_bounce_lock).toBe(false);
+    expect(upgraded.material.toon_steps).toBe(3);
+    expect(upgraded.material.matcap_preset_id).toBe(0);
+    expect(upgraded.value_study.form_vs_cast_shadow_mode).toBe(false);
+
+    expect(complementaryBounceKelvin(3400)).toBe(7138);
+    expect(complementaryBounceKelvin(5500)).toBe(5500);
+    expect(complementaryBounceKelvin(7500)).toBe(3800);
+    expect(middleTruncate("asaro_head_v2_final_sculpt.glb", 22)).toBe("asaro_head_v2…ulpt.glb");
   });
 
   it("defaults to Simple mode, Dark Studio, always-visible gizmos, proc_sphere, and kelvin color_mode", () => {

@@ -601,3 +601,109 @@ def test_wave3_krita_ergonomics_and_fast_paths() -> None:
                 os.environ.pop("APPDATA", None)
             else:
                 os.environ["APPDATA"] = prev_appdata
+
+
+
+def test_wave1a_turn2_krita_parity_320px_and_matcap_passive() -> None:
+    app = _app()
+    from krita_heliodon.state_sync import (
+        complementary_bounce_kelvin,
+        middle_truncate,
+        sync_warm_key_cool_bounce,
+    )
+
+    assert complementary_bounce_kelvin(3400) == 7138
+    assert complementary_bounce_kelvin(5500) == 5500
+    assert complementary_bounce_kelvin(7500) == 3800
+    assert middle_truncate("asaro_head_v2_final_sculpt.glb", 22) == "asaro_head_v2\u2026ulpt.glb"
+
+    sample_state = {
+        "lighting": {
+            "warm_key_cool_bounce_lock": True,
+            "lights": [
+                {"id": "key_1", "kind": "key", "kelvin": 3400},
+                {
+                    "id": "fill_2",
+                    "kind": "fill",
+                    "kelvin": 5500,
+                    "color_mode": "rgb",
+                    "tint_rgb": [0.5, 0.5, 0.5],
+                },
+            ],
+            "hemisphere": {
+                "enabled": False,
+                "sky_hex": "#FFFFFF",
+                "ground_hex": "#404040",
+                "intensity": 0.4,
+            },
+        }
+    }
+    sync_warm_key_cool_bounce(sample_state)
+    assert sample_state["lighting"]["hemisphere"]["enabled"] is True
+    assert sample_state["lighting"]["lights"][1]["kelvin"] == 7138
+    assert sample_state["lighting"]["lights"][1]["color_mode"] == "kelvin"
+
+    prev_appdata = os.environ.get("APPDATA")
+    with tempfile.TemporaryDirectory(prefix="heliodon_wave1a_turn2_") as tmp_dir:
+        os.environ["APPDATA"] = tmp_dir
+        docker: HeliodonDocker | None = None
+        try:
+            docker = HeliodonDocker()
+            docker.resize(320, 680)
+            docker.show()
+            app.processEvents()
+
+            # 1. Simple mode: Toon + Warm Key ↔ Cool Bounce exposed; Gobo & MatCap not leaked
+            docker._sheet.set_detent("expanded", 680, animate=False)
+            app.processEvents()
+            assert "toon" in docker._sheet._s_mat_btns
+            assert "matcap" not in docker._sheet._s_mat_btns
+            assert docker._sheet._s_warm_bounce.isVisibleTo(docker._sheet)
+            assert docker._sheet._s_warm_bounce.isChecked() is False
+
+            # 2. Switch to Advanced & test conditional disclosure + 320px width with Gobo & MatCap open
+            docker._toggle_ui_mode()
+            app.processEvents()
+
+            assert docker._sheet._a_gobo_sliders_box.isHidden()
+            docker._sheet._a_gobo_btns["window"].click()
+            app.processEvents()
+            assert not docker._sheet._a_gobo_sliders_box.isHidden()
+
+            assert len(docker._sheet._c_mat_btns) == 10
+            docker._sheet.set_active_tab("material")
+            app.processEvents()
+            docker._sheet._c_mat_btns["toon"].click()
+            app.processEvents()
+            assert not docker._sheet._c_toon_box.isHidden()
+            assert docker._sheet._c_matcap_box.isHidden()
+
+            docker._sheet._c_mat_btns["matcap"].click()
+            app.processEvents()
+            assert not docker._sheet._c_matcap_box.isHidden()
+            assert not docker._sheet._a_matcap_banner.isHidden()
+            assert not docker._top_bar._btn_gizmo.isEnabled()
+            assert not docker._value_hud._adv_term.isEnabled()
+            assert not docker._sheet._c_form_cast_btn.isEnabled()
+            assert not docker._viewport._gizmos_enabled
+
+            # Ensure every Adv tab keeps minimumSizeHint().width() <= 320 even with Gobo & MatCap active
+            for tab_id, page_layout in docker._sheet._tab_pages.items():
+                page_widget = page_layout.parentWidget()
+                assert page_widget is not None
+                assert page_widget.minimumSizeHint().width() <= 320, f"{tab_id} overflowed 320px"
+
+            # Return to Matte Clay and confirm gizmos/terminator re-enable
+            docker._sheet._c_mat_btns["matte_clay"].click()
+            app.processEvents()
+            assert docker._top_bar._btn_gizmo.isEnabled()
+            assert docker._value_hud._adv_term.isEnabled()
+            assert docker._viewport._gizmos_enabled
+        finally:
+            if docker is not None:
+                docker.close()
+                docker._shutdown_bridge()
+            if prev_appdata is None:
+                os.environ.pop("APPDATA", None)
+            else:
+                os.environ["APPDATA"] = prev_appdata

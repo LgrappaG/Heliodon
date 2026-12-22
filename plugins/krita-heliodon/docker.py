@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable
@@ -82,6 +83,7 @@ from .qt_compat import (
     exec_menu,
     make_inter_font,
     mime_urls_to_paths,
+    pyqtSignal,
     qimage_byte_count,
     text_width,
     wheel_delta_y,
@@ -89,6 +91,7 @@ from .qt_compat import (
 from .state_sync import (
     HDRI_EXTS,
     MESH_EXTS,
+    PNG_EXTS,
     KritaUiPrefs,
     StateMutator,
     default_data_dir,
@@ -96,6 +99,7 @@ from .state_sync import (
     export_presets_bundle_json,
     import_presets_bundle_json,
     list_user_models,
+    sanitize_asset_id,
     stage_imported_model,
     user_models_dir,
 )
@@ -303,7 +307,7 @@ class ViewportWidget(QWidget):
 
     def dragEnterEvent(self, ev: object) -> None:
         paths = mime_urls_to_paths(ev.mimeData() if hasattr(ev, "mimeData") else None)
-        if any(p.suffix.lower() in (MESH_EXTS | HDRI_EXTS) for p in paths):
+        if any(p.suffix.lower() in (MESH_EXTS | HDRI_EXTS | PNG_EXTS) for p in paths):
             self._drop_hover = True
             self.update()
             if hasattr(ev, "acceptProposedAction"):
@@ -319,7 +323,7 @@ class ViewportWidget(QWidget):
         paths = [
             p
             for p in mime_urls_to_paths(ev.mimeData() if hasattr(ev, "mimeData") else None)
-            if p.suffix.lower() in (MESH_EXTS | HDRI_EXTS)
+            if p.suffix.lower() in (MESH_EXTS | HDRI_EXTS | PNG_EXTS)
         ]
         if paths:
             if hasattr(ev, "acceptProposedAction"):
@@ -797,6 +801,8 @@ class _OverlayStage(QWidget):
 class HeliodonDocker(KritaDockBase):
     """Embedded Krita docker (`320px` min, mobile overlay + full 5-tab PC parity)."""
 
+    _png_job_ready = pyqtSignal(str, object, str)
+
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle("Heliodon")
@@ -815,6 +821,9 @@ class HeliodonDocker(KritaDockBase):
         self._overlay_active = False
         self._canvas_overlay: CanvasOverlayWindow | None = None
         self._pending_snap_job: tuple[int, str, float] | None = None
+        self._png_job_in_flight = False
+        self._png_worker_thread: threading.Thread | None = None
+        self._shutting_down = False
         self._presets_dirty = True
         self._models_dirty = True
         self._cached_presets: list[dict[str, Any]] = []
@@ -954,6 +963,10 @@ class HeliodonDocker(KritaDockBase):
         self._paste_ref_strip.stamp_requested.connect(lambda: self._begin_async_snapshot("stamp"))
         self._paste_ref_strip.copy_requested.connect(lambda: self._begin_async_snapshot("copy"))
         self._paste_ref_strip.save_requested.connect(lambda: self._begin_async_snapshot("save"))
+        self._paste_ref_strip.copy_contact_sheet_requested.connect(lambda: self._begin_async_snapshot("contact_copy"))
+        self._paste_ref_strip.save_contact_sheet_requested.connect(lambda: self._begin_async_snapshot("contact_save"))
+        self._paste_ref_strip.paste_contact_sheet_requested.connect(lambda: self._begin_async_snapshot("contact_paste"))
+        self._paste_ref_strip.load_png_card_requested.connect(self._on_load_png_card_dialog)
         self._paste_ref_strip.dismiss_clicked.connect(self._dismiss_paste_strip)
 
         # 4. Floating Value HUD (visible when sheet collapsed and enabled)
@@ -983,6 +996,11 @@ class HeliodonDocker(KritaDockBase):
         self._sheet.asset_selected.connect(self._on_select_asset)
         self._sheet.import_mesh_requested.connect(self._on_import_mesh_dialog)
         self._sheet.import_hdri_requested.connect(self._on_import_hdri_dialog)
+        self._sheet.gobo_png_import_requested.connect(self._on_import_gobo_png_dialog)
+        self._sheet.gobo_png_clear_requested.connect(self._on_clear_gobo_png)
+        self._sheet.matcap_png_import_requested.connect(self._on_import_matcap_png_dialog)
+        self._sheet.matcap_png_clear_requested.connect(self._on_clear_matcap_png)
+        self._sheet.png_card_load_requested.connect(self._on_load_png_card_dialog)
         self._sheet.delete_user_model_requested.connect(self._on_delete_user_model)
         self._sheet.camera_slot_save_requested.connect(self._on_save_camera_slot)
         self._sheet.camera_slot_recall_requested.connect(self._on_recall_camera_slot)
@@ -1013,6 +1031,7 @@ class HeliodonDocker(KritaDockBase):
         self._snap_timer = QTimer(self)
         self._snap_timer.setInterval(15)
         self._snap_timer.timeout.connect(self._poll_async_snapshot)
+        self._png_job_ready.connect(self._on_png_job_ready)
 
         self._setup_watchers()
         self._apply_theme_and_mode()
@@ -1226,12 +1245,14 @@ class HeliodonDocker(KritaDockBase):
             self._apply_theme_and_mode()
 
         gizmos_vis = bool(ui.get("gizmos_visible", True))
+        is_matcap = str(state.get("material", {}).get("preset", "matte_clay")) == "matcap"
+        eff_gizmos = gizmos_vis and not is_matcap
         gray_bg = bool(ui.get("calibrated_gray_backdrop", False)) or self._theme == "editorial_light"
         self._viewport.set_bg_hex("#808080" if gray_bg else "#1D1F24")
         self._viewport.set_camera_locked(bool(cam.get("locked", False)))
         self._viewport.set_flip_h(bool(cam.get("flip_h", False)))
         self._viewport.set_invert_orbit_x(self._prefs.invert_orbit_x)
-        self._viewport.set_gizmos_enabled(gizmos_vis)
+        self._viewport.set_gizmos_enabled(eff_gizmos)
         self._gray_frame.set_active(bool(ui.get("calibrated_gray_frame", False)))
 
         self._top_bar.sync_state(state, self._eyedropper_on)
@@ -1242,7 +1263,7 @@ class HeliodonDocker(KritaDockBase):
         self._sheet.sync_from_state(state, presets, models)
         self._sheet.set_overlay_active(self._overlay_active)
         if self._canvas_overlay is not None:
-            self._canvas_overlay.set_gizmos_visible(gizmos_vis)
+            self._canvas_overlay.set_gizmos_visible(eff_gizmos)
 
         if live_sync and not self._sync_timer.isActive():
             self._sync_timer.start()
@@ -1565,7 +1586,8 @@ class HeliodonDocker(KritaDockBase):
         self._sheet.set_overlay_active(True)
         try:
             st = self._bridge.export_state()
-            ov.set_gizmos_visible(bool(st.get("ui", {}).get("gizmos_visible", True)))
+            is_matcap = str(st.get("material", {}).get("preset", "matte_clay")) == "matcap"
+            ov.set_gizmos_visible(bool(st.get("ui", {}).get("gizmos_visible", True)) and not is_matcap)
         except FormCoreError:
             pass
         ov.show()
@@ -1711,6 +1733,12 @@ class HeliodonDocker(KritaDockBase):
                     ],
                     "hemisphere": {"enabled": False, "sky_hex": "#BFD7FF", "ground_hex": "#4A3F35", "intensity": 0.35},
                     "shadow_blocker": {"enabled": False, "azimuth_deg": -35.0, "elevation_deg": 25.0, "size": 0.55},
+                    "gobo_mode": "off",
+                    "gobo_scale": 1.0,
+                    "gobo_rotation_deg": 0.0,
+                    "gobo_softness": 0.25,
+                    "gobo_asset_id": None,
+                    "warm_key_cool_bounce_lock": False,
                 },
                 "material": {
                     "preset": "matte_clay",
@@ -1721,6 +1749,13 @@ class HeliodonDocker(KritaDockBase):
                     "fresnel_rim_weight": 0.0,
                     "planar_shading": False,
                     "sss_scatter_hex": "#E03D24",
+                    "toon_steps": 3,
+                    "toon_hardness": 0.85,
+                    "matcap_preset_id": 0,
+                    "matcap_asset_id": None,
+                    "hair_anisotropy": 0.72,
+                    "cloth_sheen": 0.65,
+                    "ceramic_clearcoat": 0.85,
                 },
                 "value_study": {
                     "tonemap": "agx",
@@ -1730,6 +1765,7 @@ class HeliodonDocker(KritaDockBase):
                     "terminator_color_hex": "#3A748A",
                     "squint_enabled": False,
                     "squint_amount": 0.65,
+                    "form_vs_cast_shadow_mode": False,
                 },
                 "canvas_sample": {
                     "active": False,
@@ -1792,6 +1828,9 @@ class HeliodonDocker(KritaDockBase):
 
     def _import_path(self, path: Path) -> None:
         ext = path.suffix.lower()
+        if ext in PNG_EXTS:
+            self._import_png_card_path(path)
+            return
         try:
             self._bridge.begin_gesture()
             if ext in MESH_EXTS:
@@ -1805,6 +1844,120 @@ class HeliodonDocker(KritaDockBase):
             pass
         self._sync_ui_from_bridge()
         self._schedule_live_sync_write()
+
+    def _import_png_card_path(self, path: Path) -> None:
+        try:
+            if not path.is_file() or path.stat().st_size > 32 * 1024 * 1024:
+                self._viewport.show_toast("PNG file invalid or exceeds 32 MiB")
+                return
+            png_bytes = path.read_bytes()
+            restored = self._bridge.parse_png_state(png_bytes)
+        except (FormCoreError, OSError):
+            self._viewport.show_toast("Failed to read PNG Preset Card")
+            return
+        if restored is None:
+            self._viewport.show_toast("PNG contains no Heliodon scene card")
+            return
+
+        def _apply_card(s: dict[str, Any]) -> dict[str, Any]:
+            cur_ui = s.get("ui", {})
+            next_ui = restored.get("ui", {})
+            restored["ui"] = {
+                **next_ui,
+                "theme": cur_ui.get("theme", next_ui.get("theme", self._theme)),
+                "mode": cur_ui.get("mode", next_ui.get("mode", self._mode)),
+            }
+            return restored
+
+        self._on_state_patch(_apply_card, True)
+        self._viewport.show_toast(f"Restored PNG Card ({path.name})")
+
+    def _on_load_png_card_dialog(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Load PNG Preset Card", "", "PNG Image (*.png)"
+        )
+        if path:
+            self._import_png_card_path(Path(path))
+
+    def _on_import_gobo_png_dialog(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Import Monochrome Gobo PNG", "", "PNG Image (*.png)"
+        )
+        if not path:
+            return
+        p = Path(path)
+        try:
+            if not p.is_file() or p.stat().st_size > 32 * 1024 * 1024:
+                self._viewport.show_toast("Gobo PNG exceeds 32 MiB limit")
+                return
+            aid = f"custom_gobo_{sanitize_asset_id(p.stem)}"[:64]
+            self._bridge.load_gobo_png(p.read_bytes(), aid)
+        except (FormCoreError, OSError):
+            self._viewport.show_toast("Failed to load Gobo PNG")
+            return
+        self._on_state_patch(
+            lambda s: {
+                **s,
+                "lighting": {**s.get("lighting", {}), "gobo_mode": "custom", "gobo_asset_id": aid},
+            },
+            True,
+        )
+        self._viewport.show_toast(f"Loaded Gobo PNG ({p.name})")
+
+    def _on_clear_gobo_png(self) -> None:
+        try:
+            self._bridge.clear_gobo_png()
+        except FormCoreError:
+            pass
+        self._on_state_patch(
+            lambda s: {
+                **s,
+                "lighting": {
+                    **s.get("lighting", {}),
+                    "gobo_mode": "off" if s.get("lighting", {}).get("gobo_mode") == "custom" else s.get("lighting", {}).get("gobo_mode", "off"),
+                    "gobo_asset_id": None,
+                },
+            },
+            True,
+        )
+
+    def _on_import_matcap_png_dialog(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Import MatCap Sphere PNG", "", "PNG Image (*.png)"
+        )
+        if not path:
+            return
+        p = Path(path)
+        try:
+            if not p.is_file() or p.stat().st_size > 32 * 1024 * 1024:
+                self._viewport.show_toast("MatCap PNG exceeds 32 MiB limit")
+                return
+            aid = f"custom_matcap_{sanitize_asset_id(p.stem)}"[:64]
+            self._bridge.load_matcap_png(p.read_bytes(), aid)
+        except (FormCoreError, OSError):
+            self._viewport.show_toast("Failed to load MatCap PNG")
+            return
+        self._on_state_patch(
+            lambda s: {
+                **s,
+                "material": {**s.get("material", {}), "preset": "matcap", "matcap_asset_id": aid},
+            },
+            True,
+        )
+        self._viewport.show_toast(f"Loaded MatCap PNG ({p.name})")
+
+    def _on_clear_matcap_png(self) -> None:
+        try:
+            self._bridge.clear_matcap_png()
+        except FormCoreError:
+            pass
+        self._on_state_patch(
+            lambda s: {
+                **s,
+                "material": {**s.get("material", {}), "matcap_asset_id": None},
+            },
+            True,
+        )
 
     def _on_files_dropped(self, paths: list[Path]) -> None:
         for p in paths:
@@ -1960,6 +2113,29 @@ class HeliodonDocker(KritaDockBase):
         self._relayout_active_host()
 
     def _begin_async_snapshot(self, mode: str) -> None:
+        if self._shutting_down:
+            return
+        if mode in ("paste", "stamp", "copy", "save", "contact_copy", "contact_save", "contact_paste"):
+            if self._png_job_in_flight:
+                return
+            self._png_job_in_flight = True
+
+            def _worker() -> None:
+                try:
+                    if mode.startswith("contact_"):
+                        data = self._bridge.render_contact_sheet_png(512, 512, transparent_bg=True)
+                    else:
+                        data = self._bridge.export_png_with_state(768, 768, transparent_bg=True)
+                    if not self._shutting_down:
+                        self._png_job_ready.emit(mode, data, "")
+                except Exception as exc:
+                    if not self._shutting_down:
+                        self._png_job_ready.emit(mode, None, str(exc))
+
+            t = threading.Thread(target=_worker, daemon=True)
+            self._png_worker_thread = t
+            t.start()
+            return
         if self._pending_snap_job is not None:
             _jid, _pmode, started_at = self._pending_snap_job
             if (time.monotonic() - started_at) < 15.0:
@@ -1972,6 +2148,31 @@ class HeliodonDocker(KritaDockBase):
                 self._snap_timer.start()
         except FormCoreError:
             pass
+
+    def _on_png_job_ready(self, mode: str, png_bytes: object, err_msg: str) -> None:
+        self._png_job_in_flight = False
+        self._png_worker_thread = None
+        if self._shutting_down:
+            return
+        if not isinstance(png_bytes, (bytes, bytearray)) or err_msg:
+            if err_msg:
+                self._viewport.show_toast("PNG export failed")
+            return
+        raw = bytes(png_bytes)
+        if mode in ("paste", "contact_paste"):
+            self._finish_paste_as_ref(raw)
+        elif mode == "stamp":
+            self._finish_stamp_paint_layer(raw)
+        elif mode == "copy":
+            self._finish_copy_png(raw)
+            self._viewport.show_toast("Copied PNG (with Scene Card)")
+        elif mode == "contact_copy":
+            self._finish_copy_png(raw)
+            self._viewport.show_toast("Copied 3-Slot Contact Sheet")
+        elif mode == "save":
+            self._finish_save_png(raw, default_name="heliodon_ref.png", title="Save PNG (Scene Card)")
+        elif mode == "contact_save":
+            self._finish_save_png(raw, default_name="heliodon_contact_sheet.png", title="Save 3-Slot Contact Sheet")
 
     def _poll_async_snapshot(self) -> None:
         if self._pending_snap_job is None:
@@ -2021,9 +2222,15 @@ class HeliodonDocker(KritaDockBase):
         if app is not None:
             app.clipboard().setMimeData(mime)  # type: ignore[union-attr]
 
-    def _finish_save_png(self, png_bytes: bytes) -> None:
+    def _finish_save_png(
+        self,
+        png_bytes: bytes,
+        *,
+        default_name: str = "heliodon_ref.png",
+        title: str = "Save Transparent PNG",
+    ) -> None:
         path, _ = QFileDialog.getSaveFileName(
-            self, "Save Transparent PNG", "heliodon_ref.png", "PNG Image (*.png)"
+            self, title, default_name, "PNG Image (*.png)"
         )
         if path:
             try:
@@ -2108,6 +2315,7 @@ class HeliodonDocker(KritaDockBase):
         super().closeEvent(ev)  # type: ignore[arg-type]
 
     def _shutdown_bridge(self) -> None:
+        self._shutting_down = True
         if self._overlay_active:
             self._exit_canvas_overlay()
         if self._prefs_save_timer.isActive():
@@ -2120,4 +2328,9 @@ class HeliodonDocker(KritaDockBase):
         self._sync_timer.stop()
         self._snap_timer.stop()
         self._viewport.stop_timers()
+        worker = self._png_worker_thread
+        if worker is not None and worker.is_alive():
+            worker.join(timeout=2.0)
+        self._png_worker_thread = None
+        self._png_job_in_flight = False
         self._bridge.close()

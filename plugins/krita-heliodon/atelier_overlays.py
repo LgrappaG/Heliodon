@@ -46,6 +46,7 @@ from .state_sync import (
     BUILTIN_HEAD_MODELS,
     PRIMITIVE_MODELS,
     UserModelInfo,
+    middle_truncate,
     short_asset_label,
     short_material_label,
 )
@@ -180,10 +181,17 @@ class AtelierTopBar(QWidget):
     def sync_state(self, state: dict[str, Any], eyedropper_active: bool) -> None:
         asset_id = str(state.get("asset", {}).get("asset_id", "proc_sphere"))
         mat_preset = str(state.get("material", {}).get("preset", "matte_clay"))
+        is_matcap = mat_preset == "matcap"
         gizmos_visible = bool(state.get("ui", {}).get("gizmos_visible", True))
-        self._asset_lbl.setText(short_asset_label(asset_id))
+        self._asset_lbl.setText(middle_truncate(short_asset_label(asset_id), 16))
         self._mat_lbl.setText(short_material_label(mat_preset))
-        self._btn_gizmo.setChecked(gizmos_visible)
+        self._btn_gizmo.setEnabled(not is_matcap)
+        self._btn_gizmo.setChecked(gizmos_visible and not is_matcap)
+        self._btn_gizmo.setToolTip(
+            "Light Gizmos disabled in MatCap (baked lighting)"
+            if is_matcap
+            else "Toggle Light Gizmos (G)"
+        )
         self._btn_pick.setChecked(eyedropper_active)
         self._apply_icons()
 
@@ -280,6 +288,10 @@ class PasteRefStrip(QFrame):
     stamp_requested = pyqtSignal()
     copy_requested = pyqtSignal()
     save_requested = pyqtSignal()
+    copy_contact_sheet_requested = pyqtSignal()
+    save_contact_sheet_requested = pyqtSignal()
+    paste_contact_sheet_requested = pyqtSignal()
+    load_png_card_requested = pyqtSignal()
     dismiss_clicked = pyqtSignal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -349,13 +361,27 @@ class PasteRefStrip(QFrame):
     def _open_more_menu(self) -> None:
         menu = QMenu(self)
         act_copy = menu.addAction("Copy Transparent PNG")
-        act_save = menu.addAction("Save PNG...")
+        act_copy_sheet = menu.addAction("Copy 3-Slot Contact Sheet")
+        act_paste_sheet = menu.addAction("Paste 3-Slot Contact Sheet")
+        menu.addSeparator()
+        act_save = menu.addAction("Save PNG (Scene Card)…")
+        act_save_sheet = menu.addAction("Save 3-Slot Contact Sheet…")
+        menu.addSeparator()
+        act_load_card = menu.addAction("Load PNG Preset Card…")
         gpos = self._btn_more.mapToGlobal(QPoint(0, self._btn_more.height()))
         chosen = exec_menu(menu, gpos)
         if chosen == act_copy:
             self.copy_requested.emit()
+        elif chosen == act_copy_sheet:
+            self.copy_contact_sheet_requested.emit()
+        elif chosen == act_paste_sheet:
+            self.paste_contact_sheet_requested.emit()
         elif chosen == act_save:
             self.save_requested.emit()
+        elif chosen == act_save_sheet:
+            self.save_contact_sheet_requested.emit()
+        elif chosen == act_load_card:
+            self.load_png_card_requested.emit()
 
     def set_opacity(self, pct: int) -> None:
         self._opacity_slider.set_value(float(max(10, min(100, int(pct)))), emit=False)
@@ -597,6 +623,7 @@ class AtelierValueHud(QFrame):
 
         vs = state.get("value_study", {})
         ui = state.get("ui", {})
+        is_matcap = str(state.get("material", {}).get("preset", "matte_clay")) == "matcap"
         vm = str(vs.get("value_mode", "off"))
         for k, btn in self._mode_btns.items():
             btn.setChecked(k == vm)
@@ -607,7 +634,11 @@ class AtelierValueHud(QFrame):
 
         self._simple_squint.setChecked(squint_on)
         self._adv_squint.setChecked(squint_on)
-        self._adv_term.setChecked(term_on)
+        self._adv_term.setEnabled(not is_matcap)
+        self._adv_term.setChecked(term_on and not is_matcap)
+        self._adv_term.setToolTip(
+            "Terminator disabled in MatCap (baked lighting)" if is_matcap else "Toggle Shadow Terminator (T)"
+        )
         self._simple_n5.setChecked(gray_on)
         self._adv_n5.setChecked(gray_on)
         self._refresh_icons()
@@ -679,8 +710,9 @@ class ModelSwitcherPopover(OverlayPopover):
                 row = QHBoxLayout()
                 row.setContentsMargins(0, 0, 0, 0)
                 row.setSpacing(4)
-                btn = QPushButton(um.filename)
+                btn = QPushButton(middle_truncate(um.filename, 24))
                 btn.setObjectName("PopoverRowBtn")
+                btn.setToolTip(um.filename)
                 btn.setCheckable(True)
                 btn.setChecked(self._asset_id == um.asset_id)
                 btn.setCursor(CURSOR_POINTING)

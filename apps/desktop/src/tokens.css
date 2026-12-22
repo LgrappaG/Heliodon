@@ -43,6 +43,9 @@
   --pill-warm-fg: #D9A462;
   --pill-clip-bg: #342023;
   --pill-clip-fg: #E07A7A;
+  --hairline-alpha: oklch(1 0 0 / 0.10);
+  --hairline-strong-alpha: oklch(1 0 0 / 0.16);
+  --surface-top-rim: oklch(1 0 0 / 0.08);
 }
 
 [data-theme="editorial_light"] {
@@ -69,6 +72,9 @@
   --pill-warm-fg: #784D18;
   --pill-clip-bg: #CEBABA;
   --pill-clip-fg: #8A2424;
+  --hairline-alpha: oklch(0.18 0.01 250 / 0.14);
+  --hairline-strong-alpha: oklch(0.18 0.01 250 / 0.22);
+  --surface-top-rim: oklch(1 0 0 / 0.45);
 }
 
 :root {
@@ -89,7 +95,10 @@
   --control-height: 32px;
   --control-font: 13px;
   --ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
   --dur-fast: 140ms;
+  --dur-press: 150ms;
+  --dur-popover: 170ms;
   --dur-panel: 200ms;
 }
 
@@ -130,5 +139,10 @@ body,
   *::after {
     transition-duration: 0.01ms !important;
     animation-duration: 0.01ms !important;
+  }
+
+  button:active:not(:disabled) {
+    scale: 1 !important;
+    transform: none !important;
   }
 }

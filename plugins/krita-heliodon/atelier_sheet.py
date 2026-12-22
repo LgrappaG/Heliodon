@@ -20,15 +20,18 @@ from .atelier_widgets import (
 )
 from .qt_compat import (
     ALIGN_VCENTER,
+    ANTIALIASING,
     CURSOR_POINTING,
     EASING_OUT_CUBIC,
     FONT_WEIGHT_SEMIBOLD,
     LEFT_BUTTON,
     NO_FRAME,
+    NO_PEN,
     NO_SCROLLBAR,
     POLICY_EXPANDING,
     SCROLLBAR_AS_NEEDED,
     WA_STYLED_BG,
+    QBrush,
     QCheckBox,
     QColor,
     QComboBox,
@@ -41,6 +44,8 @@ from .qt_compat import (
     QPainter,
     QPixmap,
     QPushButton,
+    QRadialGradient,
+    QRectF,
     QScrollArea,
     QSize,
     QStackedWidget,
@@ -56,17 +61,23 @@ from .state_sync import (
     BUILTIN_HEAD_MODELS,
     CLASSIC_PRESETS,
     CLAY_SWATCHES,
+    GOBO_MODES,
     HDRIS,
     LENSES,
     LIGHT_KINDS,
+    MATCAP_PRESETS,
     MATERIALS,
     PRIMITIVE_MODELS,
+    SIMPLE_MATERIALS,
     VALUE_MODES_SIMPLE,
     UserModelInfo,
+    complementary_bounce_kelvin,
     friendly_light_name,
     hex_to_linear_rgb,
     kelvin_to_srgb_hex,
+    middle_truncate,
     resolve_light_display_hex,
+    sync_warm_key_cool_bounce,
 )
 from .theme import get_palette
 
@@ -89,6 +100,71 @@ def _swatch_icon(hex_color: str, border_hex: str, size: int = 10) -> QIcon:
     p.drawRoundedRect(0, 0, size - 1, size - 1, 2, 2)
     p.end()
     return QIcon(pm)
+
+
+def _gobo_tile_icon(mode: str, size: int = 20) -> QIcon:
+    pix = QPixmap(size, size)
+    pix.fill(QColor("#181A1D"))
+    p = QPainter(pix)
+    p.setRenderHint(ANTIALIASING, True)
+    p.setPen(NO_PEN)
+    light = QColor("#ECEEF0")
+    dark = QColor("#212428")
+    if mode == "window":
+        p.setBrush(light)
+        half = (size - 6) * 0.5
+        p.drawRect(QRectF(2, 2, half, half))
+        p.drawRect(QRectF(4 + half, 2, half, half))
+        p.drawRect(QRectF(2, 4 + half, half, half))
+        p.drawRect(QRectF(4 + half, 4 + half, half, half))
+    elif mode == "blinds":
+        p.setBrush(light)
+        step = size / 4.0
+        for row in range(4):
+            p.drawRect(QRectF(1.5, 1.5 + row * step, size - 3.0, step * 0.52))
+    elif mode == "foliage":
+        p.fillRect(0, 0, size, size, light)
+        p.setBrush(dark)
+        p.drawEllipse(QRectF(size * 0.10, size * 0.14, size * 0.38, size * 0.28))
+        p.drawEllipse(QRectF(size * 0.48, size * 0.18, size * 0.40, size * 0.30))
+        p.drawEllipse(QRectF(size * 0.22, size * 0.52, size * 0.42, size * 0.30))
+        p.drawEllipse(QRectF(size * 0.56, size * 0.58, size * 0.32, size * 0.26))
+    else:  # arch
+        p.setBrush(light)
+        p.drawEllipse(QRectF(size * 0.22, size * 0.12, size * 0.56, size * 0.56))
+        p.drawRect(QRectF(size * 0.22, size * 0.40, size * 0.56, size * 0.48))
+    p.end()
+    return QIcon(pix)
+
+
+def _matcap_sphere_icon(preset_id: int, size: int = 20) -> QIcon:
+    pix = QPixmap(size, size)
+    pix.fill(QColor(0, 0, 0, 0))
+    p = QPainter(pix)
+    p.setRenderHint(ANTIALIASING, True)
+    p.setPen(NO_PEN)
+    grad = QRadialGradient(size * 0.35, size * 0.32, size * 0.62)
+    if preset_id == 1:  # Warm Terracotta
+        grad.setColorAt(0.0, QColor("#E79B74"))
+        grad.setColorAt(0.55, QColor("#BA6444"))
+        grad.setColorAt(1.0, QColor("#52291E"))
+    elif preset_id == 2:  # Satin Ceramic
+        grad.setColorAt(0.0, QColor("#FFFFFF"))
+        grad.setColorAt(0.32, QColor("#A9BDC5"))
+        grad.setColorAt(0.75, QColor("#546A75"))
+        grad.setColorAt(1.0, QColor("#2B3942"))
+    elif preset_id == 3:  # Brushed Bronze
+        grad.setColorAt(0.0, QColor("#F4C892"))
+        grad.setColorAt(0.45, QColor("#B17946"))
+        grad.setColorAt(1.0, QColor("#472B17"))
+    else:  # 0: Plaster Clay
+        grad.setColorAt(0.0, QColor("#ECECE8"))
+        grad.setColorAt(0.5, QColor("#B8B5AF"))
+        grad.setColorAt(1.0, QColor("#555350"))
+    p.setBrush(QBrush(grad))
+    p.drawEllipse(QRectF(1.0, 1.0, size - 2.0, size - 2.0))
+    p.end()
+    return QIcon(pix)
 
 
 def _light_tone(kind: str) -> str:
@@ -188,6 +264,11 @@ class AtelierInspectorSheet(QFrame):
     asset_selected = pyqtSignal(str)
     import_mesh_requested = pyqtSignal()
     import_hdri_requested = pyqtSignal()
+    gobo_png_import_requested = pyqtSignal()
+    gobo_png_clear_requested = pyqtSignal()
+    matcap_png_import_requested = pyqtSignal()
+    matcap_png_clear_requested = pyqtSignal()
+    png_card_load_requested = pyqtSignal()
     delete_user_model_requested = pyqtSignal(str)
 
     camera_slot_save_requested = pyqtSignal(int)
@@ -209,6 +290,8 @@ class AtelierInspectorSheet(QFrame):
         self._detent = "collapsed"
         self._active_tab = "lighting"
         self._selected_light_id = "key_1"
+        self._user_search_text = ""
+        self._preset_search_text = ""
         self._syncing = False
         self._state: dict[str, Any] = {}
         self._presets: list[dict[str, Any]] = []
@@ -471,8 +554,8 @@ class AtelierInspectorSheet(QFrame):
 
     def _selected_light_index(self) -> int:
         lights = self._state.get("lighting", {}).get("lights", [])
-        for i, l in enumerate(lights):
-            if l.get("id") == self._selected_light_id:
+        for i, light in enumerate(lights):
+            if light.get("id") == self._selected_light_id:
                 return i
         return 0
 
@@ -552,8 +635,11 @@ class AtelierInspectorSheet(QFrame):
         for w in (self._s_kelvin, self._s_intensity, self._s_azimuth, self._s_elevation):
             lay.addWidget(w)
 
+        self._s_warm_bounce = QCheckBox("Warm Key ↔ Cool Bounce")
+        self._s_warm_bounce.toggled.connect(self._on_warm_bounce_toggled)
         self._s_gizmo_always = QCheckBox("Keep Gizmos Always Visible")
         self._s_gizmo_always.toggled.connect(lambda chk: self._emit_patch(self._patch_ui({"gizmos_auto_hide": not chk})))
+        lay.addWidget(self._s_warm_bounce)
         lay.addWidget(self._s_gizmo_always)
 
         lay.addWidget(make_hairline())
@@ -569,16 +655,17 @@ class AtelierInspectorSheet(QFrame):
         m_grid = QGridLayout()
         m_grid.setSpacing(4)
         self._s_mat_btns: dict[str, QPushButton] = {}
-        for idx, mat in enumerate(MATERIALS):
-            btn = QPushButton(mat["label"])
+        for idx, mat in enumerate(SIMPLE_MATERIALS):
+            btn = QPushButton(mat["short"] if len(SIMPLE_MATERIALS) > 4 else mat["label"])
             btn.setObjectName("OptionButton")
             btn.setCheckable(True)
+            btn.setMinimumWidth(0)
             btn.setCursor(CURSOR_POINTING)
             btn.clicked.connect(
                 lambda _c=False, mid=mat["id"]: self._select_material(mid, open_custom_picker=(mid == "custom"))
             )
             self._s_mat_btns[mat["id"]] = btn
-            m_grid.addWidget(btn, idx // 2, idx % 2)
+            m_grid.addWidget(btn, idx // 3, idx % 3)
         lay.addLayout(m_grid)
 
         sw_row = QHBoxLayout()
@@ -626,6 +713,12 @@ class AtelierInspectorSheet(QFrame):
     def _build_light_tab(self) -> None:
         lay = self._tab_pages["lighting"]
 
+        self._a_matcap_banner = QLabel("MatCap active — lights & terminator paused.")
+        self._a_matcap_banner.setObjectName("MutedHint")
+        self._a_matcap_banner.setWordWrap(True)
+        self._a_matcap_banner.setVisible(False)
+        lay.addWidget(self._a_matcap_banner)
+
         lay.addWidget(make_section_title("Classic Presets"))
         p_grid = QGridLayout()
         p_grid.setSpacing(4)
@@ -634,11 +727,16 @@ class AtelierInspectorSheet(QFrame):
             btn = QPushButton(p["label"])
             btn.setObjectName("OptionButton")
             btn.setCheckable(True)
+            btn.setMinimumWidth(0)
             btn.setCursor(CURSOR_POINTING)
             btn.clicked.connect(lambda _c=False, pid=p["id"]: self._apply_classic(pid))
             self._a_preset_btns[p["id"]] = btn
             p_grid.addWidget(btn, idx // 3, idx % 3)
         lay.addLayout(p_grid)
+
+        self._a_warm_bounce = QCheckBox("Warm Key ↔ Cool Bounce")
+        self._a_warm_bounce.toggled.connect(self._on_warm_bounce_toggled)
+        lay.addWidget(self._a_warm_bounce)
 
         lay.addWidget(make_hairline())
         rig_head = QHBoxLayout()
@@ -704,6 +802,73 @@ class AtelierInspectorSheet(QFrame):
         self._a_gizmo_show.toggled.connect(lambda chk: self._emit_patch(self._patch_ui({"gizmos_visible": chk})))
         lay.addWidget(self._a_gizmo_always)
         lay.addWidget(self._a_gizmo_show)
+
+        # Gobo Projection (4-tile grid + custom PNG + conditional sliders)
+        lay.addWidget(make_hairline())
+        gobo_head = QHBoxLayout()
+        gobo_head.setSpacing(4)
+        gobo_head.addWidget(make_section_title("Gobo Projection"), 1)
+        self._a_gobo_off_btn = QPushButton("Off")
+        self._a_gobo_off_btn.setObjectName("MiniToggle")
+        self._a_gobo_off_btn.setCheckable(True)
+        self._a_gobo_off_btn.setCursor(CURSOR_POINTING)
+        self._a_gobo_off_btn.clicked.connect(lambda: self._emit_patch(self._patch_lighting({"gobo_mode": "off"}), True))
+        self._a_gobo_png_btn = QPushButton("PNG…")
+        self._a_gobo_png_btn.setObjectName("MiniToggle")
+        self._a_gobo_png_btn.setCursor(CURSOR_POINTING)
+        self._a_gobo_png_btn.clicked.connect(self.gobo_png_import_requested.emit)
+        self._a_gobo_clear_btn = QPushButton("×")
+        self._a_gobo_clear_btn.setObjectName("MiniToggle")
+        self._a_gobo_clear_btn.setFixedWidth(22)
+        self._a_gobo_clear_btn.setCursor(CURSOR_POINTING)
+        self._a_gobo_clear_btn.setVisible(False)
+        self._a_gobo_clear_btn.clicked.connect(self.gobo_png_clear_requested.emit)
+        gobo_head.addWidget(self._a_gobo_off_btn)
+        gobo_head.addWidget(self._a_gobo_png_btn)
+        gobo_head.addWidget(self._a_gobo_clear_btn)
+        lay.addLayout(gobo_head)
+
+        gobo_grid = QGridLayout()
+        gobo_grid.setSpacing(4)
+        self._a_gobo_btns: dict[str, QPushButton] = {}
+        for idx, (gid, glabel) in enumerate(GOBO_MODES):
+            btn = QPushButton(glabel[:5] if glabel == "Foliage" else glabel)
+            btn.setObjectName("OptionButton")
+            btn.setCheckable(True)
+            btn.setMinimumWidth(0)
+            btn.setStyleSheet("padding: 3px 2px; font-size: 10.5px;")
+            btn.setIcon(_gobo_tile_icon(gid, 16))
+            btn.setIconSize(QSize(16, 16))
+            btn.setCursor(CURSOR_POINTING)
+            btn.clicked.connect(
+                lambda _c=False, mode=gid: self._emit_patch(
+                    self._patch_lighting({"gobo_mode": "off" if self._state.get("lighting", {}).get("gobo_mode") == mode else mode}),
+                    True,
+                )
+            )
+            self._a_gobo_btns[gid] = btn
+            gobo_grid.addWidget(btn, 0, idx)
+        lay.addLayout(gobo_grid)
+
+        self._a_gobo_custom_lbl = QLabel("")
+        self._a_gobo_custom_lbl.setObjectName("MutedHint")
+        self._a_gobo_custom_lbl.setVisible(False)
+        lay.addWidget(self._a_gobo_custom_lbl)
+
+        self._a_gobo_sliders_box = QWidget()
+        gobo_sl_lay = QVBoxLayout(self._a_gobo_sliders_box)
+        gobo_sl_lay.setContentsMargins(0, 0, 0, 0)
+        gobo_sl_lay.setSpacing(6)
+        self._a_gobo_scale = ScrubSlider("Gobo Scale", 0.25, 4.0, 0.05, 1.0, decimals=2, unit="×")
+        self._a_gobo_rot = ScrubSlider("Gobo Rotation", 0.0, 360.0, 1.0, 0.0, unit="°")
+        self._a_gobo_soft = ScrubSlider("Gobo Softness", 0.0, 100.0, 1.0, 25.0, unit="%")
+        self._wire_scalar_slider(self._a_gobo_scale, FcParamId.GOBO_SCALE)
+        self._wire_scalar_slider(self._a_gobo_rot, FcParamId.GOBO_ROTATION_DEG)
+        self._wire_scalar_slider(self._a_gobo_soft, FcParamId.GOBO_SOFTNESS, 0.01)
+        for w in (self._a_gobo_scale, self._a_gobo_rot, self._a_gobo_soft):
+            gobo_sl_lay.addWidget(w)
+        self._a_gobo_sliders_box.setVisible(False)
+        lay.addWidget(self._a_gobo_sliders_box)
 
         # Hemisphere Bounce
         lay.addWidget(make_hairline())
@@ -867,6 +1032,13 @@ class AtelierInspectorSheet(QFrame):
         hint.setWordWrap(True)
         lay.addWidget(hint)
 
+        self._m_user_search = QLineEdit()
+        self._m_user_search.setObjectName("TextInput")
+        self._m_user_search.setPlaceholderText("Filter imported models…")
+        self._m_user_search.setVisible(False)
+        self._m_user_search.textChanged.connect(self._on_user_search_changed)
+        lay.addWidget(self._m_user_search)
+
         self._m_user_host = QWidget()
         self._m_user_layout = QVBoxLayout(self._m_user_host)
         self._m_user_layout.setContentsMargins(0, 0, 0, 0)
@@ -913,11 +1085,136 @@ class AtelierInspectorSheet(QFrame):
             btn = QPushButton(mat["label"])
             btn.setObjectName("OptionButton")
             btn.setCheckable(True)
+            btn.setMinimumWidth(0)
             btn.setCursor(CURSOR_POINTING)
             btn.clicked.connect(lambda _c=False, mid=mat["id"]: self._select_material(mid))
             self._c_mat_btns[mat["id"]] = btn
             m_grid.addWidget(btn, idx // 2, idx % 2)
         lay.addLayout(m_grid)
+
+        # Conditional Material Controls (Toon / Hair / Cloth / Ceramic / MatCap)
+        self._c_toon_box = QWidget()
+        toon_lay = QVBoxLayout(self._c_toon_box)
+        toon_lay.setContentsMargins(0, 4, 0, 0)
+        toon_lay.setSpacing(5)
+        toon_steps_row = QHBoxLayout()
+        toon_steps_row.setSpacing(3)
+        toon_steps_row.addWidget(make_label("Steps"), 1)
+        self._c_toon_step_btns: dict[int, QPushButton] = {}
+        for step_n in (2, 3, 4, 5, 6):
+            sb = QPushButton(str(step_n))
+            sb.setObjectName("MiniToggle")
+            sb.setCheckable(True)
+            sb.setMinimumWidth(0)
+            sb.setFixedWidth(26)
+            sb.setCursor(CURSOR_POINTING)
+            sb.clicked.connect(lambda _c=False, n=step_n: self._emit_patch(self._patch_mat({"toon_steps": n}), True))
+            self._c_toon_step_btns[step_n] = sb
+            toon_steps_row.addWidget(sb)
+        toon_lay.addLayout(toon_steps_row)
+        self._c_toon_hardness = ScrubSlider("Step Hardness", 0.0, 100.0, 1.0, 85.0, unit="%")
+        self._wire_scalar_slider(self._c_toon_hardness, FcParamId.TOON_HARDNESS, 0.01)
+        toon_lay.addWidget(self._c_toon_hardness)
+        self._c_toon_box.setVisible(False)
+        lay.addWidget(self._c_toon_box)
+
+        self._c_hair_box = QWidget()
+        hair_lay = QVBoxLayout(self._c_hair_box)
+        hair_lay.setContentsMargins(0, 4, 0, 0)
+        hair_lay.setSpacing(5)
+        self._c_hair_aniso = ScrubSlider("Hair Anisotropy", 0.0, 100.0, 1.0, 72.0, unit="%")
+        self._wire_scalar_slider(self._c_hair_aniso, FcParamId.HAIR_ANISOTROPY, 0.01)
+        hair_lay.addWidget(self._c_hair_aniso)
+        self._c_hair_box.setVisible(False)
+        lay.addWidget(self._c_hair_box)
+
+        self._c_cloth_box = QWidget()
+        cloth_lay = QVBoxLayout(self._c_cloth_box)
+        cloth_lay.setContentsMargins(0, 4, 0, 0)
+        cloth_lay.setSpacing(5)
+        self._c_cloth_sheen = ScrubSlider("Cloth Sheen", 0.0, 100.0, 1.0, 65.0, unit="%")
+        self._wire_scalar_slider(self._c_cloth_sheen, FcParamId.CLOTH_SHEEN, 0.01)
+        cloth_lay.addWidget(self._c_cloth_sheen)
+        self._c_cloth_box.setVisible(False)
+        lay.addWidget(self._c_cloth_box)
+
+        self._c_ceramic_box = QWidget()
+        cer_lay = QVBoxLayout(self._c_ceramic_box)
+        cer_lay.setContentsMargins(0, 4, 0, 0)
+        cer_lay.setSpacing(5)
+        self._c_ceramic_coat = ScrubSlider("Ceramic Clearcoat", 0.0, 100.0, 1.0, 85.0, unit="%")
+        self._wire_scalar_slider(self._c_ceramic_coat, FcParamId.CERAMIC_CLEARCOAT, 0.01)
+        cer_lay.addWidget(self._c_ceramic_coat)
+        self._c_ceramic_box.setVisible(False)
+        lay.addWidget(self._c_ceramic_box)
+
+        self._c_matcap_box = QWidget()
+        mc_lay = QVBoxLayout(self._c_matcap_box)
+        mc_lay.setContentsMargins(0, 4, 0, 0)
+        mc_lay.setSpacing(5)
+        mc_head = QHBoxLayout()
+        mc_head.setSpacing(4)
+        mc_head.addWidget(make_section_title("MatCap Sphere"), 1)
+        self._c_matcap_png_btn = QPushButton("PNG…")
+        self._c_matcap_png_btn.setObjectName("MiniToggle")
+        self._c_matcap_png_btn.setCursor(CURSOR_POINTING)
+        self._c_matcap_png_btn.clicked.connect(self.matcap_png_import_requested.emit)
+        self._c_matcap_clear_btn = QPushButton("×")
+        self._c_matcap_clear_btn.setObjectName("MiniToggle")
+        self._c_matcap_clear_btn.setFixedWidth(22)
+        self._c_matcap_clear_btn.setCursor(CURSOR_POINTING)
+        self._c_matcap_clear_btn.setVisible(False)
+        self._c_matcap_clear_btn.clicked.connect(self.matcap_png_clear_requested.emit)
+        mc_head.addWidget(self._c_matcap_png_btn)
+        mc_head.addWidget(self._c_matcap_clear_btn)
+        mc_lay.addLayout(mc_head)
+
+        mc_grid = QGridLayout()
+        mc_grid.setSpacing(4)
+        self._c_matcap_btns: dict[int, QPushButton] = {}
+        for idx, (pid, plabel) in enumerate(MATCAP_PRESETS):
+            btn = QPushButton(plabel[:6])
+            btn.setObjectName("OptionButton")
+            btn.setCheckable(True)
+            btn.setMinimumWidth(0)
+            btn.setStyleSheet("padding: 3px 2px; font-size: 10px;")
+            btn.setIcon(_matcap_sphere_icon(pid, 16))
+            btn.setIconSize(QSize(16, 16))
+            btn.setCursor(CURSOR_POINTING)
+            btn.clicked.connect(
+                lambda _c=False, mpid=pid: self._emit_patch(
+                    self._patch_mat({"preset": "matcap", "matcap_preset_id": mpid, "matcap_asset_id": None}),
+                    True,
+                )
+            )
+            self._c_matcap_btns[pid] = btn
+            mc_grid.addWidget(btn, 0, idx)
+        mc_lay.addLayout(mc_grid)
+
+        self._c_matcap_custom_lbl = QLabel("")
+        self._c_matcap_custom_lbl.setObjectName("MutedHint")
+        self._c_matcap_custom_lbl.setVisible(False)
+        mc_lay.addWidget(self._c_matcap_custom_lbl)
+        mc_note = QLabel("Baked lighting active — scene lights & terminator paused.")
+        mc_note.setObjectName("MutedHint")
+        mc_note.setWordWrap(True)
+        mc_lay.addWidget(mc_note)
+        self._c_matcap_box.setVisible(False)
+        lay.addWidget(self._c_matcap_box)
+
+        lay.addWidget(make_hairline())
+        sh_row = QHBoxLayout()
+        sh_row.setSpacing(6)
+        sh_row.addWidget(make_section_title("Shadow Analysis"), 1)
+        self._c_form_cast_btn = QPushButton("Form vs Cast")
+        self._c_form_cast_btn.setObjectName("MiniToggle")
+        self._c_form_cast_btn.setCheckable(True)
+        self._c_form_cast_btn.setCursor(CURSOR_POINTING)
+        self._c_form_cast_btn.clicked.connect(
+            lambda chk: self._emit_patch(self._patch_vs({"form_vs_cast_shadow_mode": chk}), True)
+        )
+        sh_row.addWidget(self._c_form_cast_btn)
+        lay.addLayout(sh_row)
 
         lay.addWidget(make_hairline())
         lay.addWidget(make_section_title("Albedo & Subsurface"))
@@ -1065,8 +1362,31 @@ class AtelierInspectorSheet(QFrame):
         self._p_btn_save_png.clicked.connect(lambda: self.snapshot_requested.emit("save"))
         for idx, btn in enumerate((self._p_btn_paste, self._p_btn_stamp, self._p_btn_copy, self._p_btn_save_png)):
             btn.setCursor(CURSOR_POINTING)
+            btn.setMinimumWidth(0)
             png_grid.addWidget(btn, idx // 2, idx % 2)
         lay.addLayout(png_grid)
+
+        sheet_row = QHBoxLayout()
+        sheet_row.setSpacing(4)
+        self._p_btn_copy_sheet = QPushButton("Copy Sheet")
+        self._p_btn_copy_sheet.setObjectName("SecondaryButton")
+        self._p_btn_copy_sheet.setMinimumWidth(0)
+        self._p_btn_copy_sheet.clicked.connect(lambda: self.snapshot_requested.emit("contact_copy"))
+        self._p_btn_save_sheet = QPushButton("Save Sheet")
+        self._p_btn_save_sheet.setObjectName("SecondaryButton")
+        self._p_btn_save_sheet.setMinimumWidth(0)
+        self._p_btn_save_sheet.clicked.connect(lambda: self.snapshot_requested.emit("contact_save"))
+        for btn in (self._p_btn_copy_sheet, self._p_btn_save_sheet):
+            btn.setCursor(CURSOR_POINTING)
+            sheet_row.addWidget(btn, 1)
+        lay.addLayout(sheet_row)
+
+        self._p_btn_load_card = QPushButton("Load PNG Card")
+        self._p_btn_load_card.setObjectName("SecondaryButton")
+        self._p_btn_load_card.setMinimumWidth(0)
+        self._p_btn_load_card.setCursor(CURSOR_POINTING)
+        self._p_btn_load_card.clicked.connect(self.png_card_load_requested.emit)
+        lay.addWidget(self._p_btn_load_card)
 
         lay.addWidget(make_hairline())
         lay.addWidget(make_section_title("Shared Preset Library"))
@@ -1108,6 +1428,12 @@ class AtelierInspectorSheet(QFrame):
         lay.addWidget(make_hairline())
         self._p_list_title = make_section_title("Saved Presets (0)")
         lay.addWidget(self._p_list_title)
+        self._p_search = QLineEdit()
+        self._p_search.setObjectName("TextInput")
+        self._p_search.setPlaceholderText("Filter saved presets…")
+        self._p_search.setVisible(False)
+        self._p_search.textChanged.connect(self._on_preset_search_changed)
+        lay.addWidget(self._p_search)
         self._p_list_host = QWidget()
         self._p_list_layout = QVBoxLayout(self._p_list_host)
         self._p_list_layout.setContentsMargins(0, 0, 0, 0)
@@ -1208,6 +1534,7 @@ class AtelierInspectorSheet(QFrame):
             if 0 <= index < len(lights):
                 lights[index].update(patch)
                 s["lighting"]["active_preset_id"] = None
+                sync_warm_key_cool_bounce(s)
             return s
         return _fn
 
@@ -1220,12 +1547,33 @@ class AtelierInspectorSheet(QFrame):
                 if light.get("id") == target_id:
                     light.update(patch)
                     s["lighting"]["active_preset_id"] = None
+                    sync_warm_key_cool_bounce(s)
                     return s
             if lights:
                 lights[0].update(patch)
                 s["lighting"]["active_preset_id"] = None
+                sync_warm_key_cool_bounce(s)
             return s
         return _fn
+
+    def _on_warm_bounce_toggled(self, checked: bool) -> None:
+        if self._syncing:
+            return
+
+        def _fn(s: dict[str, Any]) -> dict[str, Any]:
+            s.setdefault("lighting", {})["warm_key_cool_bounce_lock"] = bool(checked)
+            sync_warm_key_cool_bounce(s)
+            return s
+
+        self._emit_patch(_fn, True)
+
+    def _on_user_search_changed(self, text: str) -> None:
+        self._user_search_text = text
+        self._rebuild_user_models(self._user_models, str(self._state.get("asset", {}).get("asset_id", "proc_sphere")))
+
+    def _on_preset_search_changed(self, text: str) -> None:
+        self._preset_search_text = text
+        self._rebuild_presets_list(self._presets)
 
     def _apply_classic(self, preset_id: str) -> None:
         spec = next((p for p in CLASSIC_PRESETS if p["id"] == preset_id), None)
@@ -1244,6 +1592,7 @@ class AtelierInspectorSheet(QFrame):
                     "color_mode": "kelvin",
                     "tint_rgb": [1.0, 1.0, 1.0],
                 })
+            sync_warm_key_cool_bounce(s)
             return s
 
         self._emit_patch(_fn, True)
@@ -1425,10 +1774,18 @@ class AtelierInspectorSheet(QFrame):
             self._s_intensity.set_value(round(float(key_light.get("intensity", 2.4)) * 50.0))
             self._s_azimuth.set_value(float(key_light.get("azimuth_deg", 45.0)))
             self._s_elevation.set_value(float(key_light.get("elevation_deg", 42.0)))
+            warm_locked = bool(lighting.get("warm_key_cool_bounce_lock", False))
+            key_k = int(round(float(key_light.get("kelvin", 5200))))
+            bounce_k = complementary_bounce_kelvin(key_k)
+            self._s_warm_bounce.blockSignals(True)
+            self._s_warm_bounce.setChecked(warm_locked)
+            self._s_warm_bounce.setText(f"Warm Key ↔ Cool ({key_k}K→{bounce_k}K)")
+            self._s_warm_bounce.blockSignals(False)
             self._s_gizmo_always.setChecked(not bool(ui.get("gizmos_auto_hide", False)))
 
             # Simple + Adv Material & Clay Swatches (update Simple & Advanced separately!)
             mat_preset = str(mat.get("preset", "matte_clay"))
+            is_matcap = mat_preset == "matcap"
             albedo = str(mat.get("albedo_srgb", "#C4B9AD")).upper()
             planar = bool(mat.get("planar_shading", False))
             self._s_planar.setChecked(planar)
@@ -1453,11 +1810,42 @@ class AtelierInspectorSheet(QFrame):
             self._s_value_seg.set_selected(str(vs.get("value_mode", "off")))
 
             # Adv Light Tab
+            self._a_matcap_banner.setVisible(is_matcap)
+            self._a_warm_bounce.blockSignals(True)
+            self._a_warm_bounce.setChecked(warm_locked)
+            self._a_warm_bounce.setText(f"Warm Key ↔ Cool ({key_k}K→{bounce_k}K)")
+            self._a_warm_bounce.setEnabled(not is_matcap)
+            self._a_warm_bounce.blockSignals(False)
+            for pid, btn in self._a_preset_btns.items():
+                btn.setEnabled(not is_matcap)
+
             n_lights = len(lights)
             self._a_cap_tag.set_tone("clip" if n_lights >= 4 else "neutral", f"{n_lights}/4 CAP" if n_lights >= 4 else f"{n_lights}/4")
             self._a_btn_add_light.setVisible(n_lights < 4)
+            self._a_btn_add_light.setEnabled(not is_matcap)
             self._a_btn_add_light.setText(f"+ Add Light ({n_lights}/4)")
             self._rebuild_light_rows(lights)
+
+            gobo_mode = str(lighting.get("gobo_mode", "off"))
+            gobo_aid = lighting.get("gobo_asset_id")
+            self._a_gobo_off_btn.setChecked(gobo_mode == "off")
+            self._a_gobo_off_btn.setEnabled(not is_matcap)
+            self._a_gobo_png_btn.setEnabled(not is_matcap)
+            self._a_gobo_clear_btn.setVisible(bool(gobo_aid))
+            self._a_gobo_clear_btn.setEnabled(not is_matcap)
+            for gid, btn in self._a_gobo_btns.items():
+                btn.setChecked(gobo_mode == gid)
+                btn.setEnabled(not is_matcap)
+            if gobo_aid:
+                self._a_gobo_custom_lbl.setText(f"Custom: {middle_truncate(str(gobo_aid), 26)}")
+                self._a_gobo_custom_lbl.setVisible(True)
+            else:
+                self._a_gobo_custom_lbl.setVisible(False)
+            self._a_gobo_sliders_box.setVisible(gobo_mode != "off")
+            self._a_gobo_sliders_box.setEnabled(not is_matcap)
+            self._a_gobo_scale.set_value(float(lighting.get("gobo_scale", 1.0)))
+            self._a_gobo_rot.set_value(float(lighting.get("gobo_rotation_deg", 0.0)))
+            self._a_gobo_soft.set_value(round(float(lighting.get("gobo_softness", 0.25)) * 100.0))
 
             k_idx = self._a_kind_combo.findData(str(sel_light.get("kind", "key")))
             if k_idx >= 0:
@@ -1496,6 +1884,7 @@ class AtelierInspectorSheet(QFrame):
             self._a_notan_bias.set_value(float(vs.get("notan_threshold_bias", 0.0)))
             self._a_squint_amt.set_value(float(vs.get("squint_amount", 0.65)))
             self._a_term_col.set_hex_color(str(vs.get("terminator_color_hex", "#3A748A")))
+            self._a_term_col.setEnabled(not is_matcap)
 
             hdri_src = str(hdri.get("source", "softbox_dome"))
             for hid, b in self._a_hdri_btns.items():
@@ -1525,6 +1914,38 @@ class AtelierInspectorSheet(QFrame):
             self._m_tt_roll.set_value(float(tt.get("roll", 0.0)))
 
             # Adv Clay Tab
+            self._c_toon_box.setVisible(mat_preset == "toon")
+            toon_steps = int(round(float(mat.get("toon_steps", 3))))
+            for sn, btn in self._c_toon_step_btns.items():
+                btn.setChecked(sn == toon_steps)
+            self._c_toon_hardness.set_value(round(float(mat.get("toon_hardness", 0.85)) * 100.0))
+
+            self._c_hair_box.setVisible(mat_preset == "hair")
+            self._c_hair_aniso.set_value(round(float(mat.get("hair_anisotropy", 0.72)) * 100.0))
+
+            self._c_cloth_box.setVisible(mat_preset == "cloth")
+            self._c_cloth_sheen.set_value(round(float(mat.get("cloth_sheen", 0.65)) * 100.0))
+
+            self._c_ceramic_box.setVisible(mat_preset == "ceramic")
+            self._c_ceramic_coat.set_value(round(float(mat.get("ceramic_clearcoat", 0.85)) * 100.0))
+
+            self._c_matcap_box.setVisible(is_matcap)
+            mc_id = int(round(float(mat.get("matcap_preset_id", 0))))
+            mc_aid = mat.get("matcap_asset_id")
+            for pid, btn in self._c_matcap_btns.items():
+                btn.setChecked((not mc_aid) and pid == mc_id)
+            self._c_matcap_clear_btn.setVisible(bool(mc_aid))
+            if mc_aid:
+                self._c_matcap_custom_lbl.setText(f"Custom: {middle_truncate(str(mc_aid), 26)}")
+                self._c_matcap_custom_lbl.setVisible(True)
+            else:
+                self._c_matcap_custom_lbl.setVisible(False)
+
+            form_cast_on = bool(vs.get("form_vs_cast_shadow_mode", False))
+            self._c_form_cast_btn.setEnabled(not is_matcap)
+            self._c_form_cast_btn.setChecked(form_cast_on and not is_matcap)
+            self._c_form_cast_btn.setText("On" if form_cast_on else "Off")
+
             self._c_sss_hex.set_hex_color(str(mat.get("sss_scatter_hex", "#E03D24")))
             self._c_rough.set_value(float(mat.get("roughness", 0.88)))
             self._c_metal.set_value(float(mat.get("metallic", 0.0)))
@@ -1653,14 +2074,19 @@ class AtelierInspectorSheet(QFrame):
     def _rebuild_user_models(self, models: list[UserModelInfo], active_id: str) -> None:
         c = get_palette(self._theme)
         clear_layout(self._m_user_layout)
+        self._m_user_search.setVisible(len(models) >= 10)
         self._m_user_host.setVisible(bool(models))
+        needle = self._user_search_text.strip().lower()
         for um in models:
+            if needle and needle not in um.filename.lower():
+                continue
             row = QHBoxLayout()
             row.setSpacing(4)
-            btn = QPushButton(um.filename)
+            btn = QPushButton(middle_truncate(um.filename, 24))
             btn.setObjectName("OptionButton")
             btn.setCheckable(True)
             btn.setChecked(um.asset_id == active_id)
+            btn.setToolTip(um.filename)
             btn.setCursor(CURSOR_POINTING)
             btn.setStyleSheet("text-align: left; padding-left: 8px;")
             btn.clicked.connect(lambda _c=False, aid=um.asset_id: self.asset_selected.emit(aid))
@@ -1678,6 +2104,7 @@ class AtelierInspectorSheet(QFrame):
     def _rebuild_presets_list(self, presets: list[dict[str, Any]]) -> None:
         c = get_palette(self._theme)
         self._p_list_title.setText(f"SAVED PRESETS ({len(presets)})")
+        self._p_search.setVisible(len(presets) >= 10)
         clear_layout(self._p_list_layout)
         if not presets:
             lbl = QLabel("No saved presets yet. Save a rig to share across PC & Krita.")
@@ -1686,13 +2113,17 @@ class AtelierInspectorSheet(QFrame):
             self._p_list_layout.addWidget(lbl)
             return
 
+        needle = self._preset_search_text.strip().lower()
         for p in presets:
             pid = str(p.get("id", ""))
             name = str(p.get("name", "Preset"))
+            if needle and needle not in name.lower():
+                continue
             row = QHBoxLayout()
             row.setSpacing(4)
-            btn = QPushButton(name)
+            btn = QPushButton(middle_truncate(name, 24))
             btn.setObjectName("OptionButton")
+            btn.setToolTip(name)
             btn.setCursor(CURSOR_POINTING)
             btn.setStyleSheet("text-align: left; padding-left: 8px;")
             btn.clicked.connect(lambda _c=False, x=pid: self.preset_load_requested.emit(x))

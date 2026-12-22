@@ -43,6 +43,7 @@ QPainterPath = QtGui.QPainterPath
 QPen = QtGui.QPen
 QPixmap = QtGui.QPixmap
 QPolygonF = QtGui.QPolygonF
+QRadialGradient = QtGui.QRadialGradient
 
 QApplication = QtWidgets.QApplication
 QCheckBox = QtWidgets.QCheckBox

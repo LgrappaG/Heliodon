@@ -336,7 +336,7 @@ function drawDiegeticGlyphs(
   h: number,
   gizmos?: FallbackGizmoVisual
 ): void {
-  if (!state.ui.gizmos_visible) {
+  if (!state.ui.gizmos_visible || state.material.preset === "matcap") {
     return;
   }
   const cx = w * 0.5;
@@ -502,6 +502,90 @@ export function drawAnalyticalFallback(
   const rough = Math.max(0.06, state.material.roughness);
   const specPower = Math.max(4, Math.round(90 * (1 - rough) * (1 - rough)));
   const ttYaw = degToRad(state.asset.turntable_deg.yaw);
+  const preset = state.material.preset;
+  const goboMode = state.lighting.gobo_mode;
+  const goboScale = Math.max(0.25, state.lighting.gobo_scale || 1.0);
+  const goboRot = degToRad(state.lighting.gobo_rotation_deg || 0);
+  const goboCos = Math.cos(goboRot);
+  const goboSin = Math.sin(goboRot);
+  const goboSoft = Math.max(0, Math.min(1, state.lighting.gobo_softness ?? 0.25));
+
+  const sampleFallbackGobo = (gx: number, gy: number): number => {
+    if (goboMode === "off" || goboMode === "custom") return 1.0;
+    const rx = (gx * goboCos - gy * goboSin) / goboScale;
+    const ry = (gx * goboSin + gy * goboCos) / goboScale;
+    const ss = (e0: number, e1: number, x: number) => {
+      const t = Math.max(0, Math.min(1, (x - e0) / (e1 - e0 || 1e-6)));
+      return t * t * (3 - 2 * t);
+    };
+    const feather = 0.015 + goboSoft * 0.14;
+    if (goboMode === "window") {
+      const mx = Math.abs(rx);
+      const my = Math.abs(ry);
+      const openX = ss(0.72 + feather, 0.72 - feather, mx);
+      const openY = ss(0.78 + feather, 0.78 - feather, my);
+      const barV = ss(0.024, 0.036 + feather * 0.25, mx);
+      const barH = ss(0.024, 0.036 + feather * 0.25, my);
+      return 0.05 + 0.95 * openX * openY * barV * barH;
+    }
+    if (goboMode === "blinds") {
+      const vNorm = 0.5 - ry * 0.5;
+      const phase = ((vNorm * 6.0) % 1 + 1) % 1;
+      const slit =
+        ss(0.16 - feather * 0.25, 0.21 + feather * 0.25, phase) *
+        ss(0.74 + feather * 0.25, 0.69 - feather * 0.25, phase);
+      const uNorm = rx * 0.5 + 0.5;
+      const dCord = Math.min(Math.abs(uNorm - 0.22), Math.abs(uNorm - 0.78));
+      const cord = 0.36 + 0.64 * ss(0.004, 0.012 + feather * 0.1, dCord);
+      return 0.05 + 0.95 * slit * cord;
+    }
+    if (goboMode === "foliage") {
+      const u = rx * 2.2;
+      const v = ry * 2.2;
+      const w1 = Math.sin(u * 2.4 + Math.cos(v * 1.9)) * Math.cos(v * 2.7 - u * 1.4);
+      const w2 = Math.sin((u + v) * 3.8) * 0.45;
+      const field = w1 + w2;
+      const edge = ss(0.05 - feather * 0.9, 0.05 + feather * 0.9, field);
+      return 0.08 + 0.92 * edge;
+    }
+    // arch (upright: dome at top ry > 0.16)
+    const archW = 0.56;
+    const archH = 0.62;
+    const ySpring = 0.16;
+    const ySill = -0.80;
+    const sdOpen =
+      ry >= ySpring
+        ? (Math.hypot(rx / archW, (ry - ySpring) / archH) - 1.0) * 0.5 * (archW + archH)
+        : Math.max(Math.abs(rx) - archW, ySill - ry);
+    const open = ss(feather, -feather, sdOpen);
+    return 0.05 + 0.95 * open;
+  };
+
+  const sampleFallbackMatcap = (nx: number, ny: number, nz: number, id: number): [number, number, number] => {
+    const hLen = Math.hypot(0.35, 0.45, 0.85) || 1;
+    const ndotl = Math.max(0, (nx * 0.35 + ny * 0.45 + nz * 0.85) / hLen);
+    const rim = Math.pow(Math.max(0, 1 - nz), 2.4);
+    const spec = Math.pow(Math.max(0, ndotl), id === 2 ? 48 : id === 3 ? 28 : 12);
+    if (id === 1) {
+      // Warm Terracotta
+      const b = 0.24 + ndotl * 0.62 + rim * 0.1;
+      return [b * 0.88, b * 0.48 + spec * 0.08, b * 0.35];
+    }
+    if (id === 2) {
+      // Satin Ceramic
+      const b = 0.3 + ndotl * 0.55 + rim * 0.12;
+      return [b * 0.72 + spec * 0.45, b * 0.78 + spec * 0.45, b * 0.82 + spec * 0.48];
+    }
+    if (id === 3) {
+      // Brushed Bronze
+      const aniso = Math.exp(-Math.pow(ny * 4.5 - 0.6, 2)) * 0.32;
+      const b = 0.14 + ndotl * 0.52 + aniso + spec * 0.38;
+      return [b * 0.92, b * 0.68, b * 0.42];
+    }
+    // 0: Plaster Clay
+    const b = 0.22 + ndotl * 0.68 + rim * 0.14 + spec * 0.08;
+    return [b * 0.86, b * 0.84, b * 0.8];
+  };
 
   const img = ctx.getImageData(left, top, size, size);
   const data = img.data;
@@ -604,55 +688,90 @@ export function drawAnalyticalFallback(
         continue;
       }
 
-      let lr = ambBase[0] * ambScale * baseAlbedo[0];
-      let lg = ambBase[1] * ambScale * baseAlbedo[1];
-      let lb = ambBase[2] * ambScale * baseAlbedo[2];
-
-      if (state.lighting.hemisphere.enabled) {
-        const ht = Math.max(0, Math.min(1, ny * 0.5 + 0.5));
-        const hi = state.lighting.hemisphere.intensity * 0.4;
-        lr += (gndRgb[0] * (1 - ht) + skyRgb[0] * ht) * baseAlbedo[0] * hi;
-        lg += (gndRgb[1] * (1 - ht) + skyRgb[1] * ht) * baseAlbedo[1] * hi;
-        lb += (gndRgb[2] * (1 - ht) + skyRgb[2] * ht) * baseAlbedo[2] * hi;
-      }
-
+      let lr = 0;
+      let lg = 0;
+      let lb = 0;
       let keyNdotL = 0;
-      for (let li = 0; li < lights.length; li++) {
-        const l = lights[li];
-        const rawDot = nx * l.lx + ny * l.ly + nz * l.lz;
-        if (li === 0) {
-          keyNdotL = rawDot;
+
+      if (preset === "matcap") {
+        const mc = sampleFallbackMatcap(nx, ny, nz, state.material.matcap_preset_id ?? 0);
+        lr = mc[0] * expScale;
+        lg = mc[1] * expScale;
+        lb = mc[2] * expScale;
+      } else {
+        lr = ambBase[0] * ambScale * baseAlbedo[0];
+        lg = ambBase[1] * ambScale * baseAlbedo[1];
+        lb = ambBase[2] * ambScale * baseAlbedo[2];
+
+        if (state.lighting.hemisphere.enabled) {
+          const ht = Math.max(0, Math.min(1, ny * 0.5 + 0.5));
+          const hi = state.lighting.hemisphere.intensity * 0.4;
+          lr += (gndRgb[0] * (1 - ht) + skyRgb[0] * ht) * baseAlbedo[0] * hi;
+          lg += (gndRgb[1] * (1 - ht) + skyRgb[1] * ht) * baseAlbedo[1] * hi;
+          lb += (gndRgb[2] * (1 - ht) + skyRgb[2] * ht) * baseAlbedo[2] * hi;
         }
-        const wrapped = Math.max(0, (rawDot + l.softness) / (1 + l.softness));
-        const diffuseScale =
-          state.material.preset === "metallic" ? 0.16 : 1 - state.material.metallic * 0.85;
-        const sssWrap =
-          state.material.sss_weight > 0.05
-            ? Math.exp(-Math.pow(rawDot * 3.2, 2)) * 0.24 * state.material.sss_weight
-            : 0;
 
-        const hx = l.lx;
-        const hy = l.ly;
-        const hz = l.lz + 1;
-        const hLen = Math.hypot(hx, hy, hz) || 1;
-        const ndoth = Math.max(0, (nx * hx + ny * hy + nz * hz) / hLen);
-        const specStrength =
-          state.material.preset === "metallic" ? 0.95 : 0.18 * (1 - rough * 0.6);
-        const spec = Math.pow(ndoth, specPower) * specStrength;
+        const goboMult = sampleFallbackGobo((px - r) / Math.max(1, r), -(py - r) / Math.max(1, r));
 
-        const cR = l.color[0] * l.tint[0] * l.intensity * expScale * 0.34;
-        const cG = l.color[1] * l.tint[1] * l.intensity * expScale * 0.34;
-        const cB = l.color[2] * l.tint[2] * l.intensity * expScale * 0.34;
+        for (let li = 0; li < lights.length; li++) {
+          const l = lights[li];
+          const rawDot = nx * l.lx + ny * l.ly + nz * l.lz;
+          if (li === 0) {
+            keyNdotL = rawDot;
+          }
+          let wrapped = Math.max(0, (rawDot + l.softness) / (1 + l.softness));
+          let diffuseScale =
+            preset === "metallic" ? 0.16 : 1 - state.material.metallic * 0.85;
+          const sssWrap =
+            state.material.sss_weight > 0.05
+              ? Math.exp(-Math.pow(rawDot * 3.2, 2)) * 0.24 * state.material.sss_weight
+              : 0;
 
-        lr += (baseAlbedo[0] * diffuseScale * wrapped + spec + sssWrap * sssScatter[0]) * cR;
-        lg += (baseAlbedo[1] * diffuseScale * wrapped + spec + sssWrap * sssScatter[1]) * cG;
-        lb += (baseAlbedo[2] * diffuseScale * wrapped + spec + sssWrap * sssScatter[2]) * cB;
+          const hx = l.lx;
+          const hy = l.ly;
+          const hz = l.lz + 1;
+          const hLen = Math.hypot(hx, hy, hz) || 1;
+          const ndoth = Math.max(0, (nx * hx + ny * hy + nz * hz) / hLen);
+          let specStrength =
+            preset === "metallic" ? 0.95 : 0.18 * (1 - rough * 0.6);
+          let spec = Math.pow(ndoth, specPower) * specStrength;
+
+          if (preset === "toon") {
+            const steps = Math.max(2, Math.min(6, Math.round(state.material.toon_steps || 3)));
+            const tRaw = Math.max(0, rawDot);
+            const band = Math.floor(tRaw * steps) / Math.max(1, steps - 1);
+            const hardness = Math.max(0, Math.min(1, state.material.toon_hardness ?? 0.85));
+            wrapped = band * hardness + wrapped * (1 - hardness);
+            spec = ndoth > 0.9 ? 0.22 * (1 - rough * 0.5) : 0;
+          } else if (preset === "hair") {
+            const aniso = Math.max(0, Math.min(1, state.material.hair_anisotropy ?? 0.72));
+            const strandHighlight = Math.exp(-Math.pow((ny - 0.22) * (6 + aniso * 14), 2)) * (0.28 + aniso * 0.52);
+            spec = spec * 0.35 + strandHighlight * Math.max(0, rawDot + 0.15);
+          } else if (preset === "cloth") {
+            const sheen = Math.max(0, Math.min(1, state.material.cloth_sheen ?? 0.65));
+            const graze = Math.pow(Math.max(0, 1 - nz), 2.8) * sheen * 0.55;
+            spec = spec * 0.18 + graze * Math.max(0.15, wrapped);
+          } else if (preset === "ceramic") {
+            const coat = Math.max(0, Math.min(1, state.material.ceramic_clearcoat ?? 0.85));
+            spec = spec * 0.5 + Math.pow(ndoth, 96) * 0.95 * coat;
+            diffuseScale *= 0.95;
+          }
+
+          const gTerm = li === 0 ? goboMult : 1.0;
+          const cR = l.color[0] * l.tint[0] * l.intensity * expScale * 0.34 * gTerm;
+          const cG = l.color[1] * l.tint[1] * l.intensity * expScale * 0.34 * gTerm;
+          const cB = l.color[2] * l.tint[2] * l.intensity * expScale * 0.34 * gTerm;
+
+          lr += (baseAlbedo[0] * diffuseScale * wrapped + spec + sssWrap * sssScatter[0]) * cR;
+          lg += (baseAlbedo[1] * diffuseScale * wrapped + spec + sssWrap * sssScatter[1]) * cG;
+          lb += (baseAlbedo[2] * diffuseScale * wrapped + spec + sssWrap * sssScatter[2]) * cB;
+        }
+
+        const rim = Math.pow(Math.max(0, 1 - nz), 3.0) * state.material.fresnel_rim_weight * 0.55;
+        lr += rim;
+        lg += rim;
+        lb += rim * 1.05;
       }
-
-      const rim = Math.pow(Math.max(0, 1 - nz), 3.0) * state.material.fresnel_rim_weight * 0.55;
-      lr += rim;
-      lg += rim;
-      lb += rim * 1.05;
 
       lr = Math.max(0, Math.min(1, lr / (1 + lr * 0.45)));
       lg = Math.max(0, Math.min(1, lg / (1 + lg * 0.45)));
@@ -661,6 +780,12 @@ export function drawAnalyticalFallback(
       let outR = lr * 255;
       let outG = lg * 255;
       let outB = lb * 255;
+
+      if (preset !== "matcap" && state.value_study.form_vs_cast_shadow_mode && keyNdotL < 0.04) {
+        outR = outR * 0.55 + 64 * 0.45;
+        outG = outG * 0.55 + 94 * 0.45;
+        outB = outB * 0.55 + 132 * 0.45;
+      }
 
       if (vm === "oklab") {
         const g = Math.round(Math.min(1, Math.max(0, okLabLuminance(lr, lg, lb))) * 255);
@@ -686,7 +811,11 @@ export function drawAnalyticalFallback(
         outB = 236;
       }
 
-      if (state.value_study.terminator_enabled && Math.abs(keyNdotL - 0.03) < 0.035) {
+      if (
+        preset !== "matcap" &&
+        state.value_study.terminator_enabled &&
+        Math.abs(keyNdotL - 0.03) < 0.035
+      ) {
         const tCol = hexToRgb01(state.value_study.terminator_color_hex);
         outR = outR * 0.35 + tCol[0] * 255 * 0.65;
         outG = outG * 0.35 + tCol[1] * 255 * 0.65;

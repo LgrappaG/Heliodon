@@ -461,6 +461,164 @@ export async function importHdriBytes(file: File): Promise<string> {
   });
 }
 
+const MAX_PNG_FILE_BYTES = 32 * 1024 * 1024;
+
+export async function importGoboPngBytes(file: File): Promise<string> {
+  if (!file.name.toLowerCase().endsWith(".png")) {
+    throw new Error("Only .png Gobo cookies are supported.");
+  }
+  if (file.size === 0 || file.size > MAX_PNG_FILE_BYTES) {
+    throw new Error("Gobo PNG must be 1 byte..=32 MiB.");
+  }
+  const stem =
+    file.name.replace(/\.[^.]+$/, "").replace(/[^A-Za-z0-9_-]/g, "_") || "custom";
+  if (!isTauriRuntime()) {
+    return `custom_gobo_${stem}`.slice(0, 64);
+  }
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  return invoke<string>("import_gobo_png_bytes", bytes, {
+    headers: {
+      "x-file-name": encodeURIComponent(file.name),
+    },
+  });
+}
+
+export async function clearGoboPng(): Promise<void> {
+  if (!isTauriRuntime()) {
+    return;
+  }
+  await invoke<void>("clear_gobo_png");
+}
+
+export async function importMatcapPngBytes(file: File): Promise<string> {
+  if (!file.name.toLowerCase().endsWith(".png")) {
+    throw new Error("Only .png MatCap spheres are supported.");
+  }
+  if (file.size === 0 || file.size > MAX_PNG_FILE_BYTES) {
+    throw new Error("MatCap PNG must be 1 byte..=32 MiB.");
+  }
+  const stem =
+    file.name.replace(/\.[^.]+$/, "").replace(/[^A-Za-z0-9_-]/g, "_") || "custom";
+  if (!isTauriRuntime()) {
+    return `custom_matcap_${stem}`.slice(0, 64);
+  }
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  return invoke<string>("import_matcap_png_bytes", bytes, {
+    headers: {
+      "x-file-name": encodeURIComponent(file.name),
+    },
+  });
+}
+
+export async function clearMatcapPng(): Promise<void> {
+  if (!isTauriRuntime()) {
+    return;
+  }
+  await invoke<void>("clear_matcap_png");
+}
+
+export async function exportContactSheetPngBytes(
+  state: HeliodonState,
+  tileWidth = 512,
+  tileHeight = 512,
+  transparentBg = true
+): Promise<Uint8Array | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+  const buf = await invoke<ArrayBuffer>("export_contact_sheet_png_bytes", {
+    stateJson: JSON.stringify(state),
+    tileWidth,
+    tileHeight,
+    transparentBg,
+  });
+  return new Uint8Array(buf);
+}
+
+export async function copyContactSheetToClipboard(
+  state: HeliodonState,
+  canvasEl: HTMLCanvasElement | null,
+  tileWidth = 512,
+  tileHeight = 512,
+  transparentBg = true
+): Promise<number> {
+  if (isTauriRuntime()) {
+    return invoke<number>("copy_contact_sheet_to_clipboard", {
+      stateJson: JSON.stringify(state),
+      tileWidth,
+      tileHeight,
+      transparentBg,
+    });
+  }
+  if (!canvasEl) {
+    throw new Error("Canvas unavailable for Contact Sheet copy");
+  }
+  const blob = await new Promise<Blob | null>((resolve) => canvasEl.toBlob(resolve, "image/png"));
+  if (!blob) {
+    throw new Error("PNG export failed");
+  }
+  if (typeof navigator !== "undefined" && navigator.clipboard && "write" in navigator.clipboard) {
+    await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
+  }
+  return blob.size;
+}
+
+const PNG_SIG = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+
+function parsePngItxtFallback(bytes: Uint8Array): HeliodonState | null {
+  if (bytes.length < 8) return null;
+  for (let i = 0; i < 8; i++) {
+    if (bytes[i] !== PNG_SIG[i]) return null;
+  }
+  const dec = new TextDecoder("utf-8", { fatal: false });
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let pos = 8;
+  while (pos + 12 <= bytes.length) {
+    const len = dv.getUint32(pos, false);
+    const type = String.fromCharCode(
+      bytes[pos + 4],
+      bytes[pos + 5],
+      bytes[pos + 6],
+      bytes[pos + 7]
+    );
+    const dataStart = pos + 8;
+    const dataEnd = dataStart + len;
+    if (dataEnd + 4 > bytes.length) return null;
+    if (type === "iTXt") {
+      const chunk = bytes.subarray(dataStart, dataEnd);
+      const kwNul = chunk.indexOf(0);
+      if (kwNul > 0 && dec.decode(chunk.subarray(0, kwNul)) === "heliodon_state_v2") {
+        if (kwNul + 5 <= chunk.length && chunk[kwNul + 1] === 0 && chunk[kwNul + 2] === 0) {
+          let p = kwNul + 3;
+          const langNul = chunk.indexOf(0, p);
+          if (langNul < 0) return null;
+          p = langNul + 1;
+          const transNul = chunk.indexOf(0, p);
+          if (transNul < 0) return null;
+          const jsonStr = dec.decode(chunk.subarray(transNul + 1));
+          const parsed = JSON.parse(jsonStr) as HeliodonState;
+          return normalizeLegacyState(parsed);
+        }
+      }
+    }
+    if (type === "IEND") break;
+    pos = dataEnd + 4;
+  }
+  return null;
+}
+
+export async function parsePngStateBytes(bytes: Uint8Array): Promise<HeliodonState | null> {
+  if (!isTauriRuntime()) {
+    try {
+      return parsePngItxtFallback(bytes);
+    } catch {
+      return null;
+    }
+  }
+  const json = await invoke<string | null>("parse_png_state_bytes", bytes);
+  return json ? normalizeLegacyState(JSON.parse(json) as HeliodonState) : null;
+}
+
 export async function loadAssetBinary(assetId: string): Promise<ImportedMeshPayload | null> {
   if (!isTauriRuntime()) {
     return null;

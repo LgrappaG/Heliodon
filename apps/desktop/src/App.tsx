@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import { InspectorPanel, type InspectorTab } from "./components/InspectorPanel";
 import type { HandRigSubTab } from "./components/HandPoseSection";
 import { SettingsModal } from "./components/SettingsModal";
+import { StudioTooltipProvider } from "./components/StudioTooltip";
 import {
   ViewportCanvas,
   type CameraAnglePreset,
@@ -32,12 +33,22 @@ import {
   type ShortcutAction,
 } from "./lib/settings";
 import {
+  applyWarmKeyCoolBounce,
+  triggerThemeSwitchFreeze,
+} from "./lib/uiHelpers";
+import {
+  clearGoboPng,
+  clearMatcapPng,
+  copyContactSheetToClipboard,
   copyPngToClipboard,
   deletePreset,
   deleteUserModel,
+  exportContactSheetPngBytes,
   exportPngBytes,
   exportPresetsBundleJson,
+  importGoboPngBytes,
   importHdriBytes,
+  importMatcapPngBytes,
   importMeshBytes,
   isTauriRuntime,
   listPresets,
@@ -52,6 +63,7 @@ import {
   nativeGizmoTickFade,
   nativeViewportOverlays,
   parseImportedPresetsJson,
+  parsePngStateBytes,
   pollSessionSync,
   renderNativePreviewRgba8,
   savePresetAtomic,
@@ -114,6 +126,11 @@ const MATERIAL_DEFAULTS: Readonly<
   skin_sss: { roughness: 0.44, metallic: 0.0, sss_weight: 0.85, fresnel_rim_weight: 0.18 },
   metallic: { roughness: 0.24, metallic: 0.92, sss_weight: 0.0, fresnel_rim_weight: 0.12 },
   fresnel: { roughness: 0.5, metallic: 0.0, sss_weight: 0.0, fresnel_rim_weight: 0.9 },
+  toon: { roughness: 0.72, metallic: 0.0, sss_weight: 0.0, fresnel_rim_weight: 0.0 },
+  hair: { roughness: 0.34, metallic: 0.0, sss_weight: 0.0, fresnel_rim_weight: 0.15 },
+  cloth: { roughness: 0.82, metallic: 0.0, sss_weight: 0.0, fresnel_rim_weight: 0.08 },
+  ceramic: { roughness: 0.28, metallic: 0.0, sss_weight: 0.0, fresnel_rim_weight: 0.12 },
+  matcap: { roughness: 0.5, metallic: 0.0, sss_weight: 0.0, fresnel_rim_weight: 0.0 },
   custom: { roughness: 0.55, metallic: 0.0, sss_weight: 0.0, fresnel_rim_weight: 0.15 },
 };
 
@@ -894,6 +911,88 @@ export const App: React.FC = () => {
     }
   }, [showToast]);
 
+  const buildFallbackContactSheetCanvas = useCallback((): HTMLCanvasElement => {
+    const tileW = 360;
+    const tileH = 360;
+    const sheet = document.createElement("canvas");
+    sheet.width = tileW * 3;
+    sheet.height = tileH;
+    const sctx = sheet.getContext("2d");
+    const canonical: Array<{ yaw: number; pitch: number }> = [
+      { yaw: 0, pitch: 4 },
+      { yaw: 38, pitch: 6 },
+      { yaw: 86, pitch: 4 },
+    ];
+    const st = stateRef.current;
+    for (let i = 0; i < 3; i++) {
+      const slot = st.camera.slots[i];
+      const camYaw = slot ? slot.yaw_deg : canonical[i].yaw;
+      const camPitch = slot ? slot.pitch_deg : canonical[i].pitch;
+      const tileState: HeliodonState = {
+        ...st,
+        ui: { ...st.ui, gizmos_visible: false },
+        camera: {
+          ...st.camera,
+          yaw_deg: camYaw,
+          pitch_deg: camPitch,
+          distance: slot ? slot.distance : st.camera.distance,
+          target: slot ? slot.target : st.camera.target,
+          projection: slot ? slot.projection : st.camera.projection,
+          focal_length_mm: slot ? slot.focal_length_mm : st.camera.focal_length_mm,
+        },
+      };
+      const tile = document.createElement("canvas");
+      tile.width = tileW;
+      tile.height = tileH;
+      drawAnalyticalFallback(tile, tileState);
+      sctx?.drawImage(tile, i * tileW, 0);
+    }
+    return sheet;
+  }, []);
+
+  const handleCopyContactSheet = useCallback(() => {
+    const sheetCanvas = isTauriRuntime() ? canvasRef.current : buildFallbackContactSheetCanvas();
+    void copyContactSheetToClipboard(stateRef.current, sheetCanvas, 512, 512, true)
+      .then((bytes) => {
+        showToast(`Copied 3-Slot Contact Sheet (${Math.max(1, Math.round(bytes / 1024))} KB)`);
+      })
+      .catch((err: unknown) => {
+        showToast(err instanceof Error ? err.message : "Contact Sheet clipboard copy failed");
+      });
+  }, [buildFallbackContactSheetCanvas, showToast]);
+
+  const handleExportContactSheet = useCallback(() => {
+    const saveBlob = (blob: Blob) => {
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `heliodon_sheet_${stateRef.current.asset.asset_id}.png`;
+      a.click();
+      URL.revokeObjectURL(url);
+    };
+    if (isTauriRuntime()) {
+      void exportContactSheetPngBytes(stateRef.current, 512, 512, true)
+        .then((bytes) => {
+          if (!bytes) return;
+          const exactBytes = new Uint8Array(bytes.byteLength);
+          exactBytes.set(bytes);
+          saveBlob(new Blob([exactBytes], { type: "image/png" }));
+          showToast("Exported 3-Slot Contact Sheet PNG (with Scene Card)");
+        })
+        .catch((err: unknown) => {
+          showToast(err instanceof Error ? err.message : "Contact Sheet export failed");
+        });
+      return;
+    }
+    const sheet = buildFallbackContactSheetCanvas();
+    sheet.toBlob((blob) => {
+      if (blob) {
+        saveBlob(blob);
+        showToast("Exported 3-Slot Contact Sheet PNG");
+      }
+    }, "image/png");
+  }, [buildFallbackContactSheetCanvas, showToast]);
+
   const handleCameraSlot = useCallback(
     (slotIdx: number, save: boolean) => {
       if (save) {
@@ -1200,6 +1299,9 @@ export const App: React.FC = () => {
         handleResetCamera();
       } else if (matchesShortcut(e, sc.toggleGizmos)) {
         e.preventDefault();
+        if (stateRef.current.material.preset === "matcap") {
+          return;
+        }
         commitState((s) => ({
           ...s,
           ui: { ...s.ui, gizmos_visible: !s.ui.gizmos_visible },
@@ -1245,6 +1347,9 @@ export const App: React.FC = () => {
         }));
       } else if (matchesShortcut(e, sc.toggleTerminator)) {
         e.preventDefault();
+        if (stateRef.current.material.preset === "matcap") {
+          return;
+        }
         commitState((s) => ({
           ...s,
           value_study: {
@@ -1336,7 +1441,7 @@ export const App: React.FC = () => {
   const hitTestGizmo = useCallback(
     (xLogical: number, yLogical: number, viewW: number, viewH: number): number => {
       const st = stateRef.current;
-      if (!st.ui.gizmos_visible) return -1;
+      if (!st.ui.gizmos_visible || st.material.preset === "matcap") return -1;
 
       if (isTauriRuntime() && projectedPointsRef.current.length === st.lighting.lights.length) {
         let bestIdx = -1;
@@ -1541,7 +1646,8 @@ export const App: React.FC = () => {
         return { mode: "zoom" };
       }
 
-      if (button === 0 && ((ctrlHeld && altHeld) || altHeld || hitIdx >= 0)) {
+      const isMatcap = st.material.preset === "matcap";
+      if (!isMatcap && button === 0 && ((ctrlHeld && altHeld) || altHeld || hitIdx >= 0)) {
         undoStackRef.current = [...undoStackRef.current.slice(-(MAX_UNDO_STEPS - 1)), st];
         redoStackRef.current = [];
         syncUndoCounts();
@@ -1731,6 +1837,11 @@ export const App: React.FC = () => {
 
   const flushNativePointerMove = useCallback(() => {
     moveRafRef.current = null;
+    if (stateRef.current.material.preset === "matcap") {
+      pendingMoveRef.current = null;
+      setHoverInfoSafe(null);
+      return;
+    }
     if (moveInFlightRef.current || !pendingMoveRef.current) {
       return;
     }
@@ -1780,6 +1891,11 @@ export const App: React.FC = () => {
       ctrlHeld: boolean
     ) => {
       const st = stateRef.current;
+      if (st.material.preset === "matcap") {
+        pendingMoveRef.current = null;
+        setHoverInfoSafe(null);
+        return;
+      }
       if (isTauriRuntime()) {
         pendingMoveRef.current = {
           xLogical,
@@ -2243,27 +2359,157 @@ export const App: React.FC = () => {
     (presetId: string) => {
       const spec = CLASSIC_KEY_RIG[presetId];
       if (!spec) return;
-      commitState((s) => ({
-        ...s,
-        lighting: {
-          ...s.lighting,
-          active_preset_id: presetId,
-          lights: s.lighting.lights.map((l, i) =>
-            i === 0
-              ? { ...l, ...spec, color_mode: "kelvin", tint_rgb: [1, 1, 1] }
-              : l
-          ),
-        },
-      }));
+      commitState((s) =>
+        applyWarmKeyCoolBounce({
+          ...s,
+          lighting: {
+            ...s.lighting,
+            active_preset_id: presetId,
+            lights: s.lighting.lights.map((l, i) =>
+              i === 0
+                ? { ...l, ...spec, color_mode: "kelvin", tint_rgb: [1, 1, 1] }
+                : l
+            ),
+          },
+        })
+      );
     },
     [commitState]
   );
 
   const handleUpdateLight = useCallback(
     (lightId: string, patch: Partial<LightEntry>) => {
-      commitState((s) => updateLightById(s, lightId, patch));
+      commitState((s) => applyWarmKeyCoolBounce(updateLightById(s, lightId, patch)));
     },
     [commitState]
+  );
+
+  const handleToggleWarmKeyCoolBounce = useCallback(
+    (enabled: boolean) => {
+      commitState((s) =>
+        applyWarmKeyCoolBounce({
+          ...s,
+          lighting: {
+            ...s.lighting,
+            warm_key_cool_bounce_lock: enabled,
+          },
+        })
+      );
+    },
+    [commitState]
+  );
+
+  const handleUploadGoboPng = useCallback(
+    (file: File) => {
+      void importGoboPngBytes(file)
+        .then((assetId) => {
+          commitState((s) => ({
+            ...s,
+            lighting: {
+              ...s.lighting,
+              gobo_mode: "custom",
+              gobo_asset_id: assetId,
+            },
+          }));
+          showToast(`Loaded Gobo PNG: ${file.name}`);
+        })
+        .catch((err: unknown) => {
+          showToast(err instanceof Error ? err.message : "Failed to load Gobo PNG");
+        });
+    },
+    [commitState, showToast]
+  );
+
+  const handleClearGoboPng = useCallback(() => {
+    void clearGoboPng()
+      .then(() => {
+        commitState((s) => ({
+          ...s,
+          lighting: {
+            ...s.lighting,
+            gobo_mode: s.lighting.gobo_mode === "custom" ? "off" : s.lighting.gobo_mode,
+            gobo_asset_id: null,
+          },
+        }));
+        showToast("Cleared custom Gobo PNG");
+      })
+      .catch((err: unknown) => {
+        showToast(err instanceof Error ? err.message : "Failed to clear Gobo PNG");
+      });
+  }, [commitState, showToast]);
+
+  const handleUploadMatcapPng = useCallback(
+    (file: File) => {
+      void importMatcapPngBytes(file)
+        .then((assetId) => {
+          commitState((s) => ({
+            ...s,
+            material: {
+              ...s.material,
+              preset: "matcap",
+              matcap_asset_id: assetId,
+            },
+          }));
+          showToast(`Loaded MatCap PNG: ${file.name}`);
+        })
+        .catch((err: unknown) => {
+          showToast(err instanceof Error ? err.message : "Failed to load MatCap PNG");
+        });
+    },
+    [commitState, showToast]
+  );
+
+  const handleClearMatcapPng = useCallback(() => {
+    void clearMatcapPng()
+      .then(() => {
+        commitState((s) => ({
+          ...s,
+          material: {
+            ...s.material,
+            matcap_asset_id: null,
+          },
+        }));
+        showToast("Restored built-in MatCap sphere");
+      })
+      .catch((err: unknown) => {
+        showToast(err instanceof Error ? err.message : "Failed to clear MatCap PNG");
+      });
+  }, [commitState, showToast]);
+
+  const handleImportPngCardFile = useCallback(
+    (file: File) => {
+      if (file.size === 0 || file.size > 32 * 1024 * 1024) {
+        showToast("PNG file must be between 1 byte and 32 MiB");
+        return;
+      }
+      void file
+        .arrayBuffer()
+        .then((buf) => parsePngStateBytes(new Uint8Array(buf)))
+        .then((restored) => {
+          if (!restored) {
+            showToast("PNG contains no Heliodon scene card");
+            return;
+          }
+          commitState((s) =>
+            normalizeLegacyState({
+              ...restored,
+              ui: {
+                ...restored.ui,
+                theme: s.ui.theme,
+                mode: s.ui.mode,
+              },
+            })
+          );
+          if (restored.lighting.active_preset_id === null && restored.lighting.warm_key_cool_bounce_lock) {
+            commitState((s) => applyWarmKeyCoolBounce(s), false);
+          }
+          showToast(`Restored scene from PNG Preset Card (${file.name})`);
+        })
+        .catch((err: unknown) => {
+          showToast(err instanceof Error ? err.message : "Failed to parse PNG Preset Card");
+        });
+    },
+    [commitState, showToast]
   );
 
   const handleRemoveLight = useCallback(
@@ -2375,6 +2621,8 @@ export const App: React.FC = () => {
       handleImportHdriFile(file);
     } else if (/\.(glb|gltf|obj|fbx)$/.test(lower)) {
       handleImportMeshFile(file);
+    } else if (lower.endsWith(".png")) {
+      handleImportPngCardFile(file);
     } else if (lower.endsWith(".json")) {
       handleImportPresetsFile(file);
     } else {
@@ -2472,6 +2720,9 @@ export const App: React.FC = () => {
 
   const handleUpdateSettings = useCallback(
     (patch: Partial<AppSettings>) => {
+      if (patch.theme !== undefined && patch.theme !== settingsRef.current.theme) {
+        triggerThemeSwitchFreeze();
+      }
       const next = { ...settingsRef.current, ...patch };
       settingsRef.current = next;
       setSettings(next);
@@ -2612,6 +2863,7 @@ export const App: React.FC = () => {
   };
 
   return (
+    <StudioTooltipProvider>
     <div
       className={`studio-shell ${compactMode ? "is-compact-shell" : ""}`}
       data-theme={state.ui.theme}
@@ -2676,6 +2928,7 @@ export const App: React.FC = () => {
           }))
         }
         onToggleTheme={() => {
+          triggerThemeSwitchFreeze();
           const nextTheme: ThemeMode =
             state.ui.theme === "dark_studio" ? "editorial_light" : "dark_studio";
           commitState((s) => ({
@@ -2771,6 +3024,9 @@ export const App: React.FC = () => {
         }}
         onCopyPngClipboard={handleCopyPngClipboard}
         onExportPng={handleExportPng}
+        onCopyContactSheet={handleCopyContactSheet}
+        onExportContactSheet={handleExportContactSheet}
+        onImportPngCardFile={handleImportPngCardFile}
         onDropFiles={handleDropFiles}
       />
 
@@ -2814,6 +3070,14 @@ export const App: React.FC = () => {
           onImportPresetsFile={handleImportPresetsFile}
           onCopyPngClipboard={handleCopyPngClipboard}
           onExportPng={handleExportPng}
+          onCopyContactSheet={handleCopyContactSheet}
+          onExportContactSheet={handleExportContactSheet}
+          onImportPngCardFile={handleImportPngCardFile}
+          onUploadGoboPng={handleUploadGoboPng}
+          onClearGoboPng={handleClearGoboPng}
+          onUploadMatcapPng={handleUploadMatcapPng}
+          onClearMatcapPng={handleClearMatcapPng}
+          onToggleWarmKeyCoolBounce={handleToggleWarmKeyCoolBounce}
           onSaveCameraSlot={(slotIdx) => handleCameraSlot(slotIdx, true)}
           onRecallCameraSlot={(slotIdx) => handleCameraSlot(slotIdx, false)}
         />
@@ -2836,6 +3100,7 @@ export const App: React.FC = () => {
         onResetAllScene={handleResetAllScene}
       />
     </div>
+    </StudioTooltipProvider>
   );
 };
 

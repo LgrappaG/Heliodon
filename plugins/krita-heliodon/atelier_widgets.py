@@ -195,7 +195,6 @@ class ScrubSlider(QWidget):
             self._open_inline_edit()
             return
         mods = ev.modifiers() if hasattr(ev, "modifiers") else 0
-        shift_held = bool(mods & MOD_SHIFT)
         self._dragging = True
         self._drag_moved = False
         self._drag_start_x = x

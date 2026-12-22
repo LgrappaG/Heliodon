@@ -117,6 +117,56 @@ MATERIALS: tuple[dict[str, Any], ...] = (
         "fresnel_rim_weight": 0.9,
     },
     {
+        "id": "toon",
+        "label": "Toon",
+        "short": "Toon",
+        "swatch": "#E2C379",
+        "roughness": 0.72,
+        "metallic": 0.0,
+        "sss_weight": 0.0,
+        "fresnel_rim_weight": 0.0,
+    },
+    {
+        "id": "hair",
+        "label": "Hair",
+        "short": "Hair",
+        "swatch": "#6E5340",
+        "roughness": 0.34,
+        "metallic": 0.0,
+        "sss_weight": 0.0,
+        "fresnel_rim_weight": 0.15,
+    },
+    {
+        "id": "cloth",
+        "label": "Cloth",
+        "short": "Cloth",
+        "swatch": "#6B8E9B",
+        "roughness": 0.82,
+        "metallic": 0.0,
+        "sss_weight": 0.0,
+        "fresnel_rim_weight": 0.08,
+    },
+    {
+        "id": "ceramic",
+        "label": "Ceramic",
+        "short": "Ceramic",
+        "swatch": "#DCE3E8",
+        "roughness": 0.28,
+        "metallic": 0.0,
+        "sss_weight": 0.0,
+        "fresnel_rim_weight": 0.12,
+    },
+    {
+        "id": "matcap",
+        "label": "MatCap",
+        "short": "MatCap",
+        "swatch": "#C87D5C",
+        "roughness": 0.5,
+        "metallic": 0.0,
+        "sss_weight": 0.0,
+        "fresnel_rim_weight": 0.0,
+    },
+    {
         "id": "custom",
         "label": "Custom",
         "short": "Custom",
@@ -126,6 +176,32 @@ MATERIALS: tuple[dict[str, Any], ...] = (
         "sss_weight": 0.0,
         "fresnel_rim_weight": 0.15,
     },
+)
+
+SIMPLE_MATERIAL_IDS: tuple[str, ...] = (
+    "matte_clay",
+    "skin_sss",
+    "metallic",
+    "fresnel",
+    "toon",
+    "custom",
+)
+SIMPLE_MATERIALS: tuple[dict[str, Any], ...] = tuple(
+    m for m in MATERIALS if m["id"] in SIMPLE_MATERIAL_IDS
+)
+
+GOBO_MODES: tuple[tuple[str, str], ...] = (
+    ("window", "Window"),
+    ("blinds", "Blinds"),
+    ("foliage", "Foliage"),
+    ("arch", "Arch"),
+)
+
+MATCAP_PRESETS: tuple[tuple[int, str], ...] = (
+    (0, "Plaster"),
+    (1, "Terra"),
+    (2, "Ceramic"),
+    (3, "Bronze"),
 )
 
 CLAY_SWATCHES: tuple[str, ...] = ("#C4B9AD", "#D8C5B4", "#9FA3AB", "#B88B72", "#DFDFDA")
@@ -159,6 +235,50 @@ VALUE_MODES_ADV: tuple[tuple[str, str], ...] = (
 LIGHT_KINDS: tuple[str, ...] = ("key", "fill", "rim", "area", "point")
 MESH_EXTS = {".glb", ".gltf", ".obj", ".fbx"}
 HDRI_EXTS = {".hdr"}
+PNG_EXTS = {".png"}
+
+
+def middle_truncate(text: str, max_chars: int = 24) -> str:
+    trimmed = text.strip()
+    if len(trimmed) <= max_chars or max_chars < 7:
+        return trimmed
+    tail_budget = max(4, min(10, int((max_chars - 1) * 0.4)))
+    head_budget = max(2, max_chars - 1 - tail_budget)
+    return f"{trimmed[:head_budget]}\u2026{trimmed[-tail_budget:]}"
+
+
+def complementary_bounce_kelvin(key_kelvin: float) -> int:
+    k = max(1800.0, min(12000.0, float(key_kelvin)))
+    raw = 5500.0 + (5500.0 - k) * 0.78 if k <= 5500.0 else 5500.0 - (k - 5500.0) * 0.85
+    return int(round(max(2200.0, min(10500.0, raw))))
+
+
+def _kelvin_ground_hex(kelvin: float) -> str:
+    sky_hex = kelvin_to_srgb_hex(kelvin)
+    lin = hex_to_linear_rgb(sky_hex)
+    return linear_rgb_to_hex([c * 0.25 for c in lin])
+
+
+def sync_warm_key_cool_bounce(state: dict[str, Any]) -> None:
+    lighting = state.setdefault("lighting", {})
+    if not bool(lighting.get("warm_key_cool_bounce_lock", False)):
+        return
+    lights = lighting.get("lights") or []
+    if not lights:
+        return
+    key_k = float(lights[0].get("kelvin", 5200))
+    bounce_k = complementary_bounce_kelvin(key_k)
+    sky_hex = kelvin_to_srgb_hex(bounce_k)
+    ground_hex = _kelvin_ground_hex(bounce_k)
+    hemi = lighting.setdefault("hemisphere", {})
+    hemi["enabled"] = True
+    hemi["sky_hex"] = sky_hex
+    hemi["ground_hex"] = ground_hex
+    for idx, light in enumerate(lights):
+        if idx > 0 and str(light.get("kind", "")).lower() == "fill":
+            light["kelvin"] = bounce_k
+            light["color_mode"] = "kelvin"
+            light["tint_rgb"] = [1.0, 1.0, 1.0]
 
 
 def srgb_channel_to_linear(c: float) -> float:

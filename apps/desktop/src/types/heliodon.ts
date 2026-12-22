@@ -5,7 +5,18 @@ export type ProjectionMode = "perspective" | "ortho";
 export type HdriSource = "softbox_dome" | "north_light" | "warm_rim" | "golden_sky" | "custom";
 export type LightKind = "key" | "fill" | "rim" | "area" | "point";
 export type LightColorMode = "kelvin" | "rgb";
-export type MaterialPreset = "matte_clay" | "skin_sss" | "metallic" | "fresnel" | "custom";
+export type GoboMode = "off" | "window" | "blinds" | "foliage" | "arch" | "custom";
+export type MaterialPreset =
+  | "matte_clay"
+  | "skin_sss"
+  | "metallic"
+  | "fresnel"
+  | "toon"
+  | "hair"
+  | "cloth"
+  | "ceramic"
+  | "matcap"
+  | "custom";
 export type TonemapMode = "neutral" | "agx";
 export type ValueMode =
   | "off"
@@ -172,6 +183,12 @@ export interface HeliodonState {
     lights: LightEntry[];
     hemisphere: HemisphereBounceState;
     shadow_blocker: ShadowBlockerState;
+    gobo_mode: GoboMode;
+    gobo_scale: number;
+    gobo_rotation_deg: number;
+    gobo_softness: number;
+    gobo_asset_id: string | null;
+    warm_key_cool_bounce_lock: boolean;
   };
   material: {
     preset: MaterialPreset;
@@ -182,6 +199,13 @@ export interface HeliodonState {
     fresnel_rim_weight: number;
     planar_shading: boolean;
     sss_scatter_hex: string;
+    toon_steps: number;
+    toon_hardness: number;
+    matcap_preset_id: number;
+    matcap_asset_id: string | null;
+    hair_anisotropy: number;
+    cloth_sheen: number;
+    ceramic_clearcoat: number;
   };
   value_study: {
     tonemap: TonemapMode;
@@ -191,6 +215,7 @@ export interface HeliodonState {
     terminator_color_hex: string;
     squint_enabled: boolean;
     squint_amount: number;
+    form_vs_cast_shadow_mode: boolean;
   };
   canvas_sample: {
     active: boolean;
@@ -543,6 +568,12 @@ export function createDefaultState(): HeliodonState {
         elevation_deg: 65,
         size: 0.85,
       },
+      gobo_mode: "off",
+      gobo_scale: 1.0,
+      gobo_rotation_deg: 0.0,
+      gobo_softness: 0.25,
+      gobo_asset_id: null,
+      warm_key_cool_bounce_lock: false,
     },
     material: {
       preset: "matte_clay",
@@ -553,6 +584,13 @@ export function createDefaultState(): HeliodonState {
       fresnel_rim_weight: 0.0,
       planar_shading: false,
       sss_scatter_hex: "#FF3B1F",
+      toon_steps: 3,
+      toon_hardness: 0.85,
+      matcap_preset_id: 0,
+      matcap_asset_id: null,
+      hair_anisotropy: 0.72,
+      cloth_sheen: 0.65,
+      ceramic_clearcoat: 0.85,
     },
     value_study: {
       tonemap: "agx",
@@ -562,6 +600,7 @@ export function createDefaultState(): HeliodonState {
       terminator_color_hex: "#4F7DF8",
       squint_enabled: false,
       squint_amount: 0.65,
+      form_vs_cast_shadow_mode: false,
     },
     canvas_sample: {
       active: false,
@@ -601,9 +640,31 @@ export function normalizeLegacyState(raw: HeliodonState): HeliodonState {
       hdri: { ...def.lighting.hdri, ...raw.lighting?.hdri },
       hemisphere: { ...def.lighting.hemisphere, ...raw.lighting?.hemisphere },
       shadow_blocker: { ...def.lighting.shadow_blocker, ...raw.lighting?.shadow_blocker },
+      gobo_mode: raw.lighting?.gobo_mode ?? def.lighting.gobo_mode,
+      gobo_scale: raw.lighting?.gobo_scale ?? def.lighting.gobo_scale,
+      gobo_rotation_deg: raw.lighting?.gobo_rotation_deg ?? def.lighting.gobo_rotation_deg,
+      gobo_softness: raw.lighting?.gobo_softness ?? def.lighting.gobo_softness,
+      gobo_asset_id: raw.lighting?.gobo_asset_id ?? def.lighting.gobo_asset_id,
+      warm_key_cool_bounce_lock:
+        raw.lighting?.warm_key_cool_bounce_lock ?? def.lighting.warm_key_cool_bounce_lock,
     },
-    material: { ...def.material, ...raw.material },
-    value_study: { ...def.value_study, ...raw.value_study },
+    material: {
+      ...def.material,
+      ...raw.material,
+      toon_steps: raw.material?.toon_steps ?? def.material.toon_steps,
+      toon_hardness: raw.material?.toon_hardness ?? def.material.toon_hardness,
+      matcap_preset_id: raw.material?.matcap_preset_id ?? def.material.matcap_preset_id,
+      matcap_asset_id: raw.material?.matcap_asset_id ?? def.material.matcap_asset_id,
+      hair_anisotropy: raw.material?.hair_anisotropy ?? def.material.hair_anisotropy,
+      cloth_sheen: raw.material?.cloth_sheen ?? def.material.cloth_sheen,
+      ceramic_clearcoat: raw.material?.ceramic_clearcoat ?? def.material.ceramic_clearcoat,
+    },
+    value_study: {
+      ...def.value_study,
+      ...raw.value_study,
+      form_vs_cast_shadow_mode:
+        raw.value_study?.form_vs_cast_shadow_mode ?? def.value_study.form_vs_cast_shadow_mode,
+    },
     canvas_sample: { ...def.canvas_sample, ...raw.canvas_sample },
   };
 }

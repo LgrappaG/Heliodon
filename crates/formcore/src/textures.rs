@@ -219,30 +219,175 @@ pub fn build_matcap_mip_chain_from_png(png_bytes: &[u8]) -> Result<CpuTextureMip
 }
 
 fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
-    let t = ((x - edge0) / (edge1 - edge0).max(1e-6)).clamp(0.0, 1.0);
+    let denom = edge1 - edge0;
+    if denom.abs() < 1e-6 {
+        return if x >= edge1 { 1.0 } else { 0.0 };
+    }
+    let t = ((x - edge0) / denom).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
 }
 
-fn hash2(x: i32, y: i32) -> f32 {
-    let mut n = (x.wrapping_mul(374_761_393)).wrapping_add(y.wrapping_mul(668_265_263)) as u32;
-    n = (n ^ (n >> 13)).wrapping_mul(1_274_126_177);
-    ((n ^ (n >> 16)) & 0x00ff_ffff) as f32 / 16_777_215.0
+fn hash01(seed: u32) -> f32 {
+    let mut n = seed.wrapping_mul(747_796_405).wrapping_add(2_891_336_453);
+    n = ((n >> ((n >> 28) + 4)) ^ n).wrapping_mul(277_803_737);
+    n = (n >> 22) ^ n;
+    (n & 0x00ff_ffff) as f32 / 16_777_215.0
 }
 
-fn value_noise_2d(x: f32, y: f32) -> f32 {
-    let ix = x.floor() as i32;
-    let iy = y.floor() as i32;
-    let fx = x - ix as f32;
-    let fy = y - iy as f32;
-    let ux = fx * fx * (3.0 - 2.0 * fx);
-    let uy = fy * fy * (3.0 - 2.0 * fy);
-    let a = hash2(ix, iy);
-    let b = hash2(ix + 1, iy);
-    let c = hash2(ix, iy + 1);
-    let d = hash2(ix + 1, iy + 1);
-    let ab = a + (b - a) * ux;
-    let cd = c + (d - c) * ux;
-    ab + (cd - ab) * uy
+#[allow(clippy::too_many_arguments)]
+fn stamp_toroidal_branch(
+    buf: &mut [f32],
+    size: i32,
+    p0: [f32; 2],
+    p1: [f32; 2],
+    bow: f32,
+    r0: f32,
+    r1: f32,
+    occ: f32,
+) {
+    let dx = p1[0] - p0[0];
+    let dy = p1[1] - p0[1];
+    let seg_len = dx.hypot(dy).max(1e-4);
+    let nx = -dy / seg_len;
+    let ny = dx / seg_len;
+    let pad = r0.max(r1) + bow.abs() + 0.025;
+    let min_u = p0[0].min(p1[0]) - pad;
+    let max_u = p0[0].max(p1[0]) + pad;
+    let min_v = p0[1].min(p1[1]) - pad;
+    let max_v = p0[1].max(p1[1]) + pad;
+
+    let ix0 = (min_u * size as f32).floor() as i32;
+    let ix1 = (max_u * size as f32).ceil() as i32;
+    let iy0 = (min_v * size as f32).floor() as i32;
+    let iy1 = (max_v * size as f32).ceil() as i32;
+    let inv_size = 1.0 / size as f32;
+    let feather = 0.004;
+
+    for iy in iy0..=iy1 {
+        let v = (iy as f32 + 0.5) * inv_size;
+        let wy = iy.rem_euclid(size) as usize;
+        for ix in ix0..=ix1 {
+            let u = (ix as f32 + 0.5) * inv_size;
+            let t = (((u - p0[0]) * dx + (v - p0[1]) * dy) / (seg_len * seg_len)).clamp(0.0, 1.0);
+            let bend = 4.0 * t * (1.0 - t) * bow;
+            let bx = p0[0] + dx * t + nx * bend;
+            let by = p0[1] + dy * t + ny * bend;
+            let dist = (u - bx).hypot(v - by);
+            let radius = r0 + (r1 - r0) * t;
+            let cov = smoothstep(radius + feather, radius - feather, dist);
+            if cov > 0.0 {
+                let wx = ix.rem_euclid(size) as usize;
+                let idx = wy * (size as usize) + wx;
+                let val = 1.0 - cov * (1.0 - occ);
+                buf[idx] = buf[idx].min(val);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stamp_toroidal_leaf(
+    buf: &mut [f32],
+    size: i32,
+    cx: f32,
+    cy: f32,
+    angle: f32,
+    half_len: f32,
+    half_wid: f32,
+    bow: f32,
+    occ: f32,
+    feather: f32,
+) {
+    let reach = half_len.max(half_wid) + bow.abs() + feather + 0.01;
+    let ix0 = ((cx - reach) * size as f32).floor() as i32;
+    let ix1 = ((cx + reach) * size as f32).ceil() as i32;
+    let iy0 = ((cy - reach) * size as f32).floor() as i32;
+    let iy1 = ((cy + reach) * size as f32).ceil() as i32;
+    let inv_size = 1.0 / size as f32;
+    let ca = angle.cos();
+    let sa = angle.sin();
+
+    for iy in iy0..=iy1 {
+        let dv = (iy as f32 + 0.5) * inv_size - cy;
+        let wy = iy.rem_euclid(size) as usize;
+        for ix in ix0..=ix1 {
+            let du = (ix as f32 + 0.5) * inv_size - cx;
+            let along = du * ca + dv * sa;
+            let across = -du * sa + dv * ca;
+            let t = along / half_len;
+            let sd = if t.abs() <= 1.0 {
+                let half_w = half_wid * (1.0 - t * t).max(0.0).powf(0.82);
+                let curved_across = across - bow * (1.0 - t * t);
+                let slope = (1.64 * half_wid * t.abs()) / half_len.max(1e-4);
+                (curved_across.abs() - half_w) / (1.0 + slope * slope).sqrt()
+            } else {
+                (along - t.signum() * half_len).hypot(across)
+            };
+            let cov = smoothstep(feather, -feather, sd);
+            if cov > 0.0 {
+                let wx = ix.rem_euclid(size) as usize;
+                let idx = wy * (size as usize) + wx;
+                let val = 1.0 - cov * (1.0 - occ);
+                buf[idx] = buf[idx].min(val);
+            }
+        }
+    }
+}
+
+fn generate_foliage_gobo_grid(size: u32) -> Vec<f32> {
+    let mut buf = vec![1.0_f32; (size * size) as usize];
+    let sz = size as i32;
+
+    // 5 diagonal curved canopy branches crossing the seamless [0, 1]^2 tile.
+    let branches = [
+        ([-0.05, 0.14], [0.58, 0.34], 0.04, 0.009, 0.004),
+        ([0.46, 0.02], [1.06, 0.28], -0.05, 0.008, 0.0035),
+        ([0.10, 0.58], [0.76, 0.84], 0.06, 0.010, 0.004),
+        ([0.55, 0.48], [1.08, 0.72], -0.04, 0.008, 0.0035),
+        ([-0.08, 0.84], [0.44, 1.06], 0.03, 0.007, 0.0035),
+    ];
+    for &(p0, p1, bow, r0, r1) in &branches {
+        stamp_toroidal_branch(&mut buf, sz, p0, p1, bow, r0, r1, 0.05);
+    }
+
+    // Back canopy layer: softer slightly lighter leaves for dappled depth.
+    for i in 0..22_u32 {
+        let u = hash01(100 + i * 7);
+        let v = hash01(101 + i * 11);
+        let angle = (hash01(102 + i * 13) - 0.5) * std::f32::consts::PI + 0.45;
+        let half_len = 0.075 + hash01(103 + i * 17) * 0.040;
+        let half_wid = half_len * (0.34 + hash01(104 + i * 19) * 0.10);
+        let bow = (hash01(105 + i * 23) - 0.5) * 0.018;
+        stamp_toroidal_leaf(&mut buf, sz, u, v, angle, half_len, half_wid, bow, 0.36, 0.010);
+    }
+
+    // Foreground sharp botanical sprays anchored along the curved twigs.
+    for (bi, &(p0, p1, bow, _, _)) in branches.iter().enumerate() {
+        let dx = p1[0] - p0[0];
+        let dy = p1[1] - p0[1];
+        let seg_len = dx.hypot(dy).max(1e-4);
+        let base_angle = dy.atan2(dx);
+        let nx = -dy / seg_len;
+        let ny = dx / seg_len;
+        let count = 11_u32;
+        for li in 0..count {
+            let seed = 1000 + (bi as u32) * 100 + li * 9;
+            let t = (li as f32 + 0.5) / count as f32 + (hash01(seed) - 0.5) * 0.06;
+            let t_clamped = t.clamp(0.05, 0.95);
+            let bend = 4.0 * t_clamped * (1.0 - t_clamped) * bow;
+            let side = if li % 2 == 0 { 1.0 } else { -1.0 };
+            let half_len = 0.068 + hash01(seed + 1) * 0.036;
+            let half_wid = half_len * (0.36 + hash01(seed + 2) * 0.10);
+            let offset = (half_len * 0.62 + 0.014) * side;
+            let leaf_angle = base_angle + side * (0.58 + hash01(seed + 3) * 0.42);
+            let cx = p0[0] + dx * t_clamped + nx * (bend + offset);
+            let cy = p0[1] + dy * t_clamped + ny * (bend + offset);
+            let leaf_bow = side * (0.008 + hash01(seed + 4) * 0.010);
+            stamp_toroidal_leaf(&mut buf, sz, cx, cy, leaf_angle, half_len, half_wid, leaf_bow, 0.04, 0.0035);
+        }
+    }
+
+    buf
 }
 
 /// Returns a process-cached built-in Gobo mask texture with full CPU 2x2 box-filter mipmap chain.
@@ -261,57 +406,67 @@ pub fn cached_builtin_gobo(mode: GoboMode) -> Arc<CpuTextureMipChain> {
             let white = vec![255_u8; 4 * 4 * 4];
             build_rgba8_mip_chain(4, 4, white, false).expect("4x4 white gobo")
         }
+        GoboMode::Foliage => {
+            let size = 512_u32;
+            let grid = generate_foliage_gobo_grid(size);
+            let mut rgba = Vec::with_capacity((size * size * 4) as usize);
+            for val in grid {
+                let b = (val.clamp(0.0, 1.0) * 255.0).round() as u8;
+                rgba.extend_from_slice(&[b, b, b, 255]);
+            }
+            build_rgba8_mip_chain(size, size, rgba, false).expect("512x512 foliage gobo")
+        }
         _ => {
-            let size = 256_u32;
+            let size = 512_u32;
             let mut rgba = Vec::with_capacity((size * size * 4) as usize);
             for py in 0..size {
                 let v = (py as f32 + 0.5) / size as f32;
-                let y = v * 2.0 - 1.0;
+                let y_up = 1.0 - v * 2.0;
                 for px in 0..size {
                     let u = (px as f32 + 0.5) / size as f32;
                     let x = u * 2.0 - 1.0;
                     let val = match mode {
                         GoboMode::Window => {
-                            let outer = smoothstep(0.80, 0.74, x.abs().max(y.abs()));
-                            let bar_v = smoothstep(0.055, 0.085, x.abs());
-                            let bar_h = smoothstep(0.055, 0.085, y.abs());
-                            let pane = outer * bar_v * bar_h;
-                            0.04 + 0.96 * pane
+                            let qx = x.abs() - (0.72 - 0.025);
+                            let qy = y_up.abs() - (0.78 - 0.025);
+                            let sd_outer = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - 0.025;
+                            let opening = smoothstep(0.012, -0.012, sd_outer);
+                            let bar_v = smoothstep(0.024, 0.036, x.abs());
+                            let bar_h = smoothstep(0.024, 0.036, y_up.abs());
+                            0.03 + 0.97 * opening * bar_v * bar_h
                         }
                         GoboMode::Blinds => {
-                            let outer = smoothstep(0.92, 0.84, x.abs().max(y.abs()));
-                            let phase = (y * 5.2 + x * 0.25).rem_euclid(1.0);
-                            let slat = smoothstep(0.30, 0.44, phase) * (1.0 - smoothstep(0.84, 0.94, phase));
-                            0.05 + 0.95 * outer * slat
-                        }
-                        GoboMode::Foliage => {
-                            let n1 = value_noise_2d(u * 7.5 + 1.3, v * 7.5 + 2.7);
-                            let n2 = value_noise_2d(u * 15.0 + 5.1, v * 15.0 + 0.9);
-                            let n3 = value_noise_2d(u * 29.0 + 3.4, v * 29.0 + 8.2);
-                            let fbm = n1 * 0.52 + n2 * 0.32 + n3 * 0.16;
-                            let edge_falloff = smoothstep(1.05, 0.68, x.hypot(y));
-                            let dapple = smoothstep(0.41, 0.60, fbm);
-                            0.08 + 0.92 * dapple * edge_falloff
+                            let slats = 6.0_f32;
+                            let phase = (v * slats).fract();
+                            let slit = smoothstep(0.16, 0.21, phase) * smoothstep(0.74, 0.69, phase);
+                            let d_cord = (u - 0.22).abs().min((u - 0.78).abs());
+                            let cord = 0.34 + 0.66 * smoothstep(0.004, 0.011, d_cord);
+                            0.03 + 0.97 * slit * cord
                         }
                         GoboMode::Arch => {
-                            let arch_r = (x / 0.58).hypot((y - 0.12) / 0.68);
-                            let d_rect = (0.58 - x.abs()).min(y + 0.80);
-                            let open = if y <= 0.12 {
-                                smoothstep(-0.04, 0.04, d_rect)
+                            let arch_w = 0.56_f32;
+                            let arch_h = 0.62_f32;
+                            let y_spring = 0.16_f32;
+                            let y_sill = -0.80_f32;
+                            let sd_open = if y_up >= y_spring {
+                                ((x / arch_w).hypot((y_up - y_spring) / arch_h) - 1.0)
+                                    * 0.5
+                                    * (arch_w + arch_h)
                             } else {
-                                smoothstep(1.04, 0.94, arch_r)
+                                let dx = x.abs() - arch_w;
+                                let dy = y_sill - y_up;
+                                dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0)
                             };
-                            let mullion = smoothstep(0.035, 0.065, x.abs());
-                            let transom = smoothstep(0.035, 0.065, (y - 0.12).abs());
-                            0.05 + 0.95 * open * mullion * transom
+                            let open = smoothstep(0.012, -0.012, sd_open);
+                            0.03 + 0.97 * open
                         }
-                        GoboMode::Off | GoboMode::Custom => 1.0,
+                        GoboMode::Off | GoboMode::Custom | GoboMode::Foliage => 1.0,
                     };
                     let b = (val.clamp(0.0, 1.0) * 255.0).round() as u8;
                     rgba.extend_from_slice(&[b, b, b, 255]);
                 }
             }
-            build_rgba8_mip_chain(size, size, rgba, false).expect("256x256 gobo")
+            build_rgba8_mip_chain(size, size, rgba, false).expect("512x512 gobo")
         }
     };
 
@@ -436,8 +591,48 @@ mod tests {
         assert_eq!(npot.mips.last().unwrap().rgba8, vec![200, 200, 200, 200]);
 
         let win = cached_builtin_gobo(GoboMode::Window);
-        assert_eq!(win.mips.len(), 9);
-        assert_eq!((win.mips[0].width, win.mips[0].height), (256, 256));
+        assert_eq!(win.mips.len(), 10);
+        assert_eq!((win.mips[0].width, win.mips[0].height), (512, 512));
+        let px_at = |chain: &CpuTextureMipChain, x: u32, y: u32| -> u8 {
+            chain.mips[0].rgba8[((y * 512 + x) * 4) as usize]
+        };
+        assert!(px_at(&win, 256, 256) < 40, "window center mullion should be dark");
+        assert!(px_at(&win, 160, 160) > 220, "window inner pane should be bright");
+        assert!(px_at(&win, 12, 12) < 30, "window outer masonry should be dark");
+
+        let blinds = cached_builtin_gobo(GoboMode::Blinds);
+        assert_eq!((blinds.mips[0].width, blinds.mips[0].height), (512, 512));
+        let mut b_min = 255_u8;
+        let mut b_max = 0_u8;
+        for y in 0..512 {
+            let v = px_at(&blinds, 256, y);
+            b_min = b_min.min(v);
+            b_max = b_max.max(v);
+        }
+        assert!(b_min < 30 && b_max > 220, "blinds should alternate sharp slats");
+        assert!((px_at(&blinds, 256, 0) as i32 - px_at(&blinds, 256, 511) as i32).abs() <= 12);
+        assert!((px_at(&blinds, 0, 210) as i32 - px_at(&blinds, 511, 210) as i32).abs() <= 2);
+
+        let foliage = cached_builtin_gobo(GoboMode::Foliage);
+        assert_eq!((foliage.mips[0].width, foliage.mips[0].height), (512, 512));
+        let total = 512 * 512;
+        let bright_cnt = foliage.mips[0].rgba8.chunks_exact(4).filter(|p| p[0] > 200).count();
+        let dark_cnt = foliage.mips[0].rgba8.chunks_exact(4).filter(|p| p[0] < 60).count();
+        let bright_pct = (bright_cnt as f32 / total as f32) * 100.0;
+        let dark_pct = (dark_cnt as f32 / total as f32) * 100.0;
+        assert!(
+            (25.0..=70.0).contains(&bright_pct) && dark_pct >= 20.0,
+            "foliage balance unexpected: bright={bright_pct:.1}%, dark={dark_pct:.1}%"
+        );
+
+        let arch = cached_builtin_gobo(GoboMode::Arch);
+        assert_eq!((arch.mips[0].width, arch.mips[0].height), (512, 512));
+        assert!(px_at(&arch, 256, 100) > 220, "arch crown must be bright at top");
+        assert!(px_at(&arch, 256, 16) < 30, "arch wall above crown must be dark");
+        assert!(px_at(&arch, 256, 360) > 220, "arch lower portal must be bright");
+        assert!(px_at(&arch, 24, 360) < 30, "arch side wall must be dark");
+        assert!(px_at(&arch, 256, 495) < 30, "arch sill below floor must be dark");
+
         let mc = cached_builtin_matcap(0);
         assert_eq!(mc.mips.len(), 9);
     }

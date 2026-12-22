@@ -4,6 +4,7 @@ import {
   kelvinToSrgbHex,
   linearRgbToHex,
 } from "../lib/colorUtils";
+import { middleTruncate } from "../lib/uiHelpers";
 import type { ShortcutAction } from "../lib/settings";
 import type {
   GizmoHoverInfo,
@@ -55,6 +56,7 @@ import {
   PRIMITIVE_MODELS,
 } from "./InspectorPanel";
 import { ScrubSlider } from "./ScrubSlider";
+import { StudioTooltip } from "./StudioTooltip";
 
 interface ContextMenuState {
   lightIdx: number;
@@ -201,6 +203,9 @@ interface ViewportCanvasProps {
   onStartWindowResizeSE: () => void;
   onCopyPngClipboard: () => void;
   onExportPng: () => void;
+  onCopyContactSheet: () => void;
+  onExportContactSheet: () => void;
+  onImportPngCardFile: (file: File) => void;
   onDropFiles: (files: FileList) => void;
 }
 
@@ -219,6 +224,11 @@ const MATERIAL_LABELS: Readonly<Record<string, string>> = {
   skin_sss: "Skin SSS",
   metallic: "Metallic",
   fresnel: "Fresnel",
+  toon: "Toon",
+  hair: "Hair",
+  cloth: "Cloth",
+  ceramic: "Ceramic",
+  matcap: "MatCap",
   custom: "Custom",
 };
 
@@ -337,14 +347,19 @@ const ViewportCanvasInner: React.FC<ViewportCanvasProps> = ({
   onStartWindowResizeSE,
   onCopyPngClipboard,
   onExportPng,
+  onCopyContactSheet,
+  onExportContactSheet,
+  onImportPngCardFile,
   onDropFiles,
 }) => {
   const stageRef = useRef<HTMLElement | null>(null);
   const modelPickerRef = useRef<HTMLDivElement | null>(null);
   const anglePickerRef = useRef<HTMLDivElement | null>(null);
+  const exportMenuRef = useRef<HTMLDivElement | null>(null);
   const compactDrawerRef = useRef<HTMLDivElement | null>(null);
   const studyPopoverRef = useRef<HTMLDivElement | null>(null);
   const topMeshInputRef = useRef<HTMLInputElement | null>(null);
+  const topPngCardInputRef = useRef<HTMLInputElement | null>(null);
   const dragModeRef = useRef<DragMode>(null);
   const spaceHeldRef = useRef(false);
   const lastPosRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
@@ -356,14 +371,17 @@ const ViewportCanvasInner: React.FC<ViewportCanvasProps> = ({
   const [spaceGrabbing, setSpaceGrabbing] = useState(false);
   const [ctxMenu, setCtxMenu] = useState<ContextMenuState | null>(null);
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
+  const [modelSearch, setModelSearch] = useState("");
   const [angleMenuOpen, setAngleMenuOpen] = useState(false);
+  const [exportMenuOpen, setExportMenuOpen] = useState(false);
   const [confirmDeleteModelId, setConfirmDeleteModelId] = useState<string | null>(null);
   const [compactStudyOpen, setCompactStudyOpen] = useState(false);
 
   const isSimple = state.ui.mode === "simple";
+  const isMatcap = state.material.preset === "matcap";
   const grayActive =
     state.ui.calibrated_gray_backdrop || state.ui.theme === "editorial_light";
-  const assetLabel = resolveAssetDisplayName(state.asset.asset_id, userModels);
+  const assetLabel = middleTruncate(resolveAssetDisplayName(state.asset.asset_id, userModels), 22);
   const matLabel = MATERIAL_LABELS[state.material.preset] ?? state.material.preset;
 
   const activeCompactLight =
@@ -432,8 +450,18 @@ const ViewportCanvasInner: React.FC<ViewportCanvasProps> = ({
     };
   }, []);
 
+  const totalModelsCount =
+    BUILTIN_HEAD_MODELS.length +
+    BUILTIN_HAND_MODELS.length +
+    PRIMITIVE_MODELS.length +
+    userModels.length;
+  const searchNeedle = modelSearch.trim().toLowerCase();
+  const filterModel = (label: string) =>
+    !searchNeedle || label.toLowerCase().includes(searchNeedle);
+
   useEffect(() => {
-    if (!modelMenuOpen && !angleMenuOpen && !compactLightOpen && !compactStudyOpen) return;
+    if (!modelMenuOpen && !angleMenuOpen && !exportMenuOpen && !compactLightOpen && !compactStudyOpen)
+      return;
     const onPointerDownOutside = (e: PointerEvent) => {
       const target = e.target as Node | null;
       if (!target) return;
@@ -443,6 +471,9 @@ const ViewportCanvasInner: React.FC<ViewportCanvasProps> = ({
       }
       if (angleMenuOpen && anglePickerRef.current && !anglePickerRef.current.contains(target)) {
         setAngleMenuOpen(false);
+      }
+      if (exportMenuOpen && exportMenuRef.current && !exportMenuRef.current.contains(target)) {
+        setExportMenuOpen(false);
       }
       if (
         compactLightOpen &&
@@ -468,6 +499,7 @@ const ViewportCanvasInner: React.FC<ViewportCanvasProps> = ({
         setConfirmDeleteModelId(null);
       }
       if (angleMenuOpen) setAngleMenuOpen(false);
+      if (exportMenuOpen) setExportMenuOpen(false);
       if (compactStudyOpen) setCompactStudyOpen(false);
       if (compactLightOpen) onCloseCompactLight();
     };
@@ -477,7 +509,7 @@ const ViewportCanvasInner: React.FC<ViewportCanvasProps> = ({
       window.removeEventListener("pointerdown", onPointerDownOutside, true);
       window.removeEventListener("keydown", onKeyDown, true);
     };
-  }, [modelMenuOpen, angleMenuOpen, compactLightOpen, compactStudyOpen, onCloseCompactLight]);
+  }, [modelMenuOpen, angleMenuOpen, exportMenuOpen, compactLightOpen, compactStudyOpen, onCloseCompactLight]);
 
   useEffect(() => {
     if (!compactMode) {
@@ -523,6 +555,7 @@ const ViewportCanvasInner: React.FC<ViewportCanvasProps> = ({
     }
     setModelMenuOpen(false);
     setAngleMenuOpen(false);
+    setExportMenuOpen(false);
     const { x, y, w, h } = getLocalCoords(e);
 
     if (eyedropperActive && e.button === 0) {
@@ -669,6 +702,17 @@ const ViewportCanvasInner: React.FC<ViewportCanvasProps> = ({
         onChange={(e) => {
           const f = e.target.files?.[0];
           if (f) onImportMeshFile(f);
+          e.target.value = "";
+        }}
+      />
+      <input
+        ref={topPngCardInputRef}
+        type="file"
+        accept=".png"
+        className="sr-only"
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          if (f) onImportPngCardFile(f);
           e.target.value = "";
         }}
       />
@@ -867,8 +911,18 @@ const ViewportCanvasInner: React.FC<ViewportCanvasProps> = ({
                   aria-label="Study Model Selector"
                   onPointerDown={(e) => e.stopPropagation()}
                 >
+                  {totalModelsCount >= 10 && (
+                    <input
+                      type="search"
+                      className="list-search-input"
+                      placeholder="Filter models…"
+                      aria-label="Filter models"
+                      value={modelSearch}
+                      onChange={(e) => setModelSearch(e.target.value)}
+                    />
+                  )}
                   <div className="popover-heading">Study Heads &amp; Busts</div>
-                  {BUILTIN_HEAD_MODELS.map((m) => (
+                  {BUILTIN_HEAD_MODELS.filter((m) => filterModel(m.label)).map((m) => (
                     <button
                       key={m.id}
                       type="button"
@@ -886,7 +940,7 @@ const ViewportCanvasInner: React.FC<ViewportCanvasProps> = ({
 
                   <div className="popover-divider" />
                   <div className="popover-heading">Hands &amp; Anatomy</div>
-                  {BUILTIN_HAND_MODELS.map((m) => (
+                  {BUILTIN_HAND_MODELS.filter((m) => filterModel(m.label)).map((m) => (
                     <button
                       key={m.id}
                       type="button"
@@ -905,7 +959,7 @@ const ViewportCanvasInner: React.FC<ViewportCanvasProps> = ({
                   <div className="popover-divider" />
                   <div className="popover-heading">Geometric Primitives</div>
                   <div className="popover-grid">
-                    {PRIMITIVE_MODELS.map((m) => (
+                    {PRIMITIVE_MODELS.filter((m) => filterModel(m.label)).map((m) => (
                       <button
                         key={m.id}
                         type="button"
@@ -926,22 +980,27 @@ const ViewportCanvasInner: React.FC<ViewportCanvasProps> = ({
                     <>
                       <div className="popover-divider" />
                       <div className="popover-heading">Imported Models</div>
-                      {userModels.map((m) => (
-                        <div key={m.assetId} className="popover-item-row">
-                          <button
-                            type="button"
-                            role="option"
-                            aria-selected={state.asset.asset_id === m.assetId}
-                            className={`popover-item ${
-                              state.asset.asset_id === m.assetId ? "is-active" : ""
-                            }`}
-                            onClick={() => {
-                              onSelectAsset(m.assetId);
-                              setModelMenuOpen(false);
-                            }}
-                          >
-                            {m.filename}
-                          </button>
+                      {userModels
+                        .filter((m) => filterModel(m.filename))
+                        .map((m) => (
+                          <div key={m.assetId} className="popover-item-row">
+                            <button
+                              type="button"
+                              role="option"
+                              aria-selected={state.asset.asset_id === m.assetId}
+                              className={`popover-item ${
+                                state.asset.asset_id === m.assetId ? "is-active" : ""
+                              }`}
+                              title={m.filename}
+                              onClick={() => {
+                                onSelectAsset(m.assetId);
+                                setModelMenuOpen(false);
+                              }}
+                            >
+                              <span className="middle-truncate-label">
+                                {middleTruncate(m.filename, 24)}
+                              </span>
+                            </button>
                           {confirmDeleteModelId === m.assetId ? (
                             <div className="row gap-xs" onClick={(e) => e.stopPropagation()}>
                               <button
@@ -1065,88 +1124,175 @@ const ViewportCanvasInner: React.FC<ViewportCanvasProps> = ({
               A/B
             </button>
 
-            <button
-              type="button"
-              className="topbar-icon-btn"
-              disabled={!canUndo}
-              aria-label="Undo"
-              title={`Undo (${shortcuts.undo ?? "Ctrl+Z"})`}
-              onClick={onUndo}
-            >
-              <IconUndo size={14} />
-            </button>
-            <button
-              type="button"
-              className="topbar-icon-btn"
-              disabled={!canRedo}
-              aria-label="Redo"
-              title={`Redo (${shortcuts.redo ?? "Ctrl+Shift+Z"})`}
-              onClick={onRedo}
-            >
-              <IconRedo size={14} />
-            </button>
+            <StudioTooltip label={`Undo (${shortcuts.undo ?? "Ctrl+Z"})`}>
+              <button
+                type="button"
+                className="topbar-icon-btn"
+                disabled={!canUndo}
+                aria-label="Undo"
+                onClick={onUndo}
+              >
+                <IconUndo size={14} />
+              </button>
+            </StudioTooltip>
+            <StudioTooltip label={`Redo (${shortcuts.redo ?? "Ctrl+Shift+Z"})`}>
+              <button
+                type="button"
+                className="topbar-icon-btn"
+                disabled={!canRedo}
+                aria-label="Redo"
+                onClick={onRedo}
+              >
+                <IconRedo size={14} />
+              </button>
+            </StudioTooltip>
 
-            <button
-              type="button"
-              className={`topbar-icon-btn ${state.ui.gizmos_visible ? "is-pinned" : ""}`}
-              aria-label="Toggle Light Gizmos"
-              aria-pressed={state.ui.gizmos_visible}
-              title={`Toggle 3D Light Gizmos (${shortcuts.toggleGizmos ?? "G"})`}
-              onClick={onToggleGizmosVisible}
+            <StudioTooltip
+              label={
+                isMatcap
+                  ? "Light Gizmos disabled in MatCap (baked lighting)"
+                  : `Toggle 3D Light Gizmos (${shortcuts.toggleGizmos ?? "G"})`
+              }
             >
-              <IconGizmo size={14} />
-            </button>
+              <button
+                type="button"
+                className={`topbar-icon-btn ${state.ui.gizmos_visible && !isMatcap ? "is-pinned" : ""}`}
+                disabled={isMatcap}
+                aria-label="Toggle Light Gizmos"
+                aria-pressed={state.ui.gizmos_visible && !isMatcap}
+                onClick={onToggleGizmosVisible}
+              >
+                <IconGizmo size={14} />
+              </button>
+            </StudioTooltip>
 
-            <button
-              type="button"
-              className={`topbar-icon-btn ${pinnedOnTop ? "is-pinned" : ""}`}
-              aria-label="Pin Always on Top"
-              aria-pressed={pinnedOnTop}
-              title={`Pin Window Always on Top (${shortcuts.togglePin ?? "Ctrl+Shift+P"})`}
-              onClick={onTogglePin}
-            >
-              <IconPin size={14} />
-            </button>
+            <StudioTooltip label={`Pin Always on Top (${shortcuts.togglePin ?? "Ctrl+Shift+P"})`}>
+              <button
+                type="button"
+                className={`topbar-icon-btn ${pinnedOnTop ? "is-pinned" : ""}`}
+                aria-label="Pin Always on Top"
+                aria-pressed={pinnedOnTop}
+                onClick={onTogglePin}
+              >
+                <IconPin size={14} />
+              </button>
+            </StudioTooltip>
 
-            <button
-              type="button"
-              className="topbar-icon-btn"
-              aria-label="Switch to Compact Floating Mode"
-              title={`Borderless Compact Mode (${shortcuts.toggleCompact ?? "Ctrl+Shift+M"})`}
-              onClick={onToggleCompact}
-            >
-              <IconCompact size={14} />
-            </button>
+            <StudioTooltip label={`Borderless Compact (${shortcuts.toggleCompact ?? "Ctrl+Shift+M"})`}>
+              <button
+                type="button"
+                className="topbar-icon-btn"
+                aria-label="Switch to Compact Floating Mode"
+                onClick={onToggleCompact}
+              >
+                <IconCompact size={14} />
+              </button>
+            </StudioTooltip>
 
-            <button
-              type="button"
-              className="topbar-icon-btn"
-              aria-label="Copy Transparent PNG"
-              title={`Copy Alpha PNG (${shortcuts.copyPng ?? "Ctrl+C"})`}
-              onClick={onCopyPngClipboard}
-            >
-              <IconCopy size={14} />
-            </button>
+            <StudioTooltip label={`Copy Transparent PNG + Scene Card (${shortcuts.copyPng ?? "Ctrl+C"})`}>
+              <button
+                type="button"
+                className="topbar-icon-btn"
+                aria-label="Copy Transparent PNG"
+                onClick={onCopyPngClipboard}
+              >
+                <IconCopy size={14} />
+              </button>
+            </StudioTooltip>
 
-            <button
-              type="button"
-              className="topbar-icon-btn"
-              aria-label="Export Transparent PNG"
-              title="Save Transparent PNG"
-              onClick={onExportPng}
-            >
-              <IconDownload size={14} />
-            </button>
+            <div className="export-menu-wrap" ref={exportMenuRef}>
+              <StudioTooltip label="Export PNG, Contact Sheet, or Load PNG Card">
+                <button
+                  type="button"
+                  className={`topbar-text-btn ${exportMenuOpen ? "is-active" : ""}`}
+                  aria-label="Export Menu"
+                  aria-expanded={exportMenuOpen}
+                  aria-haspopup="menu"
+                  onClick={() => setExportMenuOpen((v) => !v)}
+                >
+                  <IconDownload size={13} />
+                  <IconChevronDown size={11} />
+                </button>
+              </StudioTooltip>
+              {exportMenuOpen && (
+                <div
+                  className="export-menu-popover"
+                  role="menu"
+                  aria-label="PNG and Contact Sheet Export"
+                  onPointerDown={(e) => e.stopPropagation()}
+                >
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="export-menu-item"
+                    onClick={() => {
+                      setExportMenuOpen(false);
+                      onCopyPngClipboard();
+                    }}
+                  >
+                    <span>Copy Transparent PNG</span>
+                    <span className="export-menu-kbd">{shortcuts.copyPng ?? "Ctrl+C"}</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="export-menu-item"
+                    onClick={() => {
+                      setExportMenuOpen(false);
+                      onCopyContactSheet();
+                    }}
+                  >
+                    <span>Copy 3-Slot Contact Sheet</span>
+                  </button>
+                  <div className="popover-divider" />
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="export-menu-item"
+                    onClick={() => {
+                      setExportMenuOpen(false);
+                      onExportPng();
+                    }}
+                  >
+                    <span>Save PNG (Scene Card)</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="export-menu-item"
+                    onClick={() => {
+                      setExportMenuOpen(false);
+                      onExportContactSheet();
+                    }}
+                  >
+                    <span>Export Contact Sheet PNG</span>
+                  </button>
+                  <div className="popover-divider" />
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="export-menu-item"
+                    onClick={() => {
+                      setExportMenuOpen(false);
+                      topPngCardInputRef.current?.click();
+                    }}
+                  >
+                    <span>Load PNG Preset Card…</span>
+                  </button>
+                </div>
+              )}
+            </div>
 
-            <button
-              type="button"
-              className="topbar-icon-btn"
-              aria-label="Open Settings"
-              title="Studio Settings (Ctrl+,)"
-              onClick={onOpenSettings}
-            >
-              <IconSettings size={14} />
-            </button>
+            <StudioTooltip label="Studio Settings (Ctrl+,)">
+              <button
+                type="button"
+                className="topbar-icon-btn"
+                aria-label="Open Settings"
+                onClick={onOpenSettings}
+              >
+                <IconSettings size={14} />
+              </button>
+            </StudioTooltip>
           </div>
         </div>
       )}
@@ -1338,7 +1484,7 @@ const ViewportCanvasInner: React.FC<ViewportCanvasProps> = ({
           title="Click to dismiss hint"
           onClick={onDismissOnboarding}
         >
-          Drag: camera · Space/Shift+Drag: pan · Ctrl+Drag: zoom · Alt+Drag: light · Ctrl+Alt: highlight · G: gizmos
+          Drag: camera · Space/Shift+Drag: pan · Alt+Drag: light · Drop .glb/.hdr/.png Card · G: gizmos
         </button>
       )}
 
@@ -1538,8 +1684,9 @@ const ViewportCanvasInner: React.FC<ViewportCanvasProps> = ({
               </button>
               <button
                 type="button"
+                disabled={isMatcap}
                 className={`compact-study-item ${
-                  state.value_study.terminator_enabled ? "is-active" : ""
+                  state.value_study.terminator_enabled && !isMatcap ? "is-active" : ""
                 }`}
                 onClick={onToggleTerminator}
               >
@@ -1592,10 +1739,15 @@ const ViewportCanvasInner: React.FC<ViewportCanvasProps> = ({
             </button>
             <button
               type="button"
-              className={`compact-dock-btn ${state.ui.gizmos_visible ? "is-active" : ""}`}
-              title={`Toggle Light Gizmos (${shortcuts.toggleGizmos ?? "G"})`}
+              disabled={isMatcap}
+              className={`compact-dock-btn ${state.ui.gizmos_visible && !isMatcap ? "is-active" : ""}`}
+              title={
+                isMatcap
+                  ? "Light Gizmos disabled in MatCap"
+                  : `Toggle Light Gizmos (${shortcuts.toggleGizmos ?? "G"})`
+              }
               aria-label="Toggle Light Gizmos"
-              aria-pressed={state.ui.gizmos_visible}
+              aria-pressed={state.ui.gizmos_visible && !isMatcap}
               onClick={onToggleGizmosVisible}
             >
               <IconGizmo size={15} />
@@ -1741,28 +1893,38 @@ const ViewportCanvasInner: React.FC<ViewportCanvasProps> = ({
                   {vm.label}
                 </button>
               ))}
-              <button
-                type="button"
-                className={`hud-btn ${
-                  state.value_study.terminator_enabled ? "is-active" : ""
-                }`}
-                aria-pressed={state.value_study.terminator_enabled}
-                title={`Shadow Terminator Line (${shortcuts.toggleTerminator ?? "T"})`}
-                onClick={onToggleTerminator}
+              <StudioTooltip
+                label={
+                  isMatcap
+                    ? "Terminator disabled in MatCap (baked lighting)"
+                    : `Shadow Terminator Line (${shortcuts.toggleTerminator ?? "T"})`
+                }
+                placement="top"
               >
-                <IconTerminator size={13} />
-                <span>Term</span>
-              </button>
-              <button
-                type="button"
-                className={`hud-btn ${state.value_study.squint_enabled ? "is-active" : ""}`}
-                aria-pressed={state.value_study.squint_enabled}
-                title={`Squint Blur (${shortcuts.toggleSquint ?? "Q"})`}
-                onClick={onToggleSquint}
-              >
-                <IconSquint size={13} />
-                <span>Squint</span>
-              </button>
+                <button
+                  type="button"
+                  disabled={isMatcap}
+                  className={`hud-btn ${
+                    state.value_study.terminator_enabled && !isMatcap ? "is-active" : ""
+                  }`}
+                  aria-pressed={state.value_study.terminator_enabled && !isMatcap}
+                  onClick={onToggleTerminator}
+                >
+                  <IconTerminator size={13} />
+                  <span>Term</span>
+                </button>
+              </StudioTooltip>
+              <StudioTooltip label={`Squint Blur (${shortcuts.toggleSquint ?? "Q"})`} placement="top">
+                <button
+                  type="button"
+                  className={`hud-btn ${state.value_study.squint_enabled ? "is-active" : ""}`}
+                  aria-pressed={state.value_study.squint_enabled}
+                  onClick={onToggleSquint}
+                >
+                  <IconSquint size={13} />
+                  <span>Squint</span>
+                </button>
+              </StudioTooltip>
 
               <span className="hud-hairline" aria-hidden="true" />
 

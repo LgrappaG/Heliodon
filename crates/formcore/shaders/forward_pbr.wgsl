@@ -434,7 +434,14 @@ fn sample_gobo(world_pos: vec3<f32>) -> f32 {
     let c = cos(rot);
     let s = sin(rot);
     let p = vec2<f32>(gobo_ndc.x * c - gobo_ndc.y * s, gobo_ndc.x * s + gobo_ndc.y * c) / scale;
-    let uv = clamp(vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5), vec2<f32>(0.0), vec2<f32>(1.0));
+    let raw_uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+    let mode_id = light_rig.gobo_params.x;
+    let is_tiled = (mode_id > 1.5 && mode_id < 3.5);
+    let uv = select(
+        clamp(raw_uv, vec2<f32>(0.0), vec2<f32>(1.0)),
+        fract(raw_uv),
+        is_tiled,
+    );
     let max_mip = f32(max(textureNumLevels(gobo_tex), 1u) - 1u);
     let lod = clamp(light_rig.gobo_params.w, 0.0, min(max_mip, 5.5));
     return textureSampleLevel(gobo_tex, gobo_matcap_sampler, uv, lod).r;

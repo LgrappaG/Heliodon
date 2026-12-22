@@ -20,8 +20,9 @@ use formcore::storage::{
 };
 use formcore::uniforms::{GizmoUniforms, SkinningUniforms};
 use formcore::{
-    encode_rgba8_png, FormCoreEngine, FormMesh, GizmoController, HeadlessConfig, HeliodonState,
-    StateController, SurfaceTargetProfile,
+    build_gobo_mip_chain_from_png, build_matcap_mip_chain_from_png, encode_rgba8_png_with_state,
+    parse_png_heliodon_state_with_fallback, CpuTextureMipChain, FormCoreEngine, FormMesh,
+    GizmoController, HeadlessConfig, HeliodonState, StateController, SurfaceTargetProfile,
 };
 use formcore_io::{
     build_skinned_matrices, import_mesh_from_file_with_budget, load_asset_from_manifest,
@@ -35,6 +36,7 @@ const MAX_RENDER_DIM: u32 = 4096;
 const DEFAULT_SHADOW_MAP_SIZE: u32 = 2048;
 const MAX_IMPORT_MESH_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_IPC_UPLOAD_BYTES: usize = 64 * 1024 * 1024;
+const MAX_PNG_TEXTURE_BYTES: usize = 32 * 1024 * 1024;
 
 #[cfg(target_os = "windows")]
 mod win32 {
@@ -182,6 +184,8 @@ struct InnerState {
     engine: Mutex<Option<FormCoreEngine>>,
     current_asset_id: Mutex<String>,
     cached_mesh: Mutex<Arc<FormMesh>>,
+    cached_custom_gobo: Mutex<Option<Arc<CpuTextureMipChain>>>,
+    cached_custom_matcap: Mutex<Option<Arc<CpuTextureMipChain>>>,
     cached_rig_map: Mutex<Option<RigBoneMap>>,
     cached_hand_rig: Mutex<Option<Arc<HandRigSkeleton>>>,
     cached_hand_eval: Mutex<Option<CachedHandEval>>,
@@ -219,6 +223,8 @@ impl AppState {
             engine: Mutex::new(None),
             current_asset_id: Mutex::new(String::from("proc_sphere")),
             cached_mesh: Mutex::new(default_mesh),
+            cached_custom_gobo: Mutex::new(None),
+            cached_custom_matcap: Mutex::new(None),
             cached_rig_map: Mutex::new(None),
             cached_hand_rig: Mutex::new(None),
             cached_hand_eval: Mutex::new(None),
@@ -283,6 +289,16 @@ fn ensure_engine<'a>(
         if let Ok(cached) = inner.cached_mesh.lock() {
             if !cached.vertices.is_empty() && !cached.indices.is_empty() {
                 let _ = engine.set_mesh_shared(Arc::clone(&cached));
+            }
+        }
+        if let Ok(gobo) = inner.cached_custom_gobo.lock() {
+            if let Some(ref chain) = *gobo {
+                let _ = engine.set_custom_gobo_mips(chain);
+            }
+        }
+        if let Ok(matcap) = inner.cached_custom_matcap.lock() {
+            if let Some(ref chain) = *matcap {
+                let _ = engine.set_custom_matcap_mips(chain);
             }
         }
         *guard = Some(engine);
@@ -527,15 +543,17 @@ async fn render_native_preview_rgba8(
         let clean_dpr = dpr.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(1.0).clamp(1.0, 4.0);
 
         let loaded_mesh = sync_mesh_if_needed(&inner, &parsed)?;
-        let gizmo_pair: Option<(GizmoUniforms, GizmoUniforms)> = if parsed.ui.gizmos_visible {
-            let g = inner.gizmo.lock().map_err(|_| "gizmo lock poisoned".to_string())?;
-            Some((
-                g.build_gizmo_uniforms(&parsed, 0),
-                g.build_gizmo_uniforms(&parsed, 1),
-            ))
-        } else {
-            None
-        };
+        let gizmo_pair: Option<(GizmoUniforms, GizmoUniforms)> =
+            if parsed.ui.gizmos_visible && parsed.material.preset != formcore::MaterialPreset::MatCap
+            {
+                let g = inner.gizmo.lock().map_err(|_| "gizmo lock poisoned".to_string())?;
+                Some((
+                    g.build_gizmo_uniforms(&parsed, 0),
+                    g.build_gizmo_uniforms(&parsed, 1),
+                ))
+            } else {
+                None
+            };
 
         let mut payload = Vec::new();
         let (frame_w, frame_h) = {
@@ -670,7 +688,86 @@ fn render_png_internal(
             transparent_bg,
         )
         .map_err(|e| e.to_string())?;
-    encode_rgba8_png(rendered.width, rendered.height, &rendered.rgba8).map_err(|e| e.to_string())
+    encode_rgba8_png_with_state(rendered.width, rendered.height, &rendered.rgba8, &parsed)
+        .map_err(|e| e.to_string())
+}
+
+fn render_contact_sheet_png_internal(
+    inner: &InnerState,
+    state_json: &str,
+    tile_width: u32,
+    tile_height: u32,
+    transparent_bg: bool,
+) -> Result<Vec<u8>, String> {
+    let parsed = HeliodonState::from_json_str(state_json).map_err(|e| e.to_string())?;
+    let loaded_mesh = sync_mesh_if_needed(inner, &parsed)?;
+
+    let mut engine_guard = lock_engine_recover(&inner.engine);
+    let engine = ensure_engine(&mut engine_guard, inner)?;
+    let tw = tile_width.clamp(128, 1024);
+    let th = tile_height.clamp(128, 1024);
+    if let Some((mesh, rig_map, hand_rig)) = loaded_mesh {
+        engine.set_mesh_shared(Arc::clone(&mesh)).map_err(|e| e.to_string())?;
+        store_loaded_rigs(inner, &mesh, rig_map, hand_rig, &parsed.asset.asset_id);
+    }
+    let skin_override = compute_skinning_for_state(inner, &parsed);
+    engine
+        .render_contact_sheet_3slot_png(&parsed, skin_override.as_ref(), tw, th, transparent_bg)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn export_contact_sheet_png_bytes(
+    state: tauri::State<'_, AppState>,
+    state_json: String,
+    tile_width: u32,
+    tile_height: u32,
+    transparent_bg: bool,
+) -> Result<Response, String> {
+    let inner = Arc::clone(&state.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        let png = render_contact_sheet_png_internal(
+            &inner,
+            &state_json,
+            tile_width,
+            tile_height,
+            transparent_bg,
+        )?;
+        Ok(Response::new(png))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn copy_contact_sheet_to_clipboard(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, AppState>,
+    state_json: String,
+    tile_width: u32,
+    tile_height: u32,
+    transparent_bg: bool,
+) -> Result<usize, String> {
+    #[cfg(target_os = "windows")]
+    let hwnd_addr = window.hwnd().map_err(|e| e.to_string())?.0 as usize;
+    #[cfg(not(target_os = "windows"))]
+    let _ = &window;
+    let inner = Arc::clone(&state.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        let png = render_contact_sheet_png_internal(
+            &inner,
+            &state_json,
+            tile_width,
+            tile_height,
+            transparent_bg,
+        )?;
+        let len = png.len();
+        #[cfg(target_os = "windows")]
+        win32::write_png_to_clipboard(hwnd_addr, &png)?;
+        Ok(len)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -1587,6 +1684,170 @@ async fn import_hdri_bytes(
     .map_err(|e| e.to_string())?
 }
 
+fn collect_available_user_asset_ids(user_assets_dir: &Path) -> Vec<String> {
+    let mut ids = Vec::new();
+    let Ok(entries) = std::fs::read_dir(user_assets_dir) else {
+        return ids;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if !matches!(ext.as_str(), "glb" | "gltf" | "obj" | "fbx") {
+            continue;
+        }
+        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+            ids.push(sanitize_asset_id(stem));
+        }
+    }
+    ids
+}
+
+fn sanitized_texture_asset_id(prefix: &str, filename: &str) -> String {
+    let stem = Path::new(filename.trim())
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("custom");
+    let raw = format!("{prefix}_{stem}");
+    sanitize_asset_id(&raw)
+}
+
+#[tauri::command]
+async fn import_gobo_png_bytes(
+    state: tauri::State<'_, AppState>,
+    request: Request<'_>,
+) -> Result<String, String> {
+    let bytes: Vec<u8> = match request.body() {
+        InvokeBody::Raw(raw) => raw.clone(),
+        InvokeBody::Json(_) => {
+            return Err("expected raw binary upload body for import_gobo_png_bytes".to_string());
+        }
+    };
+    let filename = header_str(&request, "x-file-name")
+        .map(|s| decode_percent_ascii(&s))
+        .unwrap_or_else(|| "custom_gobo.png".to_string());
+    let inner = Arc::clone(&state.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        if bytes.is_empty() || bytes.len() > MAX_PNG_TEXTURE_BYTES {
+            return Err("uploaded Gobo PNG must be 1 byte..=32 MiB".to_string());
+        }
+        let chain = Arc::new(build_gobo_mip_chain_from_png(&bytes).map_err(|e| e.to_string())?);
+        if let Ok(mut cached) = inner.cached_custom_gobo.lock() {
+            *cached = Some(Arc::clone(&chain));
+        }
+        let mut engine_guard = lock_engine_recover(&inner.engine);
+        let engine = ensure_engine(&mut engine_guard, &inner)?;
+        engine
+            .set_custom_gobo_mips(&chain)
+            .map_err(|e| e.to_string())?;
+        Ok(sanitized_texture_asset_id("custom_gobo", &filename))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn clear_gobo_png(state: tauri::State<'_, AppState>) -> Result<(), String> {
+    let inner = Arc::clone(&state.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Ok(mut cached) = inner.cached_custom_gobo.lock() {
+            *cached = None;
+        }
+        let mut engine_guard = lock_engine_recover(&inner.engine);
+        if let Some(ref mut engine) = *engine_guard {
+            engine.clear_custom_gobo();
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn import_matcap_png_bytes(
+    state: tauri::State<'_, AppState>,
+    request: Request<'_>,
+) -> Result<String, String> {
+    let bytes: Vec<u8> = match request.body() {
+        InvokeBody::Raw(raw) => raw.clone(),
+        InvokeBody::Json(_) => {
+            return Err("expected raw binary upload body for import_matcap_png_bytes".to_string());
+        }
+    };
+    let filename = header_str(&request, "x-file-name")
+        .map(|s| decode_percent_ascii(&s))
+        .unwrap_or_else(|| "custom_matcap.png".to_string());
+    let inner = Arc::clone(&state.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        if bytes.is_empty() || bytes.len() > MAX_PNG_TEXTURE_BYTES {
+            return Err("uploaded MatCap PNG must be 1 byte..=32 MiB".to_string());
+        }
+        let chain = Arc::new(build_matcap_mip_chain_from_png(&bytes).map_err(|e| e.to_string())?);
+        if let Ok(mut cached) = inner.cached_custom_matcap.lock() {
+            *cached = Some(Arc::clone(&chain));
+        }
+        let mut engine_guard = lock_engine_recover(&inner.engine);
+        let engine = ensure_engine(&mut engine_guard, &inner)?;
+        engine
+            .set_custom_matcap_mips(&chain)
+            .map_err(|e| e.to_string())?;
+        Ok(sanitized_texture_asset_id("custom_matcap", &filename))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn clear_matcap_png(state: tauri::State<'_, AppState>) -> Result<(), String> {
+    let inner = Arc::clone(&state.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Ok(mut cached) = inner.cached_custom_matcap.lock() {
+            *cached = None;
+        }
+        let mut engine_guard = lock_engine_recover(&inner.engine);
+        if let Some(ref mut engine) = *engine_guard {
+            engine.clear_custom_matcap();
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn parse_png_state_bytes(
+    state: tauri::State<'_, AppState>,
+    request: Request<'_>,
+) -> Result<Option<String>, String> {
+    let bytes: Vec<u8> = match request.body() {
+        InvokeBody::Raw(raw) => raw.clone(),
+        InvokeBody::Json(_) => {
+            return Err("expected raw binary upload body for parse_png_state_bytes".to_string());
+        }
+    };
+    let inner = Arc::clone(&state.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        if bytes.is_empty() || bytes.len() > MAX_PNG_TEXTURE_BYTES {
+            return Err("PNG file must be 1 byte..=32 MiB".to_string());
+        }
+        let avail_ids = collect_available_user_asset_ids(&inner.user_assets_dir);
+        let Some(restored) = parse_png_heliodon_state_with_fallback(&bytes, &avail_ids) else {
+            return Ok(None);
+        };
+        serde_json::to_string(&restored)
+            .map(Some)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 async fn list_presets(state: tauri::State<'_, AppState>) -> Result<String, String> {
     let inner = Arc::clone(&state.0);
@@ -1869,6 +2130,13 @@ pub fn run() {
             select_asset,
             export_png_bytes,
             copy_png_to_clipboard,
+            export_contact_sheet_png_bytes,
+            copy_contact_sheet_to_clipboard,
+            import_gobo_png_bytes,
+            clear_gobo_png,
+            import_matcap_png_bytes,
+            clear_matcap_png,
+            parse_png_state_bytes,
             set_always_on_top,
             set_compact_mode,
             set_window_opacity,
