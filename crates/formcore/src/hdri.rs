@@ -51,9 +51,9 @@ fn eval_hdri_dir(index: u32, dir: Vec3) -> Vec3 {
     // Pre-normalized lobe centers (eliminating 65,536+ redundant .normalize() calls).
     const C0_OVERHEAD: Vec3 = Vec3::new(0.250_537_1, 0.881_890_6, 0.400_859_36);
     const C0_BOUNCE: Vec3 = Vec3::new(-0.569_802_9, -0.455_842_32, 0.683_763_44);
-    const C1_WIN: Vec3 = Vec3::new(0.549_450_55, 0.619_380_6, 0.559_440_55);
+    const C1_WIN: Vec3 = Vec3::new(0.549_450_6, 0.619_380_6, 0.559_440_55);
     const C1_FLOOR: Vec3 = Vec3::new(-0.212_132_03, -0.954_594_14, 0.212_132_03);
-    const C2_RIM: Vec3 = Vec3::new(-0.647_418_5, 0.348_609_95, -0.677_299_35);
+    const C2_RIM: Vec3 = Vec3::new(-0.647_418_5, 0.348_609_95, -0.677_299_3);
     const C2_FILL: Vec3 = Vec3::new(0.611_620_8, 0.203_873_6, 0.764_526);
     const C3_SUN: Vec3 = Vec3::new(0.749_625_3, 0.279_860_1, 0.599_700_2);
 
@@ -93,7 +93,8 @@ fn eval_hdri_dir(index: u32, dir: Vec3) -> Vec3 {
 
 /// Returns a process-cached `PrefilteredIbl` for any of the 4 built-in procedural studio HDRIs.
 pub fn cached_procedural_ibl(index: u32, ibl_w: u32, ibl_h: u32) -> Arc<PrefilteredIbl> {
-    static CACHE: OnceLock<RwLock<HashMap<(u32, u32, u32), Arc<PrefilteredIbl>>>> = OnceLock::new();
+    type IblCacheMap = HashMap<(u32, u32, u32), Arc<PrefilteredIbl>>;
+    static CACHE: OnceLock<RwLock<IblCacheMap>> = OnceLock::new();
     let key = (index % 4, ibl_w.max(4), ibl_h.max(2));
     let lock = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
     if let Ok(guard) = lock.read() {

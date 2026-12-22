@@ -16,8 +16,9 @@ use formcore::capability::SurfaceTargetProfile;
 use formcore::color::{hex_to_linear_rgb, linear_rgb_to_srgb_u8, srgb_u8_to_hex};
 use formcore::procedural::generate_procedural;
 use formcore::state::{
-    is_valid_logical_asset_id, sanitize_asset_id, spherical_to_dir, HdriSource, LightColorMode,
-    LightEntry, LightKind, MaterialPreset, ProjectionMode, SourceApp, TonemapMode, ValueMode,
+    is_valid_logical_asset_id, sanitize_asset_id, spherical_to_dir, GoboMode, HdriSource,
+    LightColorMode, LightEntry, LightKind, MaterialPreset, ProjectionMode, SourceApp, TonemapMode,
+    ValueMode,
 };
 use formcore::storage::{
     apply_preset_to_state, default_heliodon_data_dir, PresetCategory, PresetFile, PresetSourceApp,
@@ -25,8 +26,10 @@ use formcore::storage::{
 };
 use formcore::uniforms::GizmoUniforms;
 use formcore::{
-    encode_rgba8_png, pick_pixel_from_rgba8, sample_canvas_rgba8, FormCoreEngine, FormMesh,
-    GizmoController, HeadlessConfig, HeliodonState, StateController,
+    build_gobo_mip_chain_from_png, build_matcap_mip_chain_from_png, encode_rgba8_png,
+    encode_rgba8_png_with_state, parse_png_heliodon_state_with_fallback, pick_pixel_from_rgba8,
+    sample_canvas_rgba8, CpuTextureMipChain, FormCoreEngine, FormMesh, GizmoController,
+    HeadlessConfig, HeliodonState, StateController,
 };
 use formcore_io::{
     build_skinned_matrices, import_mesh_from_file, load_asset_from_manifest, load_builtin_shared,
@@ -104,7 +107,22 @@ pub struct FcGizmoHoverInfo {
 
 type AsyncSnapResult = Result<Vec<u8>, (FcStatus, String)>;
 
+#[derive(Clone)]
+enum PendingTexOp {
+    Upload(CpuTextureMipChain),
+    Clear,
+}
+
+#[derive(Clone, Copy)]
+enum SnapshotKind {
+    SinglePng,
+    SinglePngWithState,
+    ContactSheetPng,
+    ContactSheetRgba,
+}
+
 struct SnapshotRequest {
+    kind: SnapshotKind,
     state: HeliodonState,
     width: u32,
     height: u32,
@@ -113,6 +131,8 @@ struct SnapshotRequest {
     skin_override: Option<formcore::uniforms::SkinningUniforms>,
     pending_mesh: Option<Arc<FormMesh>>,
     pending_hdri: Option<HdrImage>,
+    pending_gobo: Option<PendingTexOp>,
+    pending_matcap: Option<PendingTexOp>,
     async_job_id: Option<u64>,
     reply: Option<mpsc::Sender<AsyncSnapResult>>,
 }
@@ -128,6 +148,8 @@ struct SharedState {
     cached_mesh: Arc<FormMesh>,
     pending_mesh: Option<Arc<FormMesh>>,
     pending_hdri: Option<HdrImage>,
+    pending_gobo: Option<PendingTexOp>,
+    pending_matcap: Option<PendingTexOp>,
     gizmo: GizmoController,
     prev_sample_state: Option<HeliodonState>,
     width_px: u32,
@@ -338,6 +360,8 @@ fn render_worker_loop(mut engine: FormCoreEngine, shared: Arc<RenderShared>) {
                 });
                 let pending_mesh = guard.pending_mesh.take();
                 let pending_hdri = guard.pending_hdri.take();
+                let pending_gobo = guard.pending_gobo.take();
+                let pending_matcap = guard.pending_matcap.take();
                 let gizmo_pair: Option<(GizmoUniforms, GizmoUniforms)> = if state.ui.gizmos_visible {
                     Some((
                         guard.gizmo.build_gizmo_uniforms(&state, 0),
@@ -351,6 +375,8 @@ fn render_worker_loop(mut engine: FormCoreEngine, shared: Arc<RenderShared>) {
                     skin,
                     pending_mesh,
                     pending_hdri,
+                    pending_gobo,
+                    pending_matcap,
                     gizmo_pair,
                     guard.width_px,
                     guard.height_px,
@@ -375,6 +401,42 @@ fn render_worker_loop(mut engine: FormCoreEngine, shared: Arc<RenderShared>) {
                     continue;
                 }
             }
+            if let Some(op) = req.pending_gobo.take() {
+                let res = match op {
+                    PendingTexOp::Upload(chain) => engine.set_custom_gobo_mips(&chain),
+                    PendingTexOp::Clear => {
+                        engine.clear_custom_gobo();
+                        Ok(())
+                    }
+                };
+                if let Err(e) = res {
+                    complete_snapshot_ids(
+                        &shared,
+                        req.async_job_id,
+                        req.reply,
+                        Err((FcStatus::ErrIo, format!("Gobo upload failed: {e}"))),
+                    );
+                    continue;
+                }
+            }
+            if let Some(op) = req.pending_matcap.take() {
+                let res = match op {
+                    PendingTexOp::Upload(chain) => engine.set_custom_matcap_mips(&chain),
+                    PendingTexOp::Clear => {
+                        engine.clear_custom_matcap();
+                        Ok(())
+                    }
+                };
+                if let Err(e) = res {
+                    complete_snapshot_ids(
+                        &shared,
+                        req.async_job_id,
+                        req.reply,
+                        Err((FcStatus::ErrIo, format!("MatCap upload failed: {e}"))),
+                    );
+                    continue;
+                }
+            }
             if let Some(mesh) = req.pending_mesh.take() {
                 if let Err(e) = engine.set_mesh_shared(mesh) {
                     complete_snapshot_ids(
@@ -389,28 +451,85 @@ fn render_worker_loop(mut engine: FormCoreEngine, shared: Arc<RenderShared>) {
             let _ = req.dpr;
             let async_job_id = req.async_job_id;
             let reply = req.reply.take();
-            match engine.render_snapshot_to_rgba8(
-                &req.state,
-                req.skin_override.as_ref(),
-                req.width,
-                req.height,
-                req.transparent_bg,
-            ) {
-                Ok(frame) => {
-                    let shared_enc = Arc::clone(&shared);
-                    thread::spawn(move || {
-                        let encoded = encode_rgba8_png(frame.width, frame.height, &frame.rgba8)
-                            .map_err(|e| (FcStatus::ErrIo, format!("PNG encode failed: {e}")));
-                        complete_snapshot_ids(&shared_enc, async_job_id, reply, encoded);
-                    });
+            match req.kind {
+                SnapshotKind::SinglePng | SnapshotKind::SinglePngWithState => {
+                    let embed_state = matches!(req.kind, SnapshotKind::SinglePngWithState);
+                    match engine.render_snapshot_to_rgba8(
+                        &req.state,
+                        req.skin_override.as_ref(),
+                        req.width,
+                        req.height,
+                        req.transparent_bg,
+                    ) {
+                        Ok(frame) => {
+                            let shared_enc = Arc::clone(&shared);
+                            let st_clone = req.state.clone();
+                            thread::spawn(move || {
+                                let encoded = if embed_state {
+                                    encode_rgba8_png_with_state(
+                                        frame.width,
+                                        frame.height,
+                                        &frame.rgba8,
+                                        &st_clone,
+                                    )
+                                } else {
+                                    encode_rgba8_png(frame.width, frame.height, &frame.rgba8)
+                                }
+                                .map_err(|e| (FcStatus::ErrIo, format!("PNG encode failed: {e}")));
+                                complete_snapshot_ids(&shared_enc, async_job_id, reply, encoded);
+                            });
+                        }
+                        Err(e) => {
+                            complete_snapshot_ids(
+                                &shared,
+                                async_job_id,
+                                reply,
+                                Err((FcStatus::ErrGpuInit, format!("snapshot render failed: {e}"))),
+                            );
+                        }
+                    }
                 }
-                Err(e) => {
-                    complete_snapshot_ids(
-                        &shared,
-                        async_job_id,
-                        reply,
-                        Err((FcStatus::ErrGpuInit, format!("snapshot render failed: {e}"))),
-                    );
+                SnapshotKind::ContactSheetPng => {
+                    match engine.render_contact_sheet_3slot_png(
+                        &req.state,
+                        req.skin_override.as_ref(),
+                        req.width,
+                        req.height,
+                        req.transparent_bg,
+                    ) {
+                        Ok(png_bytes) => {
+                            complete_snapshot_ids(&shared, async_job_id, reply, Ok(png_bytes));
+                        }
+                        Err(e) => {
+                            complete_snapshot_ids(
+                                &shared,
+                                async_job_id,
+                                reply,
+                                Err((FcStatus::ErrGpuInit, format!("contact sheet failed: {e}"))),
+                            );
+                        }
+                    }
+                }
+                SnapshotKind::ContactSheetRgba => {
+                    match engine.render_contact_sheet_3slot_rgba8(
+                        &req.state,
+                        req.skin_override.as_ref(),
+                        req.width,
+                        req.height,
+                        req.transparent_bg,
+                    ) {
+                        Ok(frame) => {
+                            complete_snapshot_ids(&shared, async_job_id, reply, Ok(frame.rgba8));
+                        }
+                        Err(e) => {
+                            complete_snapshot_ids(
+                                &shared,
+                                async_job_id,
+                                reply,
+                                Err((FcStatus::ErrGpuInit, format!("contact sheet failed: {e}"))),
+                            );
+                        }
+                    }
                 }
             }
             continue;
@@ -421,6 +540,8 @@ fn render_worker_loop(mut engine: FormCoreEngine, shared: Arc<RenderShared>) {
             skin,
             pending_mesh,
             pending_hdri,
+            pending_gobo,
+            pending_matcap,
             gizmo_pair,
             width,
             height,
@@ -431,6 +552,32 @@ fn render_worker_loop(mut engine: FormCoreEngine, shared: Arc<RenderShared>) {
             if let Some(ref hdr) = pending_hdri {
                 if let Err(e) = engine.set_custom_hdri(hdr.width, hdr.height, &hdr.rgba32f) {
                     set_last_error(&shared, format!("HDR upload failed: {e}"));
+                    continue;
+                }
+            }
+            if let Some(op) = pending_gobo {
+                let res = match op {
+                    PendingTexOp::Upload(chain) => engine.set_custom_gobo_mips(&chain),
+                    PendingTexOp::Clear => {
+                        engine.clear_custom_gobo();
+                        Ok(())
+                    }
+                };
+                if let Err(e) = res {
+                    set_last_error(&shared, format!("Gobo upload failed: {e}"));
+                    continue;
+                }
+            }
+            if let Some(op) = pending_matcap {
+                let res = match op {
+                    PendingTexOp::Upload(chain) => engine.set_custom_matcap_mips(&chain),
+                    PendingTexOp::Clear => {
+                        engine.clear_custom_matcap();
+                        Ok(())
+                    }
+                };
+                if let Err(e) = res {
+                    set_last_error(&shared, format!("MatCap upload failed: {e}"));
                     continue;
                 }
             }
@@ -594,6 +741,8 @@ pub unsafe extern "C" fn fc_create_offscreen(
                 ),
                 pending_mesh: None,
                 pending_hdri: None,
+                pending_gobo: None,
+                pending_matcap: None,
                 gizmo: GizmoController::default(),
                 prev_sample_state: None,
                 width_px,
@@ -863,8 +1012,11 @@ pub unsafe extern "C" fn fc_render_snapshot_png(
             });
             let pending_mesh = guard.pending_mesh.take();
             let pending_hdri = guard.pending_hdri.take();
+            let pending_gobo = guard.pending_gobo.take();
+            let pending_matcap = guard.pending_matcap.take();
             let dpr = guard.dpr;
             guard.snapshot_queue.push(SnapshotRequest {
+                kind: SnapshotKind::SinglePng,
                 state,
                 width: width_px,
                 height: height_px,
@@ -873,6 +1025,8 @@ pub unsafe extern "C" fn fc_render_snapshot_png(
                 skin_override,
                 pending_mesh,
                 pending_hdri,
+                pending_gobo,
+                pending_matcap,
                 async_job_id: None,
                 reply: Some(tx),
             });
@@ -1108,50 +1262,54 @@ pub unsafe extern "C" fn fc_set_param_f32(ctx: *mut FcContext, param_id: u32, va
             .lock()
             .map_err(|_| (FcStatus::ErrPanicCaught, "state lock poisoned".into()))?;
         let selected_idx = guard.gizmo.selected_idx;
-        let st = guard.controller.state_mut();
+        let len = guard.controller.state().lighting.lights.len();
         match param_id {
-            1 => st.lighting.lights[0].azimuth_deg = value.clamp(-180.0, 180.0),
-            2 => st.lighting.lights[0].elevation_deg = value.clamp(-90.0, 90.0),
-            3 => st.lighting.lights[0].intensity = value.clamp(0.0, 20.0),
+            1 => guard.controller.state_mut().lighting.lights[0].azimuth_deg = value.clamp(-180.0, 180.0),
+            2 => guard.controller.state_mut().lighting.lights[0].elevation_deg = value.clamp(-90.0, 90.0),
+            3 => guard.controller.state_mut().lighting.lights[0].intensity = value.clamp(0.0, 20.0),
             4 => {
-                let idx = selected_idx.min(st.lighting.lights.len().saturating_sub(1));
-                if let Some(light) = st.lighting.lights.get_mut(idx) {
-                    light.kelvin = value.round().clamp(1800.0, 12000.0) as u32;
-                    light.color_mode = LightColorMode::Kelvin;
-                    light.tint_rgb = [1.0, 1.0, 1.0];
-                }
+                let idx = selected_idx.min(len.saturating_sub(1));
+                guard
+                    .controller
+                    .set_light_kelvin(idx, value.round().clamp(1800.0, 12000.0) as u32);
             }
-            5 => st.lighting.exposure_ev = value.clamp(-6.0, 6.0),
-            6 => st.lighting.hdri.rotation_deg = value.rem_euclid(360.0),
-            7 => st.lighting.hdri.intensity = value.clamp(0.0, 5.0),
-            8 => st.value_study.notan_threshold_bias = value.clamp(-0.5, 0.5),
-            9 => st.value_study.squint_amount = value.clamp(0.0, 1.0),
+            5 => guard.controller.state_mut().lighting.exposure_ev = value.clamp(-6.0, 6.0),
+            6 => guard.controller.state_mut().lighting.hdri.rotation_deg = value.rem_euclid(360.0),
+            7 => guard.controller.state_mut().lighting.hdri.intensity = value.clamp(0.0, 5.0),
+            8 => guard.controller.state_mut().value_study.notan_threshold_bias = value.clamp(-0.5, 0.5),
+            9 => guard.controller.state_mut().value_study.squint_amount = value.clamp(0.0, 1.0),
             10 => {
                 let lens = value.round() as u32;
                 if !matches!(lens, 24 | 35 | 50 | 85 | 135) {
                     return Err((FcStatus::ErrInvalidArg, format!("unsupported lens {lens}mm")));
                 }
-                st.camera.focal_length_mm = lens;
+                guard.controller.state_mut().camera.focal_length_mm = lens;
             }
-            11 => st.asset.turntable_deg.yaw = value.clamp(-180.0, 180.0),
-            12 => st.asset.turntable_deg.pitch = value.clamp(-90.0, 90.0),
-            13 => st.asset.turntable_deg.roll = value.clamp(-180.0, 180.0),
-            14 => st.material.roughness = value.clamp(0.04, 1.0),
-            15 => st.material.sss_weight = value.clamp(0.0, 1.0),
-            16 => st.material.fresnel_rim_weight = value.clamp(0.0, 1.0),
-            17 => st.lighting.hemisphere.intensity = value.clamp(0.0, 3.0),
-            18 => st.lighting.shadow_blocker.azimuth_deg = value.clamp(-180.0, 180.0),
-            19 => st.lighting.shadow_blocker.elevation_deg = value.clamp(-90.0, 90.0),
-            20 => st.lighting.shadow_blocker.size = value.clamp(0.1, 3.0),
+            11 => guard.controller.state_mut().asset.turntable_deg.yaw = value.clamp(-180.0, 180.0),
+            12 => guard.controller.state_mut().asset.turntable_deg.pitch = value.clamp(-90.0, 90.0),
+            13 => guard.controller.state_mut().asset.turntable_deg.roll = value.clamp(-180.0, 180.0),
+            14 => guard.controller.state_mut().material.roughness = value.clamp(0.04, 1.0),
+            15 => guard.controller.state_mut().material.sss_weight = value.clamp(0.0, 1.0),
+            16 => guard.controller.state_mut().material.fresnel_rim_weight = value.clamp(0.0, 1.0),
+            17 => guard.controller.state_mut().lighting.hemisphere.intensity = value.clamp(0.0, 3.0),
+            18 => guard.controller.state_mut().lighting.shadow_blocker.azimuth_deg = value.clamp(-180.0, 180.0),
+            19 => guard.controller.state_mut().lighting.shadow_blocker.elevation_deg = value.clamp(-90.0, 90.0),
+            20 => guard.controller.state_mut().lighting.shadow_blocker.size = value.clamp(0.1, 3.0),
             21 => {
                 let soft = value.clamp(0.0, 1.0);
                 let side = 0.15 + soft * 1.85;
-                let idx = selected_idx
-                    .min(st.lighting.lights.len().saturating_sub(1));
-                if let Some(light) = st.lighting.lights.get_mut(idx) {
+                let idx = selected_idx.min(len.saturating_sub(1));
+                if let Some(light) = guard.controller.state_mut().lighting.lights.get_mut(idx) {
                     light.area_size = [side, side];
                 }
             }
+            22 => guard.controller.state_mut().lighting.gobo_scale = value.clamp(0.25, 4.0),
+            23 => guard.controller.state_mut().lighting.gobo_rotation_deg = value.clamp(-360.0, 360.0),
+            24 => guard.controller.state_mut().lighting.gobo_softness = value.clamp(0.0, 1.0),
+            25 => guard.controller.state_mut().material.toon_hardness = value.clamp(0.0, 1.0),
+            26 => guard.controller.state_mut().material.hair_anisotropy = value.clamp(0.0, 1.0),
+            27 => guard.controller.state_mut().material.cloth_sheen = value.clamp(0.0, 1.0),
+            28 => guard.controller.state_mut().material.ceramic_clearcoat = value.clamp(0.0, 1.0),
             _ => return Err((FcStatus::ErrInvalidArg, format!("unknown f32 param {param_id}"))),
         }
         guard.render_requested = true;
@@ -1178,51 +1336,68 @@ pub unsafe extern "C" fn fc_set_param_u32(ctx: *mut FcContext, param_id: u32, va
             .lock()
             .map_err(|_| (FcStatus::ErrPanicCaught, "state lock poisoned".into()))?;
         let g = &mut *guard;
-        let st = g.controller.state_mut();
         match param_id {
             100 => {
-                st.value_study.value_mode = ValueMode::from_u32(value)
+                g.controller.state_mut().value_study.value_mode = ValueMode::from_u32(value)
                     .ok_or_else(|| (FcStatus::ErrInvalidArg, "invalid value mode".into()))?;
             }
             101 => {
-                st.material.preset = MaterialPreset::from_u32(value)
+                g.controller.state_mut().material.preset = MaterialPreset::from_u32(value)
                     .ok_or_else(|| (FcStatus::ErrInvalidArg, "invalid material preset".into()))?;
             }
             102 => {
-                st.lighting.hdri.source = HdriSource::from_index(value)
+                g.controller.state_mut().lighting.hdri.source = HdriSource::from_index(value)
                     .ok_or_else(|| (FcStatus::ErrInvalidArg, "invalid HDRI index".into()))?;
             }
             103 => {
-                st.camera.projection = match value {
+                g.controller.state_mut().camera.projection = match value {
                     0 => ProjectionMode::Perspective,
                     1 => ProjectionMode::Ortho,
                     _ => return Err((FcStatus::ErrInvalidArg, "invalid projection mode".into())),
                 };
             }
             104 => {
-                st.value_study.tonemap = TonemapMode::from_u32(value)
+                g.controller.state_mut().value_study.tonemap = TonemapMode::from_u32(value)
                     .ok_or_else(|| (FcStatus::ErrInvalidArg, "invalid tonemap mode".into()))?;
             }
-            105 => st.value_study.terminator_enabled = value != 0,
-            106 => st.value_study.squint_enabled = value != 0,
-            107 => st.ui.calibrated_gray_backdrop = value != 0,
-            108 => st.ui.calibrated_gray_frame = value != 0,
-            109 => st.camera.flip_h = value != 0,
-            110 => st.camera.locked = value != 0,
-            111 => st.material.planar_shading = value != 0,
-            112 => st.asset.ground_plane_enabled = value != 0,
-            113 => st.lighting.shadow_blocker.enabled = value != 0,
+            105 => g.controller.state_mut().value_study.terminator_enabled = value != 0,
+            106 => g.controller.state_mut().value_study.squint_enabled = value != 0,
+            107 => g.controller.state_mut().ui.calibrated_gray_backdrop = value != 0,
+            108 => g.controller.state_mut().ui.calibrated_gray_frame = value != 0,
+            109 => g.controller.state_mut().camera.flip_h = value != 0,
+            110 => g.controller.state_mut().camera.locked = value != 0,
+            111 => g.controller.state_mut().material.planar_shading = value != 0,
+            112 => g.controller.state_mut().asset.ground_plane_enabled = value != 0,
+            113 => g.controller.state_mut().lighting.shadow_blocker.enabled = value != 0,
             114 => {
-                st.ui.gizmos_visible = value != 0;
+                g.controller.state_mut().ui.gizmos_visible = value != 0;
                 let snapshot = g.controller.state().clone();
                 g.gizmo.sync_immediate(&snapshot);
             }
             115 => {
-                st.ui.gizmos_auto_hide = value != 0;
+                g.controller.state_mut().ui.gizmos_auto_hide = value != 0;
                 let snapshot = g.controller.state().clone();
                 g.gizmo.sync_immediate(&snapshot);
             }
-            116 => st.lighting.hemisphere.enabled = value != 0,
+            116 => g.controller.state_mut().lighting.hemisphere.enabled = value != 0,
+            117 => {
+                g.controller.state_mut().lighting.gobo_mode = GoboMode::from_u32(value)
+                    .ok_or_else(|| (FcStatus::ErrInvalidArg, "invalid gobo mode".into()))?;
+            }
+            118 => g.controller.set_warm_key_cool_bounce_lock(value != 0),
+            119 => g.controller.state_mut().value_study.form_vs_cast_shadow_mode = value != 0,
+            120 => {
+                if !(2..=6).contains(&value) {
+                    return Err((FcStatus::ErrInvalidArg, "toon_steps must be 2..=6".into()));
+                }
+                g.controller.state_mut().material.toon_steps = value;
+            }
+            121 => {
+                if value > 4 {
+                    return Err((FcStatus::ErrInvalidArg, "matcap_preset must be 0..=4".into()));
+                }
+                g.controller.state_mut().material.matcap_preset_id = value;
+            }
             _ => return Err((FcStatus::ErrInvalidArg, format!("unknown u32 param {param_id}"))),
         }
         g.render_requested = true;
@@ -1991,8 +2166,11 @@ pub unsafe extern "C" fn fc_snapshot_png_begin(
             });
             let pending_mesh = guard.pending_mesh.take();
             let pending_hdri = guard.pending_hdri.take();
+            let pending_gobo = guard.pending_gobo.take();
+            let pending_matcap = guard.pending_matcap.take();
             let dpr = guard.dpr;
             guard.snapshot_queue.push(SnapshotRequest {
+                kind: SnapshotKind::SinglePng,
                 state,
                 width: width_px,
                 height: height_px,
@@ -2001,6 +2179,8 @@ pub unsafe extern "C" fn fc_snapshot_png_begin(
                 skin_override,
                 pending_mesh,
                 pending_hdri,
+                pending_gobo,
+                pending_matcap,
                 async_job_id: Some(job_id),
                 reply: None,
             });
@@ -2960,6 +3140,421 @@ pub unsafe extern "C" fn fc_gizmo_set_kind(
         guard.controller.state_mut().lighting.lights[idx].kind = next_kind;
         guard.render_requested = true;
         ctx_ref.shared.wake.notify_one();
+        Ok(())
+    })
+}
+
+fn enqueue_sync_snapshot(
+    ctx: &FcContext,
+    kind: SnapshotKind,
+    width_px: u32,
+    height_px: u32,
+    transparent_bg: bool,
+) -> Result<Vec<u8>, (FcStatus, String)> {
+    let (tx, rx) = mpsc::channel();
+    {
+        let mut guard = ctx
+            .shared
+            .state
+            .lock()
+            .map_err(|_| (FcStatus::ErrPanicCaught, "state lock poisoned".into()))?;
+        if !guard.worker_alive {
+            return Err((FcStatus::ErrGpuInit, "render thread is not running".into()));
+        }
+        if width_px > guard.max_texture_dim || height_px > guard.max_texture_dim {
+            return Err((
+                FcStatus::ErrInvalidArg,
+                format!(
+                    "snapshot {width_px}x{height_px} exceeds max texture limit {}",
+                    guard.max_texture_dim
+                ),
+            ));
+        }
+        let state = guard.controller.state().clone();
+        let skin_override = guard.rig_map.as_ref().map(|rm| {
+            build_skinned_matrices(
+                Some(rm),
+                &state.asset.rig_pose_deg,
+                &state.asset.turntable_deg,
+            )
+        });
+        let pending_mesh = guard.pending_mesh.take();
+        let pending_hdri = guard.pending_hdri.take();
+        let pending_gobo = guard.pending_gobo.take();
+        let pending_matcap = guard.pending_matcap.take();
+        let dpr = guard.dpr;
+        guard.snapshot_queue.push(SnapshotRequest {
+            kind,
+            state,
+            width: width_px,
+            height: height_px,
+            dpr,
+            transparent_bg,
+            skin_override,
+            pending_mesh,
+            pending_hdri,
+            pending_gobo,
+            pending_matcap,
+            async_job_id: None,
+            reply: Some(tx),
+        });
+        ctx.shared.wake.notify_one();
+    }
+    rx.recv_timeout(Duration::from_secs(15))
+        .map_err(|e| (FcStatus::ErrGpuInit, format!("render thread snapshot timeout/closed: {e}")))?
+}
+
+unsafe fn write_owned_bytes(
+    bytes: Vec<u8>,
+    out_ptr: *mut *mut u8,
+    out_len: *mut usize,
+) {
+    let len = bytes.len();
+    let boxed: Box<[u8]> = bytes.into_boxed_slice();
+    let raw_ptr = Box::into_raw(boxed).cast::<u8>();
+    // SAFETY: Caller verified `out_ptr` and `out_len` are valid non-null pointers.
+    *out_ptr = raw_ptr;
+    *out_len = len;
+}
+
+/// Decodes a custom Gobo PNG mask, builds CPU 2x2 mipmaps, and activates `GoboMode::Custom`.
+///
+/// # Safety
+/// `ctx` must be live; `png_bytes` must be readable for `png_len` bytes; `asset_id_utf8` may be null or NUL-terminated.
+#[no_mangle]
+pub unsafe extern "C" fn fc_load_gobo_png(
+    ctx: *mut FcContext,
+    png_bytes: *const u8,
+    png_len: usize,
+    asset_id_utf8: *const c_char,
+) -> FcStatus {
+    catch_status(ctx, || {
+        if ctx.is_null() || png_bytes.is_null() {
+            return Err((FcStatus::ErrNullPtr, "null pointer in fc_load_gobo_png".into()));
+        }
+        if png_len == 0 || png_len > isize::MAX as usize {
+            return Err((FcStatus::ErrInvalidArg, "invalid png_len in fc_load_gobo_png".into()));
+        }
+        let asset_id = if asset_id_utf8.is_null() {
+            None
+        } else {
+            // SAFETY: `asset_id_utf8` verified non-null.
+            let raw = unsafe { read_c_str(asset_id_utf8)? };
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(sanitize_asset_id(trimmed))
+            }
+        };
+        // SAFETY: `png_bytes` is readable for `png_len` bytes (`<= isize::MAX`).
+        let slice = unsafe { std::slice::from_raw_parts(png_bytes, png_len) };
+        let chain = build_gobo_mip_chain_from_png(slice)
+            .map_err(|e| (FcStatus::ErrInvalidArg, e))?;
+
+        // SAFETY: `ctx` verified non-null.
+        let ctx_ref = unsafe { &*ctx };
+        let mut guard = ctx_ref
+            .shared
+            .state
+            .lock()
+            .map_err(|_| (FcStatus::ErrPanicCaught, "state lock poisoned".into()))?;
+        guard.pending_gobo = Some(PendingTexOp::Upload(chain));
+        let st = guard.controller.state_mut();
+        st.lighting.gobo_mode = GoboMode::Custom;
+        st.lighting.gobo_asset_id = asset_id;
+        guard.render_requested = true;
+        ctx_ref.shared.wake.notify_one();
+        Ok(())
+    })
+}
+
+/// Clears custom Gobo PNG texture and resets `gobo_mode` to `Off` if currently `Custom`.
+///
+/// # Safety
+/// `ctx` must be a live `FcContext` pointer.
+#[no_mangle]
+pub unsafe extern "C" fn fc_clear_gobo_png(ctx: *mut FcContext) -> FcStatus {
+    catch_status(ctx, || {
+        if ctx.is_null() {
+            return Err((FcStatus::ErrNullPtr, "ctx is null".into()));
+        }
+        // SAFETY: `ctx` verified non-null.
+        let ctx_ref = unsafe { &*ctx };
+        let mut guard = ctx_ref
+            .shared
+            .state
+            .lock()
+            .map_err(|_| (FcStatus::ErrPanicCaught, "state lock poisoned".into()))?;
+        guard.pending_gobo = Some(PendingTexOp::Clear);
+        let st = guard.controller.state_mut();
+        st.lighting.gobo_asset_id = None;
+        if st.lighting.gobo_mode == GoboMode::Custom {
+            st.lighting.gobo_mode = GoboMode::Off;
+        }
+        guard.render_requested = true;
+        ctx_ref.shared.wake.notify_one();
+        Ok(())
+    })
+}
+
+/// Decodes a custom MatCap PNG sphere image, builds CPU 2x2 mipmaps, and selects custom MatCap (`4`).
+///
+/// # Safety
+/// `ctx` must be live; `png_bytes` must be readable for `png_len` bytes; `asset_id_utf8` may be null or NUL-terminated.
+#[no_mangle]
+pub unsafe extern "C" fn fc_load_matcap_png(
+    ctx: *mut FcContext,
+    png_bytes: *const u8,
+    png_len: usize,
+    asset_id_utf8: *const c_char,
+) -> FcStatus {
+    catch_status(ctx, || {
+        if ctx.is_null() || png_bytes.is_null() {
+            return Err((FcStatus::ErrNullPtr, "null pointer in fc_load_matcap_png".into()));
+        }
+        if png_len == 0 || png_len > isize::MAX as usize {
+            return Err((FcStatus::ErrInvalidArg, "invalid png_len in fc_load_matcap_png".into()));
+        }
+        let asset_id = if asset_id_utf8.is_null() {
+            None
+        } else {
+            // SAFETY: `asset_id_utf8` verified non-null.
+            let raw = unsafe { read_c_str(asset_id_utf8)? };
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(sanitize_asset_id(trimmed))
+            }
+        };
+        // SAFETY: `png_bytes` is readable for `png_len` bytes (`<= isize::MAX`).
+        let slice = unsafe { std::slice::from_raw_parts(png_bytes, png_len) };
+        let chain = build_matcap_mip_chain_from_png(slice)
+            .map_err(|e| (FcStatus::ErrInvalidArg, e))?;
+
+        // SAFETY: `ctx` verified non-null.
+        let ctx_ref = unsafe { &*ctx };
+        let mut guard = ctx_ref
+            .shared
+            .state
+            .lock()
+            .map_err(|_| (FcStatus::ErrPanicCaught, "state lock poisoned".into()))?;
+        guard.pending_matcap = Some(PendingTexOp::Upload(chain));
+        let st = guard.controller.state_mut();
+        st.material.preset = MaterialPreset::MatCap;
+        st.material.matcap_preset_id = 4;
+        st.material.matcap_asset_id = asset_id;
+        guard.render_requested = true;
+        ctx_ref.shared.wake.notify_one();
+        Ok(())
+    })
+}
+
+/// Clears custom MatCap PNG texture and falls back to built-in MatCap `0` if currently `4`.
+///
+/// # Safety
+/// `ctx` must be a live `FcContext` pointer.
+#[no_mangle]
+pub unsafe extern "C" fn fc_clear_matcap_png(ctx: *mut FcContext) -> FcStatus {
+    catch_status(ctx, || {
+        if ctx.is_null() {
+            return Err((FcStatus::ErrNullPtr, "ctx is null".into()));
+        }
+        // SAFETY: `ctx` verified non-null.
+        let ctx_ref = unsafe { &*ctx };
+        let mut guard = ctx_ref
+            .shared
+            .state
+            .lock()
+            .map_err(|_| (FcStatus::ErrPanicCaught, "state lock poisoned".into()))?;
+        guard.pending_matcap = Some(PendingTexOp::Clear);
+        let st = guard.controller.state_mut();
+        st.material.matcap_asset_id = None;
+        if st.material.matcap_preset_id == 4 {
+            st.material.matcap_preset_id = 0;
+        }
+        guard.render_requested = true;
+        ctx_ref.shared.wake.notify_one();
+        Ok(())
+    })
+}
+
+/// Renders a 3-Slot Contact Sheet PNG (with `heliodon_state_v2` `iTXt`). Free with `fc_free_bytes`.
+///
+/// # Safety
+/// `ctx`, `out_png_bytes`, and `out_len` must be valid pointers.
+#[no_mangle]
+pub unsafe extern "C" fn fc_render_contact_sheet_png(
+    ctx: *mut FcContext,
+    tile_width_px: u32,
+    tile_height_px: u32,
+    transparent_bg: bool,
+    out_png_bytes: *mut *mut u8,
+    out_len: *mut usize,
+) -> FcStatus {
+    catch_status(ctx, || {
+        if ctx.is_null() || out_png_bytes.is_null() || out_len.is_null() {
+            return Err((FcStatus::ErrNullPtr, "null pointer in fc_render_contact_sheet_png".into()));
+        }
+        if tile_width_px == 0 || tile_height_px == 0 {
+            return Err((FcStatus::ErrInvalidArg, "tile dimensions must be > 0".into()));
+        }
+        // SAFETY: `ctx` verified non-null.
+        let ctx_ref = unsafe { &*ctx };
+        let png_bytes = enqueue_sync_snapshot(
+            ctx_ref,
+            SnapshotKind::ContactSheetPng,
+            tile_width_px,
+            tile_height_px,
+            transparent_bg,
+        )?;
+        // SAFETY: `out_png_bytes` and `out_len` verified non-null.
+        unsafe { write_owned_bytes(png_bytes, out_png_bytes, out_len) };
+        Ok(())
+    })
+}
+
+/// Renders a 3-Slot Contact Sheet into tightly packed RGBA8 bytes (`3 * tile_width_px` x `tile_height_px`). Free with `fc_free_bytes`.
+///
+/// # Safety
+/// `ctx`, `out_rgba_bytes`, `out_len`, `out_total_width_px`, and `out_total_height_px` must be valid pointers.
+#[no_mangle]
+pub unsafe extern "C" fn fc_render_contact_sheet_rgba(
+    ctx: *mut FcContext,
+    tile_width_px: u32,
+    tile_height_px: u32,
+    transparent_bg: bool,
+    out_rgba_bytes: *mut *mut u8,
+    out_len: *mut usize,
+    out_total_width_px: *mut u32,
+    out_total_height_px: *mut u32,
+) -> FcStatus {
+    catch_status(ctx, || {
+        if ctx.is_null()
+            || out_rgba_bytes.is_null()
+            || out_len.is_null()
+            || out_total_width_px.is_null()
+            || out_total_height_px.is_null()
+        {
+            return Err((FcStatus::ErrNullPtr, "null pointer in fc_render_contact_sheet_rgba".into()));
+        }
+        if tile_width_px == 0 || tile_height_px == 0 {
+            return Err((FcStatus::ErrInvalidArg, "tile dimensions must be > 0".into()));
+        }
+        let total_w = tile_width_px
+            .checked_mul(3)
+            .ok_or_else(|| (FcStatus::ErrInvalidArg, "tile_width_px * 3 overflow".into()))?;
+        // SAFETY: `ctx` verified non-null.
+        let ctx_ref = unsafe { &*ctx };
+        let rgba = enqueue_sync_snapshot(
+            ctx_ref,
+            SnapshotKind::ContactSheetRgba,
+            tile_width_px,
+            tile_height_px,
+            transparent_bg,
+        )?;
+        // SAFETY: Output pointers verified non-null.
+        unsafe {
+            *out_total_width_px = total_w;
+            *out_total_height_px = tile_height_px;
+            write_owned_bytes(rgba, out_rgba_bytes, out_len);
+        }
+        Ok(())
+    })
+}
+
+/// Parses `heliodon_state_v2` `iTXt` JSON from a PNG byte buffer into `out_buf`.
+/// Sets `*out_found = false` cleanly on foreign/corrupt PNGs.
+///
+/// # Safety
+/// `ctx` may be null or live; `png_bytes` readable for `png_len` bytes; `out_buf` null or writable for `buf_len`; `out_written`/`out_found` valid or null.
+#[no_mangle]
+pub unsafe extern "C" fn fc_parse_png_state_json(
+    ctx: *const FcContext,
+    png_bytes: *const u8,
+    png_len: usize,
+    out_buf: *mut c_char,
+    buf_len: usize,
+    out_written: *mut usize,
+    out_found: *mut bool,
+) -> FcStatus {
+    catch_status(ctx, || {
+        if !out_found.is_null() {
+            // SAFETY: `out_found` checked non-null.
+            unsafe { *out_found = false };
+        }
+        if !out_written.is_null() {
+            // SAFETY: `out_written` checked non-null.
+            unsafe { *out_written = 0 };
+        }
+        if png_bytes.is_null() {
+            return Err((FcStatus::ErrNullPtr, "png_bytes is null".into()));
+        }
+        if png_len == 0 || png_len > isize::MAX as usize {
+            return Ok(());
+        }
+        let avail_assets = if !ctx.is_null() {
+            // SAFETY: `ctx` checked non-null.
+            let ctx_ref = unsafe { &*ctx };
+            ctx_ref
+                .shared
+                .state
+                .lock()
+                .map_err(|_| (FcStatus::ErrPanicCaught, "state lock poisoned".into()))?
+                .loaded_user_assets
+                .clone()
+        } else {
+            Vec::new()
+        };
+        // SAFETY: `png_bytes` is readable for `png_len` bytes (`<= isize::MAX`).
+        let slice = unsafe { std::slice::from_raw_parts(png_bytes, png_len) };
+        let Some(state) = parse_png_heliodon_state_with_fallback(slice, &avail_assets) else {
+            return Ok(());
+        };
+        let json = state
+            .to_json_string()
+            .map_err(|e| (FcStatus::ErrJsonParse, e.to_string()))?;
+        if !out_found.is_null() {
+            // SAFETY: `out_found` checked non-null.
+            unsafe { *out_found = true };
+        }
+        // SAFETY: Buffer validation handled inside `write_utf8_buf`.
+        unsafe { write_utf8_buf(&json, out_buf, buf_len, out_written) }
+    })
+}
+
+/// Renders an on-demand PNG snapshot with embedded `heliodon_state_v2` `iTXt` metadata. Free with `fc_free_bytes`.
+///
+/// # Safety
+/// `ctx`, `out_png_bytes`, and `out_len` must be valid pointers.
+#[no_mangle]
+pub unsafe extern "C" fn fc_export_png_with_state(
+    ctx: *mut FcContext,
+    width_px: u32,
+    height_px: u32,
+    transparent_bg: bool,
+    out_png_bytes: *mut *mut u8,
+    out_len: *mut usize,
+) -> FcStatus {
+    catch_status(ctx, || {
+        if ctx.is_null() || out_png_bytes.is_null() || out_len.is_null() {
+            return Err((FcStatus::ErrNullPtr, "null pointer in fc_export_png_with_state".into()));
+        }
+        if width_px == 0 || height_px == 0 {
+            return Err((FcStatus::ErrInvalidArg, "snapshot width/height must be > 0".into()));
+        }
+        // SAFETY: `ctx` verified non-null.
+        let ctx_ref = unsafe { &*ctx };
+        let png_bytes = enqueue_sync_snapshot(
+            ctx_ref,
+            SnapshotKind::SinglePngWithState,
+            width_px,
+            height_px,
+            transparent_bg,
+        )?;
+        // SAFETY: `out_png_bytes` and `out_len` verified non-null.
+        unsafe { write_owned_bytes(png_bytes, out_png_bytes, out_len) };
         Ok(())
     })
 }

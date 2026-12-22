@@ -144,7 +144,17 @@
           "minItems": 1,
           "maxItems": 4,
           "items": { "$ref": "#/$defs/lightEntry" }
-        }
+        },
+        "gobo_mode": {
+          "type": "string",
+          "enum": ["off", "window", "blinds", "foliage", "arch", "custom"],
+          "default": "off"
+        },
+        "gobo_scale": { "type": "number", "minimum": 0.25, "maximum": 4.0, "default": 1.0 },
+        "gobo_rotation_deg": { "type": "number", "minimum": -360.0, "maximum": 360.0, "default": 0.0 },
+        "gobo_softness": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.25 },
+        "gobo_asset_id": { "type": ["string", "null"], "default": null },
+        "warm_key_cool_bounce_lock": { "type": "boolean", "default": false }
       }
     },
     "material": {
@@ -152,14 +162,35 @@
       "additionalProperties": false,
       "required": ["preset", "albedo_srgb", "roughness", "metallic", "sss_weight", "fresnel_rim_weight"],
       "properties": {
-        "preset": { "type": "string", "enum": ["matte_clay", "skin_sss", "metallic", "fresnel", "custom"] },
+        "preset": {
+          "type": "string",
+          "enum": [
+            "matte_clay",
+            "skin_sss",
+            "metallic",
+            "fresnel",
+            "custom",
+            "toon",
+            "hair",
+            "cloth",
+            "ceramic",
+            "matcap"
+          ]
+        },
         "albedo_srgb": { "type": "string", "pattern": "^#[0-9A-Fa-f]{6}$" },
         "roughness": { "type": "number", "minimum": 0.04, "maximum": 1.0 },
         "metallic": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
         "sss_weight": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
         "fresnel_rim_weight": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
         "planar_shading": { "type": "boolean", "default": false },
-        "sss_scatter_hex": { "type": "string", "pattern": "^#[0-9A-Fa-f]{6}$", "default": "#E03D24" }
+        "sss_scatter_hex": { "type": "string", "pattern": "^#[0-9A-Fa-f]{6}$", "default": "#E03D24" },
+        "toon_steps": { "type": "integer", "minimum": 2, "maximum": 6, "default": 3 },
+        "toon_hardness": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.85 },
+        "matcap_preset_id": { "type": "integer", "minimum": 0, "maximum": 4, "default": 0 },
+        "matcap_asset_id": { "type": ["string", "null"], "default": null },
+        "hair_anisotropy": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.75 },
+        "cloth_sheen": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.70 },
+        "ceramic_clearcoat": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.85 }
       }
     },
     "value_study": {
@@ -185,7 +216,8 @@
         "terminator_enabled": { "type": "boolean", "default": false },
         "terminator_color_hex": { "type": "string", "pattern": "^#[0-9A-Fa-f]{6}$", "default": "#4F7DF8" },
         "squint_enabled": { "type": "boolean", "default": false },
-        "squint_amount": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.65 }
+        "squint_amount": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.65 },
+        "form_vs_cast_shadow_mode": { "type": "boolean", "default": false }
       }
     },
     "canvas_sample": {

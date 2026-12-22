@@ -6,19 +6,23 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::capability::TierConfig;
-use crate::color::{hex_to_linear_rgb, kelvin_to_linear_rgb, srgb_u8_to_hex};
+use crate::color::{
+    hex_to_linear_rgb, kelvin_to_linear_rgb, linear_rgb_to_srgb_u8, srgb_u8_to_hex,
+};
 use crate::hand_rig::HandPoseState;
 use crate::uniforms::{
     CameraUniforms, DualQuat, LightGpu, LightRigUniforms, MaterialUniforms, PostProcessUniforms,
-    SkinningUniforms, IDENTITY_MAT4, LIGHT_FLAG_CASTS_SHADOW, LIGHT_FLAG_ENABLED, LIGHT_FLAG_MUTED,
-    LIGHT_FLAG_SOLO, LIGHT_KIND_AREA, LIGHT_KIND_FILL, LIGHT_KIND_KEY, LIGHT_KIND_POINT,
-    LIGHT_KIND_RIM, MATERIAL_FLAG_PLANAR_SHADING, MATERIAL_PRESET_CUSTOM,
-    MATERIAL_PRESET_FRESNEL, MATERIAL_PRESET_MATTE_CLAY, MATERIAL_PRESET_METALLIC,
-    MATERIAL_PRESET_SKIN_SSS, MAX_LIGHTS, POST_OVERLAY_CALIBRATED_GRAY_BG,
-    POST_OVERLAY_CALIBRATED_GRAY_FRAME, POST_OVERLAY_FLIP_H, POST_OVERLAY_TERMINATOR,
-    RIG_TIER_STATIC_TURNTABLE, TONEMAP_AGX, TONEMAP_NEUTRAL, VALUE_MODE_NOTAN_2T,
-    VALUE_MODE_NOTAN_3T, VALUE_MODE_NOTAN_5T, VALUE_MODE_OFF, VALUE_MODE_OKLAB_L,
-    VALUE_MODE_REC709, VALUE_MODE_SILHOUETTE,
+    SkinningUniforms, GOBO_MODE_ARCH, GOBO_MODE_BLINDS, GOBO_MODE_CUSTOM, GOBO_MODE_FOLIAGE,
+    GOBO_MODE_OFF, GOBO_MODE_WINDOW, IDENTITY_MAT4, LIGHT_FLAG_CASTS_SHADOW, LIGHT_FLAG_ENABLED,
+    LIGHT_FLAG_MUTED, LIGHT_FLAG_SOLO, LIGHT_KIND_AREA, LIGHT_KIND_FILL, LIGHT_KIND_KEY,
+    LIGHT_KIND_POINT, LIGHT_KIND_RIM, MATERIAL_FLAG_PLANAR_SHADING, MATERIAL_PRESET_CERAMIC,
+    MATERIAL_PRESET_CLOTH, MATERIAL_PRESET_CUSTOM, MATERIAL_PRESET_FRESNEL, MATERIAL_PRESET_HAIR,
+    MATERIAL_PRESET_MATCAP, MATERIAL_PRESET_MATTE_CLAY, MATERIAL_PRESET_METALLIC,
+    MATERIAL_PRESET_SKIN_SSS, MATERIAL_PRESET_TOON, MAX_LIGHTS, POST_OVERLAY_CALIBRATED_GRAY_BG,
+    POST_OVERLAY_CALIBRATED_GRAY_FRAME, POST_OVERLAY_FLIP_H, POST_OVERLAY_FORM_VS_CAST_SHADOW,
+    POST_OVERLAY_TERMINATOR, RIG_TIER_STATIC_TURNTABLE, TONEMAP_AGX, TONEMAP_NEUTRAL,
+    VALUE_MODE_NOTAN_2T, VALUE_MODE_NOTAN_3T, VALUE_MODE_NOTAN_5T, VALUE_MODE_OFF,
+    VALUE_MODE_OKLAB_L, VALUE_MODE_REC709, VALUE_MODE_SILHOUETTE,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -132,6 +136,12 @@ pub enum MaterialPreset {
     Metallic,
     Fresnel,
     Custom,
+    Toon,
+    Hair,
+    Cloth,
+    Ceramic,
+    #[serde(rename = "matcap", alias = "mat_cap")]
+    MatCap,
 }
 
 impl MaterialPreset {
@@ -142,6 +152,11 @@ impl MaterialPreset {
             Self::Metallic => MATERIAL_PRESET_METALLIC,
             Self::Fresnel => MATERIAL_PRESET_FRESNEL,
             Self::Custom => MATERIAL_PRESET_CUSTOM,
+            Self::Toon => MATERIAL_PRESET_TOON,
+            Self::Hair => MATERIAL_PRESET_HAIR,
+            Self::Cloth => MATERIAL_PRESET_CLOTH,
+            Self::Ceramic => MATERIAL_PRESET_CERAMIC,
+            Self::MatCap => MATERIAL_PRESET_MATCAP,
         }
     }
 
@@ -152,6 +167,48 @@ impl MaterialPreset {
             2 => Some(Self::Metallic),
             3 => Some(Self::Fresnel),
             4 => Some(Self::Custom),
+            5 => Some(Self::Toon),
+            6 => Some(Self::Hair),
+            7 => Some(Self::Cloth),
+            8 => Some(Self::Ceramic),
+            9 => Some(Self::MatCap),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum GoboMode {
+    #[default]
+    Off,
+    Window,
+    Blinds,
+    Foliage,
+    Arch,
+    Custom,
+}
+
+impl GoboMode {
+    pub fn gpu_code(self) -> u32 {
+        match self {
+            Self::Off => GOBO_MODE_OFF,
+            Self::Window => GOBO_MODE_WINDOW,
+            Self::Blinds => GOBO_MODE_BLINDS,
+            Self::Foliage => GOBO_MODE_FOLIAGE,
+            Self::Arch => GOBO_MODE_ARCH,
+            Self::Custom => GOBO_MODE_CUSTOM,
+        }
+    }
+
+    pub fn from_u32(v: u32) -> Option<Self> {
+        match v {
+            0 => Some(Self::Off),
+            1 => Some(Self::Window),
+            2 => Some(Self::Blinds),
+            3 => Some(Self::Foliage),
+            4 => Some(Self::Arch),
+            5 => Some(Self::Custom),
             _ => None,
         }
     }
@@ -257,6 +314,34 @@ fn default_blocker_size() -> f32 {
 
 fn default_sss_scatter_hex() -> String {
     "#E03D24".to_string()
+}
+
+fn default_gobo_scale() -> f32 {
+    1.0
+}
+
+fn default_gobo_softness() -> f32 {
+    0.25
+}
+
+fn default_toon_steps() -> u32 {
+    3
+}
+
+fn default_toon_hardness() -> f32 {
+    0.85
+}
+
+fn default_hair_anisotropy() -> f32 {
+    0.75
+}
+
+fn default_cloth_sheen() -> f32 {
+    0.70
+}
+
+fn default_ceramic_clearcoat() -> f32 {
+    0.85
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -449,6 +534,18 @@ pub struct LightingState {
     pub hemisphere: HemisphereBounceState,
     #[serde(default)]
     pub shadow_blocker: ShadowBlockerState,
+    #[serde(default)]
+    pub gobo_mode: GoboMode,
+    #[serde(default = "default_gobo_scale")]
+    pub gobo_scale: f32,
+    #[serde(default)]
+    pub gobo_rotation_deg: f32,
+    #[serde(default = "default_gobo_softness")]
+    pub gobo_softness: f32,
+    #[serde(default)]
+    pub gobo_asset_id: Option<String>,
+    #[serde(default)]
+    pub warm_key_cool_bounce_lock: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -463,6 +560,20 @@ pub struct MaterialState {
     pub planar_shading: bool,
     #[serde(default = "default_sss_scatter_hex")]
     pub sss_scatter_hex: String,
+    #[serde(default = "default_toon_steps")]
+    pub toon_steps: u32,
+    #[serde(default = "default_toon_hardness")]
+    pub toon_hardness: f32,
+    #[serde(default)]
+    pub matcap_preset_id: u32,
+    #[serde(default)]
+    pub matcap_asset_id: Option<String>,
+    #[serde(default = "default_hair_anisotropy")]
+    pub hair_anisotropy: f32,
+    #[serde(default = "default_cloth_sheen")]
+    pub cloth_sheen: f32,
+    #[serde(default = "default_ceramic_clearcoat")]
+    pub ceramic_clearcoat: f32,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -474,6 +585,8 @@ pub struct ValueStudyState {
     pub terminator_color_hex: String,
     pub squint_enabled: bool,
     pub squint_amount: f32,
+    #[serde(default)]
+    pub form_vs_cast_shadow_mode: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -563,6 +676,12 @@ impl Default for HeliodonState {
                 }],
                 hemisphere: HemisphereBounceState::default(),
                 shadow_blocker: ShadowBlockerState::default(),
+                gobo_mode: GoboMode::Off,
+                gobo_scale: default_gobo_scale(),
+                gobo_rotation_deg: 0.0,
+                gobo_softness: default_gobo_softness(),
+                gobo_asset_id: None,
+                warm_key_cool_bounce_lock: false,
             },
             material: MaterialState {
                 preset: MaterialPreset::MatteClay,
@@ -573,6 +692,13 @@ impl Default for HeliodonState {
                 fresnel_rim_weight: 0.0,
                 planar_shading: false,
                 sss_scatter_hex: default_sss_scatter_hex(),
+                toon_steps: default_toon_steps(),
+                toon_hardness: default_toon_hardness(),
+                matcap_preset_id: 0,
+                matcap_asset_id: None,
+                hair_anisotropy: default_hair_anisotropy(),
+                cloth_sheen: default_cloth_sheen(),
+                ceramic_clearcoat: default_ceramic_clearcoat(),
             },
             value_study: ValueStudyState {
                 tonemap: TonemapMode::Agx,
@@ -582,6 +708,7 @@ impl Default for HeliodonState {
                 terminator_color_hex: "#4F7DF8".to_string(),
                 squint_enabled: false,
                 squint_amount: 0.65,
+                form_vs_cast_shadow_mode: false,
             },
             canvas_sample: CanvasSampleState {
                 active: false,
@@ -593,6 +720,51 @@ impl Default for HeliodonState {
             },
         }
     }
+}
+
+/// Resolves logical `asset_id` against procedural primitives and available user assets,
+/// falling back cleanly per `assets/manifest.json` (`asaro_head -> proc_planar_head`,
+/// `portrait_bust_neutral`/`figure_mannequin -> proc_bust_proxy`, else `proc_sphere`).
+pub fn resolve_asset_id_with_fallback(
+    asset_id: &str,
+    available_user_assets: &[String],
+) -> String {
+    if matches!(
+        asset_id,
+        "proc_sphere"
+            | "proc_planar_head"
+            | "proc_bust_proxy"
+            | "proc_cylinder"
+            | "proc_box"
+            | "proc_cone"
+            | "proc_torus"
+            | "proc_cluster"
+            | "hand_right"
+            | "model1"
+            | "model2"
+            | "model3"
+            | "model4"
+            | "model5"
+    ) || available_user_assets.iter().any(|id| id == asset_id)
+    {
+        return asset_id.to_string();
+    }
+    match asset_id {
+        "asaro_head" => "proc_planar_head".to_string(),
+        "portrait_bust_neutral" | "figure_mannequin" => "proc_bust_proxy".to_string(),
+        _ => "proc_sphere".to_string(),
+    }
+}
+
+/// Computes complementary bounce/fill color temperature (Kelvin) for a given Key Kelvin.
+pub fn complementary_bounce_kelvin(key_kelvin: u32) -> u32 {
+    let k = key_kelvin.clamp(1800, 12000) as f32;
+    let out = if k <= 5500.0 {
+        5500.0 + (5500.0 - k) * 0.78
+    } else {
+        5500.0 - (k - 5500.0) * 0.85
+    };
+    out.round().clamp(2200.0, 10500.0) as u32
 }
 
 /// Returns true iff `id` is a safe logical asset identifier (`[A-Za-z0-9_-]+`, 1..=128 chars).
@@ -764,6 +936,21 @@ impl LightingState {
             3.0,
             "lighting.shadow_blocker.size",
         )?;
+        check_range(self.gobo_scale, 0.25, 4.0, "lighting.gobo_scale")?;
+        check_range(
+            self.gobo_rotation_deg,
+            -360.0,
+            360.0,
+            "lighting.gobo_rotation_deg",
+        )?;
+        check_range(self.gobo_softness, 0.0, 1.0, "lighting.gobo_softness")?;
+        if let Some(ref gobo_id) = self.gobo_asset_id {
+            if !is_valid_logical_asset_id(gobo_id) {
+                return Err(StateError::Validation(format!(
+                    "lighting.gobo_asset_id must match [A-Za-z0-9_-]{{1,128}}, got '{gobo_id}'"
+                )));
+            }
+        }
         Ok(())
     }
 
@@ -781,6 +968,34 @@ impl MaterialState {
         check_range(self.metallic, 0.0, 1.0, "material.metallic")?;
         check_range(self.sss_weight, 0.0, 1.0, "material.sss_weight")?;
         check_range(self.fresnel_rim_weight, 0.0, 1.0, "material.fresnel_rim_weight")?;
+        if !(2..=6).contains(&self.toon_steps) {
+            return Err(StateError::Validation(format!(
+                "material.toon_steps must be 2..=6, got {}",
+                self.toon_steps
+            )));
+        }
+        check_range(self.toon_hardness, 0.0, 1.0, "material.toon_hardness")?;
+        if self.matcap_preset_id > 4 {
+            return Err(StateError::Validation(format!(
+                "material.matcap_preset_id must be 0..=4, got {}",
+                self.matcap_preset_id
+            )));
+        }
+        if let Some(ref matcap_id) = self.matcap_asset_id {
+            if !is_valid_logical_asset_id(matcap_id) {
+                return Err(StateError::Validation(format!(
+                    "material.matcap_asset_id must match [A-Za-z0-9_-]{{1,128}}, got '{matcap_id}'"
+                )));
+            }
+        }
+        check_range(self.hair_anisotropy, 0.0, 1.0, "material.hair_anisotropy")?;
+        check_range(self.cloth_sheen, 0.0, 1.0, "material.cloth_sheen")?;
+        check_range(
+            self.ceramic_clearcoat,
+            0.0,
+            1.0,
+            "material.ceramic_clearcoat",
+        )?;
         Ok(())
     }
 }
@@ -913,7 +1128,35 @@ impl HeliodonState {
         self.lighting.active_preset_id = Some(preset_id.to_string());
         self.lighting.hdri.source = hdri;
         self.lighting.hdri.intensity = hdri_int;
+        self.sync_warm_key_cool_bounce();
         Ok(())
+    }
+
+    /// Synchronizes Hemisphere sky/ground and Fill light temperature to complement Key Kelvin
+    /// whenever `warm_key_cool_bounce_lock` is enabled.
+    pub fn sync_warm_key_cool_bounce(&mut self) {
+        if !self.lighting.warm_key_cool_bounce_lock {
+            return;
+        }
+        let key_kelvin = self
+            .lighting
+            .lights
+            .first()
+            .map(|l| l.kelvin)
+            .unwrap_or(5200);
+        let bounce_kelvin = complementary_bounce_kelvin(key_kelvin);
+        let sky_lin = kelvin_to_linear_rgb(bounce_kelvin);
+        let ground_lin = [sky_lin[0] * 0.25, sky_lin[1] * 0.25, sky_lin[2] * 0.25];
+        self.lighting.hemisphere.enabled = true;
+        self.lighting.hemisphere.sky_hex = srgb_u8_to_hex(linear_rgb_to_srgb_u8(sky_lin));
+        self.lighting.hemisphere.ground_hex = srgb_u8_to_hex(linear_rgb_to_srgb_u8(ground_lin));
+        for l in &mut self.lighting.lights {
+            if l.kind == LightKind::Fill {
+                l.kelvin = bounce_kelvin;
+                l.color_mode = LightColorMode::Kelvin;
+                l.tint_rgb = [1.0, 1.0, 1.0];
+            }
+        }
     }
 }
 
@@ -1161,6 +1404,37 @@ impl StateController {
         self.dirty = true;
     }
 
+    /// Sets light `light_idx` Kelvin (`1800..=12000`) and updates complementary bounce when
+    /// `warm_key_cool_bounce_lock` is active. Automatically coalesces inside `begin_gesture`/`commit_gesture`.
+    pub fn set_light_kelvin(&mut self, light_idx: usize, kelvin: u32) -> bool {
+        if light_idx >= self.state.lighting.lights.len() {
+            return false;
+        }
+        self.push_undo_checkpoint();
+        let clamped = kelvin.clamp(1800, 12000);
+        if let Some(light) = self.state.lighting.lights.get_mut(light_idx) {
+            light.kelvin = clamped;
+            light.color_mode = LightColorMode::Kelvin;
+            light.tint_rgb = [1.0, 1.0, 1.0];
+        }
+        if light_idx == 0 {
+            self.state.sync_warm_key_cool_bounce();
+        }
+        self.dirty = true;
+        true
+    }
+
+    /// Enables/disables `Warm Key <-> Cool Bounce` lock and immediately syncs bounce when enabled.
+    pub fn set_warm_key_cool_bounce_lock(&mut self, enabled: bool) {
+        if self.state.lighting.warm_key_cool_bounce_lock == enabled {
+            return;
+        }
+        self.push_undo_checkpoint();
+        self.state.lighting.warm_key_cool_bounce_lock = enabled;
+        self.state.sync_warm_key_cool_bounce();
+        self.dirty = true;
+    }
+
     pub fn build_camera_uniforms(&self, width: u32, height: u32, dpr: f32) -> CameraUniforms {
         Self::build_camera_uniforms_from(&self.state, width, height, dpr)
     }
@@ -1323,6 +1597,27 @@ impl StateController {
             (frustum_half / 0.62) * (2048.0 / tier_config.shadow_map_size.max(1) as f32).sqrt();
         let normal_offset_bias = 0.0038 * texel_scale;
 
+        // Scene-independent orthographic Gobo projection centered on the primary subject origin.
+        // Intentionally decoupled from `key_light_view_proj` / `ground_plane_enabled` / multi-slot bbox.
+        const GOBO_HALF_EXTENT: f32 = 0.62;
+        let gobo_up = if key_dir.y.abs() > 0.98 { Vec3::Z } else { Vec3::Y };
+        let gobo_view = look_at_mat4(key_dir * 2.0, Vec3::ZERO, gobo_up);
+        let gobo_ortho = directx::orthographic(
+            -GOBO_HALF_EXTENT,
+            GOBO_HALF_EXTENT,
+            -GOBO_HALF_EXTENT,
+            GOBO_HALF_EXTENT,
+            0.1,
+            10.0,
+        );
+        let gobo_proj = (gobo_ortho * gobo_view).to_cols_array_2d();
+        let gobo_params = [
+            lighting.gobo_mode.gpu_code() as f32,
+            lighting.gobo_scale.clamp(0.25, 4.0),
+            lighting.gobo_rotation_deg.to_radians(),
+            lighting.gobo_softness.clamp(0.0, 1.0) * 5.0,
+        ];
+
         LightRigUniforms {
             key_light_view_proj,
             lights: lights_gpu,
@@ -1359,6 +1654,8 @@ impl StateController {
                 blocker.elevation_deg.to_radians(),
                 blocker.size,
             ],
+            gobo_proj,
+            gobo_params,
         }
     }
 
@@ -1387,12 +1684,27 @@ impl StateController {
         } else {
             0
         };
+        let params0 = match m.preset {
+            MaterialPreset::Toon => [
+                m.toon_steps.clamp(2, 6) as f32,
+                m.toon_hardness.clamp(0.0, 1.0),
+                0.0,
+                0.0,
+            ],
+            MaterialPreset::Hair => [m.hair_anisotropy.clamp(0.0, 1.0), 0.10, -0.18, 0.0],
+            MaterialPreset::Cloth => [m.cloth_sheen.clamp(0.0, 1.0), 0.45, 0.0, 0.0],
+            MaterialPreset::Ceramic => [m.ceramic_clearcoat.clamp(0.0, 1.0), 0.06, 0.0, 0.0],
+            MaterialPreset::MatCap => [m.matcap_preset_id.min(4) as f32, 1.0, 0.0, 0.0],
+            _ => [0.0; 4],
+        };
 
         MaterialUniforms {
             base_color_roughness: [albedo[0], albedo[1], albedo[2], m.roughness.clamp(0.04, 1.0)],
             surface_params: [metallic, sss_weight, 1.4, fresnel_weight],
             sss_scatter_color: [sss_scatter[0], sss_scatter[1], sss_scatter[2], 3.2],
             material_flags: [m.preset.gpu_code(), 0, 0, mat_flags],
+            params0,
+            params1: [0.0; 4],
         }
     }
 
@@ -1448,6 +1760,9 @@ impl StateController {
         }
         if state.camera.flip_h {
             overlay_flags |= POST_OVERLAY_FLIP_H;
+        }
+        if vs.form_vs_cast_shadow_mode {
+            overlay_flags |= POST_OVERLAY_FORM_VS_CAST_SHADOW;
         }
 
         let w = width.max(1) as f32;

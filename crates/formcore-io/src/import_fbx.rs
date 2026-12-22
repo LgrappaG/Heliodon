@@ -1,17 +1,23 @@
-//! Autodesk `.fbx` importer via `ufbx 0.11.x` (right-handed Y-up meters + skin clusters).
+//! Autodesk `.fbx` importer via optional `ufbx 0.11.x` (`fbx` Cargo feature).
 
 use std::collections::HashMap;
 use std::path::Path;
 
+#[cfg(feature = "fbx")]
 use formcore::uniforms::{MAX_JOINTS, RIG_TIER_SKINNED_64, RIG_TIER_STATIC_TURNTABLE};
-use formcore::{FormMesh, FormVertex};
+use formcore::FormMesh;
+#[cfg(feature = "fbx")]
+use formcore::FormVertex;
+#[cfg(feature = "fbx")]
 use glam::{DMat4, DVec3};
 
+#[cfg(feature = "fbx")]
 use crate::normalize::normalize_and_optimize_mesh;
 use crate::optimize::{MeshOptimizationBudget, MeshOptimizationReport};
 use crate::rig::RigBoneMap;
 use crate::IoError;
 
+#[cfg(feature = "fbx")]
 fn ufbx_matrix_to_dmat4(m: &ufbx::Matrix) -> DMat4 {
     DMat4::from_cols_array(&[
         m.m00, m.m10, m.m20, 0.0,
@@ -31,6 +37,7 @@ pub fn load_fbx_file(
     Ok((mesh, rig_map))
 }
 
+#[cfg(feature = "fbx")]
 pub fn load_fbx_file_with_budget(
     path: &Path,
     asset_id: &str,
@@ -206,4 +213,16 @@ pub fn load_fbx_file_with_budget(
 
     let report = normalize_and_optimize_mesh(&mut mesh, budget, true, true, true);
     Ok((mesh, rig_map, report))
+}
+
+#[cfg(not(feature = "fbx"))]
+pub fn load_fbx_file_with_budget(
+    _path: &Path,
+    _asset_id: &str,
+    _manifest_bone_map: Option<&HashMap<String, Vec<String>>>,
+    _budget: MeshOptimizationBudget,
+) -> Result<(FormMesh, Option<RigBoneMap>, MeshOptimizationReport), IoError> {
+    Err(IoError::UnsupportedFormat(
+        "fbx (compiled without 'fbx' feature)".to_string(),
+    ))
 }

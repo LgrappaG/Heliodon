@@ -24,6 +24,19 @@ const MATERIAL_PRESET_SKIN_SSS: u32   = 1u;
 const MATERIAL_PRESET_METALLIC: u32   = 2u;
 const MATERIAL_PRESET_FRESNEL: u32    = 3u;
 const MATERIAL_PRESET_CUSTOM: u32     = 4u;
+const MATERIAL_PRESET_TOON: u32       = 5u;
+const MATERIAL_PRESET_HAIR: u32       = 6u;
+const MATERIAL_PRESET_CLOTH: u32      = 7u;
+const MATERIAL_PRESET_CERAMIC: u32    = 8u;
+const MATERIAL_PRESET_MATCAP: u32     = 9u;
+
+// Gobo mode IDs (LightRigUniforms.gobo_params.x)
+const GOBO_MODE_OFF: u32     = 0u;
+const GOBO_MODE_WINDOW: u32  = 1u;
+const GOBO_MODE_BLINDS: u32  = 2u;
+const GOBO_MODE_FOLIAGE: u32 = 3u;
+const GOBO_MODE_ARCH: u32    = 4u;
+const GOBO_MODE_CUSTOM: u32  = 5u;
 
 // Material flags (MaterialUniforms.material_flags.w)
 const MATERIAL_FLAG_PLANAR_SHADING: u32 = 1u;
@@ -48,6 +61,7 @@ const POST_OVERLAY_CALIBRATED_GRAY_FRAME: u32  = 2u;
 const POST_OVERLAY_CALIBRATED_GRAY_BG: u32     = 4u;
 const POST_OVERLAY_FLIP_H: u32                 = 8u;
 const POST_OVERLAY_GIZMOS_ACTIVE: u32        = 16u;
+const POST_OVERLAY_FORM_VS_CAST_SHADOW: u32  = 32u;
 
 // Gizmo state flags (GizmoLightGpu.kind_state.y)
 const GIZMO_STATE_SELECTED: u32   = 1u;
@@ -83,7 +97,7 @@ struct LightGpu {
     flags_and_meta: vec4<u32>,      // offset 48 (16B): x=kind, y=flags, z=kelvin_u32, w=reserved
 };
 
-// Total size: 448 bytes (64 + 256 + 8*16)
+// Total size: 528 bytes (33 * 16)
 struct LightRigUniforms {
     key_light_view_proj: mat4x4<f32>, // offset 0   (64B)
     lights: array<LightGpu, 4>,       // offset 64  (256B)
@@ -95,14 +109,18 @@ struct LightRigUniforms {
     hemi_sky_intensity: vec4<f32>,    // offset 400 (16B): xyz=linear_sky_rgb, w=bounce_intensity
     hemi_ground_enabled: vec4<f32>,   // offset 416 (16B): xyz=linear_ground_rgb, w=enabled(0/1)
     blocker_params: vec4<f32>,        // offset 432 (16B): x=enabled(0/1), y=az_rad, z=el_rad, w=size
+    gobo_proj: mat4x4<f32>,           // offset 448 (64B): scene-independent orthographic projection centered on origin
+    gobo_params: vec4<f32>,           // offset 512 (16B): x=mode_f32(0=Off,1..5=active), y=scale, z=rotation_rad, w=softness_lod
 };
 
-// Total size: 64 bytes (4 * 16)
+// Total size: 96 bytes (6 * 16)
 struct MaterialUniforms {
     base_color_roughness: vec4<f32>, // offset 0  (16B): xyz=linear_albedo, w=roughness
     surface_params: vec4<f32>,       // offset 16 (16B): x=metallic, y=sss_weight, z=sss_curvature_scale, w=fresnel_rim_weight
     sss_scatter_color: vec4<f32>,    // offset 32 (16B): xyz=linear_scatter_rgb, w=fresnel_power
     material_flags: vec4<u32>,       // offset 48 (16B): x=preset_id, y=has_albedo_tex, z=has_normal_tex, w=planar_and_ground_flags
+    params0: vec4<f32>,              // offset 64 (16B): polymorphic per-preset primary params
+    params1: vec4<f32>,              // offset 80 (16B): polymorphic per-preset secondary params
 };
 
 // Total size: 80 bytes (5 * 16)
@@ -157,6 +175,9 @@ const TAU: f32 = 6.2831853;
 @group(1) @binding(4) var linear_sampler: sampler;
 @group(1) @binding(5) var irrad_tex: texture_2d<f32>;
 @group(1) @binding(6) var hdri_sampler: sampler;
+@group(1) @binding(7) var gobo_tex: texture_2d<f32>;
+@group(1) @binding(8) var matcap_tex: texture_2d<f32>;
+@group(1) @binding(9) var gobo_matcap_sampler: sampler;
 
 struct VertexInput {
     @location(0) position: vec3<f32>,
@@ -177,7 +198,7 @@ struct VertexOutput {
 
 struct FragmentOut {
     @location(0) hdr_color: vec4<f32>,
-    @location(1) terminator_mask: f32,
+    @location(1) shadow_masks: vec4<f32>,
 };
 
 struct SkinnedVertex {
@@ -316,7 +337,8 @@ const VOGEL_PCF_16: array<vec2<f32>, 16> = array<vec2<f32>, 16>(
     vec2<f32>(-0.1264872, -0.9760896),
 );
 
-// 16-tap Interleaved Gradient Noise (IGN) rotated Vogel disk PCF.
+// 2-Phase PCSS-Lite on Tier 1 (8-tap textureLoad blocker search + dynamic 16-tap IGN Vogel PCF);
+// Fixed 16-tap IGN Vogel PCF fallback on Tier 2 (512^2 GLES3).
 fn sample_key_shadow(
     world_pos: vec3<f32>,
     face_n: vec3<f32>,
@@ -345,21 +367,77 @@ fn sample_key_shadow(
     }
     let depth_bias = mix(0.0018, 0.0006, ndotl_geo);
     let depth_ref = clamp(ndc.z - depth_bias, 0.0, 1.0);
-    let texel = light_rig.shadow_params.z / max(light_rig.shadow_params.x, 1.0);
+    let map_size_f = max(light_rig.shadow_params.x, 1.0);
 
     let ign = fract(52.9829189 * fract(dot(frag_xy, vec2<f32>(0.06711056, 0.00583715))));
     let rot = ign * TAU;
-    let cr = cos(rot) * texel;
-    let sr = sin(rot) * texel;
+    let cos_rot = cos(rot);
+    let sin_rot = sin(rot);
+
+    var pcf_radius_texels = light_rig.shadow_params.z;
+    var tap_depth_ref = depth_ref;
+
+    if (light_rig.rig_counts.w == 1u) {
+        let map_size_i = i32(map_size_f);
+        let search_texels = clamp(light_rig.shadow_params.z * 7.5, 10.0, 32.0);
+        let search_uv = search_texels / map_size_f;
+        let slope_term = sin_theta / max(ndotl_geo, 0.25);
+        let blocker_thresh = clamp(depth_ref - (0.0012 + slope_term * search_uv * 0.75), 0.0, 1.0);
+
+        var blocker_sum = 0.0;
+        var blocker_count = 0.0;
+        for (var b: u32 = 0u; b < 8u; b = b + 1u) {
+            let p = VOGEL_PCF_16[b * 2u + 1u];
+            let rot_p = vec2<f32>(p.x * cos_rot - p.y * sin_rot, p.x * sin_rot + p.y * cos_rot);
+            let tap_uv_b = clamp(uv + (rot_p * search_texels) / map_size_f, vec2<f32>(0.0), vec2<f32>(0.9999));
+            let px_b = clamp(vec2<i32>(tap_uv_b * map_size_f), vec2<i32>(0), vec2<i32>(map_size_i - 1));
+            let z_b = textureLoad(shadow_map, px_b, 0);
+            if (z_b < blocker_thresh) {
+                blocker_sum = blocker_sum + z_b;
+                blocker_count = blocker_count + 1.0;
+            }
+        }
+
+        if (blocker_count > 0.5) {
+            let avg_blocker_z = blocker_sum / blocker_count;
+            let dz = max(depth_ref - avg_blocker_z, 0.0);
+            pcf_radius_texels = clamp((0.35 + dz * 58.0) * (light_rig.shadow_params.z * 0.65), 0.5, 32.0);
+            tap_depth_ref = clamp(depth_ref - (pcf_radius_texels / map_size_f) * slope_term * 0.60, 0.0, 1.0);
+        } else {
+            pcf_radius_texels = min(light_rig.shadow_params.z, 1.15);
+        }
+    }
+
+    let texel = pcf_radius_texels / map_size_f;
+    let cr = cos_rot * texel;
+    let sr = sin_rot * texel;
 
     var acc = 0.0;
     for (var i: u32 = 0u; i < 16u; i = i + 1u) {
         let p = VOGEL_PCF_16[i];
         let offset = vec2<f32>(p.x * cr - p.y * sr, p.x * sr + p.y * cr);
         let sample_uv = clamp(uv + offset, vec2<f32>(0.001), vec2<f32>(0.999));
-        acc = acc + textureSampleCompareLevel(shadow_map, shadow_sampler, sample_uv, depth_ref);
+        acc = acc + textureSampleCompareLevel(shadow_map, shadow_sampler, sample_uv, tap_depth_ref);
     }
     return acc * (1.0 / 16.0);
+}
+
+// Scene-independent cookie / Gobo texture projection using CPU 2x2 box-filter mipmap LOD.
+fn sample_gobo(world_pos: vec3<f32>) -> f32 {
+    if (light_rig.gobo_params.x < 0.5) {
+        return 1.0;
+    }
+    let gobo_clip = light_rig.gobo_proj * vec4<f32>(world_pos, 1.0);
+    let gobo_ndc = gobo_clip.xy / max(gobo_clip.w, 1e-5);
+    let scale = max(light_rig.gobo_params.y, 0.05);
+    let rot = light_rig.gobo_params.z;
+    let c = cos(rot);
+    let s = sin(rot);
+    let p = vec2<f32>(gobo_ndc.x * c - gobo_ndc.y * s, gobo_ndc.x * s + gobo_ndc.y * c) / scale;
+    let uv = clamp(vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5), vec2<f32>(0.0), vec2<f32>(1.0));
+    let max_mip = f32(max(textureNumLevels(gobo_tex), 1u) - 1u);
+    let lod = clamp(light_rig.gobo_params.w, 0.0, min(max_mip, 5.5));
+    return textureSampleLevel(gobo_tex, gobo_matcap_sampler, uv, lod).r;
 }
 
 // Analytical soft-edge rectangular shadow blocker / gobo card between subject and key light.
@@ -490,10 +568,32 @@ fn fs_main(in: VertexOutput) -> FragmentOut {
     }
     let shadow_map_key = sample_key_shadow(in.world_pos, face_n, key_dir, in.clip_pos.xy, solo_idx);
     let blocker_key = sample_shadow_blocker(in.world_pos, key_dir);
-    let raw_key_shadow = min(shadow_map_key, blocker_key);
+    let gobo_key = sample_gobo(in.world_pos);
+    let raw_key_shadow = clamp(shadow_map_key * blocker_key * gobo_key, 0.0, 1.0);
+
+    let ground_alpha = 1.0 - smoothstep(0.82, 1.55, length(in.world_pos.xz));
+    let out_a = select(1.0, ground_alpha, is_ground);
+
+    if (preset == MATERIAL_PRESET_MATCAP && !is_ground) {
+        let view_n = normalize((camera.view * vec4<f32>(n, 0.0)).xyz);
+        let mc_uv = clamp(
+            vec2<f32>(view_n.x * 0.495 + 0.5, 0.5 - view_n.y * 0.495),
+            vec2<f32>(0.002),
+            vec2<f32>(0.998),
+        );
+        let matcap_col = textureSampleLevel(matcap_tex, gobo_matcap_sampler, mc_uv, 0.0).rgb * light_rig.hdri_params.w;
+        var out: FragmentOut;
+        out.hdr_color = vec4<f32>(max(matcap_col, vec3<f32>(0.0)) * out_a, out_a);
+        out.shadow_masks = vec4<f32>(0.0, 0.0, 0.0, out_a);
+        return out;
+    }
 
     let f0 = mix(vec3<f32>(0.04), albedo, metallic);
     var lo = vec3<f32>(0.0);
+    let t_raw = in.world_tangent - n * dot(n, in.world_tangent);
+    let t_fallback = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 0.0, 1.0), abs(n.x) > 0.9);
+    let t_dir = normalize(select(cross(n, t_fallback), t_raw, dot(t_raw, t_raw) > 1e-5));
+    let hair_strand_dir = normalize(cross(n, t_dir));
 
     for (var i: u32 = 0u; i < active_count; i = i + 1u) {
         let light = light_rig.lights[i];
@@ -545,7 +645,7 @@ fn fs_main(in: VertexOutput) -> FragmentOut {
         let ndotl_raw = dot(n, l_dir_diff);
         let ndotl_diff = max(ndotl_raw, 0.0);
         let ndotl_spec = max(dot(n, l_dir_spec), 0.0);
-        if (ndotl_diff <= 0.0 && ndotl_spec <= 0.0 && preset != MATERIAL_PRESET_SKIN_SSS) {
+        if (ndotl_diff <= 0.0 && ndotl_spec <= 0.0 && preset != MATERIAL_PRESET_SKIN_SSS && preset != MATERIAL_PRESET_TOON) {
             continue;
         }
         let hv = v + l_dir_spec;
@@ -553,17 +653,19 @@ fn fs_main(in: VertexOutput) -> FragmentOut {
         let ndoth = max(dot(n, h), 0.0);
         let hdotv = max(dot(h, v), 0.0);
 
-        let shadow = select(1.0, raw_key_shadow, i == 0u && (flags & LIGHT_FLAG_CASTS_SHADOW) != 0u);
+        let shadow = select(1.0, raw_key_shadow, i == 0u);
         let key_tint = mix(vec3<f32>(1.0), light_rig.canvas_key_tint.xyz, select(0.0, light_rig.canvas_key_tint.w, i == 0u));
         let radiance = light.color_intensity.xyz * light.color_intensity.w * atten * key_tint;
 
         let f = fresnel_schlick(hdotv, f0);
         let d = distribution_ggx(ndoth, spec_roughness);
         let g = geometry_smith(ndotv, ndotl_spec, spec_roughness);
-        let spec = (d * g * f) / max(4.0 * ndotv * ndotl_spec, 1e-4);
+        var spec = (d * g * f) / max(4.0 * ndotv * ndotl_spec, 1e-4);
 
         var diffuse_term = vec3<f32>(ndotl_diff / PI);
         var spec_scale = 1.0;
+        var extra_spec = vec3<f32>(0.0);
+        var shadow_weight = mix(1.0, shadow, light_rig.shadow_params.w);
 
         if (preset == MATERIAL_PRESET_MATTE_CLAY) {
             diffuse_term = vec3<f32>(oren_nayar_diffuse(ndotl_diff, ndotv, l_dir_diff, v, n, roughness));
@@ -578,15 +680,62 @@ fn fs_main(in: VertexOutput) -> FragmentOut {
             let sss_diffuse = (sss_sample * material.sss_scatter_color.xyz * 0.45 + sss_sample * 0.55) / PI;
             diffuse_term = mix(lambert, sss_diffuse, sss_weight);
             spec_scale = 0.55;
+        } else if (preset == MATERIAL_PRESET_TOON) {
+            let steps = clamp(round(material.params0.x), 2.0, 6.0);
+            let hardness = clamp(material.params0.y, 0.0, 1.0);
+            let toon_aa = clamp(ndotl_fw * 1.2 + mix(0.14, 0.012, hardness), 0.008, 0.22);
+            let lit_shift = ndotl_raw - 0.015;
+            let term_step = smoothstep(-toon_aa, toon_aa, lit_shift);
+            let shadow_gate = smoothstep(0.35 - 0.12 * (1.0 - hardness), 0.65 + 0.12 * (1.0 - hardness), shadow_weight);
+            let lit_gate = term_step * shadow_gate;
+            var upper_bands = 0.0;
+            for (var s_idx: u32 = 1u; s_idx < 6u; s_idx = s_idx + 1u) {
+                if (f32(s_idx) < steps - 0.5) {
+                    let thr = f32(s_idx) / (steps - 1.0);
+                    upper_bands = upper_bands + smoothstep(thr - toon_aa, thr + toon_aa, max(lit_shift, 0.0));
+                }
+            }
+            let band_val = mix(0.08, 0.38 + 0.62 * (upper_bands / max(steps - 1.0, 1.0)), lit_gate);
+            diffuse_term = vec3<f32>(band_val / PI);
+            spec_scale = 0.0;
+            let spec_cut = smoothstep(0.86 - toon_aa, 0.86 + toon_aa, ndoth) * lit_gate;
+            extra_spec = vec3<f32>(spec_cut * 0.25 * (1.0 - roughness));
+            shadow_weight = 1.0;
+        } else if (preset == MATERIAL_PRESET_HAIR) {
+            let aniso = clamp(material.params0.x, 0.0, 1.0);
+            let t1 = normalize(hair_strand_dir + n * material.params0.y);
+            let t2 = normalize(hair_strand_dir + n * material.params0.z);
+            let sin_th1 = sqrt(max(1.0 - dot(t1, h) * dot(t1, h), 0.0));
+            let sin_th2 = sqrt(max(1.0 - dot(t2, h) * dot(t2, h), 0.0));
+            let lobe1 = pow(sin_th1, mix(24.0, 110.0, aniso)) * (0.28 + 0.48 * aniso);
+            let lobe2 = pow(sin_th2, mix(10.0, 42.0, aniso)) * (0.14 + 0.22 * aniso);
+            diffuse_term = vec3<f32>(clamp((ndotl_raw + 0.15) / 1.15, 0.0, 1.0) / PI);
+            spec_scale = 0.35;
+            extra_spec = (vec3<f32>(lobe1) + albedo * lobe2) * ndotl_diff;
+        } else if (preset == MATERIAL_PRESET_CLOTH) {
+            let sheen = clamp(material.params0.x, 0.0, 1.0);
+            diffuse_term = vec3<f32>(oren_nayar_diffuse(ndotl_diff, ndotv, l_dir_diff, v, n, max(roughness, 0.55)));
+            spec_scale = 0.18;
+            let graze = pow(max(1.0 - ndotv, 0.0), 3.0);
+            let back_scatter = pow(max(1.0 - ndoth, 0.0), 2.5);
+            extra_spec = mix(albedo, vec3<f32>(1.0), 0.45) * (graze * 0.45 + back_scatter * 0.15) * sheen * (0.25 + 0.75 * ndotl_diff);
+        } else if (preset == MATERIAL_PRESET_CERAMIC) {
+            let clearcoat = clamp(material.params0.x, 0.0, 1.0);
+            let coat_rough = clamp(material.params0.y, 0.04, 0.35);
+            let d_coat = distribution_ggx(ndoth, coat_rough);
+            let g_coat = geometry_smith(ndotv, ndotl_spec, coat_rough);
+            let f_coat = fresnel_schlick(hdotv, vec3<f32>(0.04));
+            extra_spec = ((d_coat * g_coat * f_coat) / max(4.0 * ndotv * ndotl_spec, 1e-4)) * ndotl_spec * clearcoat;
         }
 
         let kd = (vec3<f32>(1.0) - f) * (1.0 - metallic);
-        let direct_contrib = (kd * albedo * diffuse_term + spec * ndotl_spec * spec_scale) * radiance * mix(1.0, shadow, light_rig.shadow_params.w);
+        let direct_contrib = (kd * albedo * diffuse_term + spec * ndotl_spec * spec_scale + extra_spec) * radiance * shadow_weight;
 
-        // Soft subsurface wrap when shadowed on Key light.
+        // Soft subsurface wrap + subtle chromatic terminator warm scatter on Skin SSS Key light.
         var wrap_sss = vec3<f32>(0.0);
         if (preset == MATERIAL_PRESET_SKIN_SSS && i == 0u) {
-            wrap_sss = albedo * material.sss_scatter_color.xyz * sss_lut_key * 0.14 * sss_weight * radiance;
+            let term_chroma_band = exp(-pow((ndotl_raw - 0.02) / 0.075, 2.0)) * (0.35 + 0.65 * shadow);
+            wrap_sss = albedo * material.sss_scatter_color.xyz * (sss_lut_key * 0.14 + term_chroma_band * 0.042) * sss_weight * radiance;
         }
         lo = lo + direct_contrib + wrap_sss;
     }
@@ -605,8 +754,14 @@ fn fs_main(in: VertexOutput) -> FragmentOut {
         let env_brdf = env_brdf_approx(f0, roughness, ndotv);
         let shadow_tint = mix(vec3<f32>(1.0), light_rig.canvas_shadow_tint.xyz + vec3<f32>(0.25), light_rig.canvas_shadow_tint.w);
         env_diffuse = kd_env * albedo * irrad * shadow_tint;
-        let env_spec_scale = select(1.0, 0.35, preset == MATERIAL_PRESET_MATTE_CLAY);
+        let env_spec_scale = select(1.0, 0.35, preset == MATERIAL_PRESET_MATTE_CLAY || preset == MATERIAL_PRESET_TOON || preset == MATERIAL_PRESET_CLOTH);
         env_spec = refl * env_brdf * env_spec_scale;
+        if (preset == MATERIAL_PRESET_CERAMIC && !is_ground) {
+            let coat_rough = clamp(material.params0.y, 0.04, 0.35);
+            let coat_refl = sample_hdri_lod(refl_dir, coat_rough * max_mip);
+            let coat_brdf = env_brdf_approx(vec3<f32>(0.04), coat_rough, ndotv);
+            env_spec = env_spec + coat_refl * coat_brdf * clamp(material.params0.x, 0.0, 1.0);
+        }
     }
     let ambient_floor = albedo * light_rig.hdri_params.z;
 
@@ -639,12 +794,11 @@ fn fs_main(in: VertexOutput) -> FragmentOut {
         0.0,
         is_ground
     );
-
-    let ground_alpha = 1.0 - smoothstep(0.82, 1.55, length(in.world_pos.xz));
-    let out_a = select(1.0, ground_alpha, is_ground);
+    let form_shadow_mask = select(1.0 - smoothstep(-0.04, 0.05, ndotl_key_raw), 0.0, is_ground);
+    let cast_shadow_mask = clamp((1.0 - raw_key_shadow) * smoothstep(-0.02, 0.08, ndotl_key_raw), 0.0, 1.0);
 
     var out: FragmentOut;
     out.hdr_color = vec4<f32>(max(final_hdr, vec3<f32>(0.0)) * out_a, out_a);
-    out.terminator_mask = term_mask * out_a;
+    out.shadow_masks = vec4<f32>(term_mask * out_a, form_shadow_mask * out_a, cast_shadow_mask * out_a, out_a);
     return out;
 }

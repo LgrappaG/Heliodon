@@ -270,11 +270,11 @@ impl MeshBvh {
                         }
                         sp += 2;
                     }
-                    (Some(_), _) if sp + 1 <= stack.len() => {
+                    (Some(_), _) if sp < stack.len() => {
                         stack[sp] = left;
                         sp += 1;
                     }
-                    (_, Some(_)) if sp + 1 <= stack.len() => {
+                    (_, Some(_)) if sp < stack.len() => {
                         stack[sp] = right;
                         sp += 1;
                     }

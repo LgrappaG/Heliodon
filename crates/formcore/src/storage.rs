@@ -15,6 +15,7 @@ use crate::state::{
     is_valid_logical_asset_id, CameraState, HeliodonState, LightingState, MaterialState, SourceApp,
     StateError, ValueStudyState,
 };
+pub use crate::state::resolve_asset_id_with_fallback;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -259,40 +260,6 @@ pub fn default_heliodon_data_dir() -> PathBuf {
         }
     }
     PathBuf::from(".heliodon")
-}
-
-/// Resolves logical `asset_id` against procedural primitives and available user assets,
-/// falling back cleanly per `assets/manifest.json` (`asaro_head -> proc_planar_head`,
-/// `portrait_bust_neutral`/`figure_mannequin -> proc_bust_proxy`, else `proc_sphere`).
-pub fn resolve_asset_id_with_fallback(
-    asset_id: &str,
-    available_user_assets: &[String],
-) -> String {
-    if matches!(
-        asset_id,
-        "proc_sphere"
-            | "proc_planar_head"
-            | "proc_bust_proxy"
-            | "proc_cylinder"
-            | "proc_box"
-            | "proc_cone"
-            | "proc_torus"
-            | "proc_cluster"
-            | "hand_right"
-            | "model1"
-            | "model2"
-            | "model3"
-            | "model4"
-            | "model5"
-    ) || available_user_assets.iter().any(|id| id == asset_id)
-    {
-        return asset_id.to_string();
-    }
-    match asset_id {
-        "asaro_head" => "proc_planar_head".to_string(),
-        "portrait_bust_neutral" | "figure_mannequin" => "proc_bust_proxy".to_string(),
-        _ => "proc_sphere".to_string(),
-    }
 }
 
 /// Writes UTF-8 payload atomically using `<target>.tmp.<pid>.<seq>`, `sync_all()`, and `fs::rename`.

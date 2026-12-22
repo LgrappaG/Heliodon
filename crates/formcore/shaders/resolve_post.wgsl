@@ -24,6 +24,19 @@ const MATERIAL_PRESET_SKIN_SSS: u32   = 1u;
 const MATERIAL_PRESET_METALLIC: u32   = 2u;
 const MATERIAL_PRESET_FRESNEL: u32    = 3u;
 const MATERIAL_PRESET_CUSTOM: u32     = 4u;
+const MATERIAL_PRESET_TOON: u32       = 5u;
+const MATERIAL_PRESET_HAIR: u32       = 6u;
+const MATERIAL_PRESET_CLOTH: u32      = 7u;
+const MATERIAL_PRESET_CERAMIC: u32    = 8u;
+const MATERIAL_PRESET_MATCAP: u32     = 9u;
+
+// Gobo mode IDs (LightRigUniforms.gobo_params.x)
+const GOBO_MODE_OFF: u32     = 0u;
+const GOBO_MODE_WINDOW: u32  = 1u;
+const GOBO_MODE_BLINDS: u32  = 2u;
+const GOBO_MODE_FOLIAGE: u32 = 3u;
+const GOBO_MODE_ARCH: u32    = 4u;
+const GOBO_MODE_CUSTOM: u32  = 5u;
 
 // Material flags (MaterialUniforms.material_flags.w)
 const MATERIAL_FLAG_PLANAR_SHADING: u32 = 1u;
@@ -48,6 +61,7 @@ const POST_OVERLAY_CALIBRATED_GRAY_FRAME: u32  = 2u;
 const POST_OVERLAY_CALIBRATED_GRAY_BG: u32     = 4u;
 const POST_OVERLAY_FLIP_H: u32                 = 8u;
 const POST_OVERLAY_GIZMOS_ACTIVE: u32        = 16u;
+const POST_OVERLAY_FORM_VS_CAST_SHADOW: u32  = 32u;
 
 // Gizmo state flags (GizmoLightGpu.kind_state.y)
 const GIZMO_STATE_SELECTED: u32   = 1u;
@@ -83,7 +97,7 @@ struct LightGpu {
     flags_and_meta: vec4<u32>,      // offset 48 (16B): x=kind, y=flags, z=kelvin_u32, w=reserved
 };
 
-// Total size: 448 bytes (64 + 256 + 8*16)
+// Total size: 528 bytes (33 * 16)
 struct LightRigUniforms {
     key_light_view_proj: mat4x4<f32>, // offset 0   (64B)
     lights: array<LightGpu, 4>,       // offset 64  (256B)
@@ -95,14 +109,18 @@ struct LightRigUniforms {
     hemi_sky_intensity: vec4<f32>,    // offset 400 (16B): xyz=linear_sky_rgb, w=bounce_intensity
     hemi_ground_enabled: vec4<f32>,   // offset 416 (16B): xyz=linear_ground_rgb, w=enabled(0/1)
     blocker_params: vec4<f32>,        // offset 432 (16B): x=enabled(0/1), y=az_rad, z=el_rad, w=size
+    gobo_proj: mat4x4<f32>,           // offset 448 (64B): scene-independent orthographic projection centered on origin
+    gobo_params: vec4<f32>,           // offset 512 (16B): x=mode_f32(0=Off,1..5=active), y=scale, z=rotation_rad, w=softness_lod
 };
 
-// Total size: 64 bytes (4 * 16)
+// Total size: 96 bytes (6 * 16)
 struct MaterialUniforms {
     base_color_roughness: vec4<f32>, // offset 0  (16B): xyz=linear_albedo, w=roughness
     surface_params: vec4<f32>,       // offset 16 (16B): x=metallic, y=sss_weight, z=sss_curvature_scale, w=fresnel_rim_weight
     sss_scatter_color: vec4<f32>,    // offset 32 (16B): xyz=linear_scatter_rgb, w=fresnel_power
     material_flags: vec4<u32>,       // offset 48 (16B): x=preset_id, y=has_albedo_tex, z=has_normal_tex, w=planar_and_ground_flags
+    params0: vec4<f32>,              // offset 64 (16B): polymorphic per-preset primary params
+    params1: vec4<f32>,              // offset 80 (16B): polymorphic per-preset secondary params
 };
 
 // Total size: 80 bytes (5 * 16)
@@ -273,10 +291,11 @@ fn fs_resolve(in: FsOut) -> @location(0) vec4<f32> {
     let sample_uv = select(in.uv, vec2<f32>(1.0 - in.uv.x, in.uv.y), flip_h);
 
     let base_hdr = textureSampleLevel(hdr_tex, linear_sampler, sample_uv, 0.0);
-    var term_mask = 0.0;
-    if ((overlay_flags & POST_OVERLAY_TERMINATOR) != 0u) {
-        term_mask = textureSampleLevel(terminator_tex, linear_sampler, sample_uv, 0.0).r;
+    var mrt_masks = vec4<f32>(0.0);
+    if ((overlay_flags & (POST_OVERLAY_TERMINATOR | POST_OVERLAY_FORM_VS_CAST_SHADOW)) != 0u) {
+        mrt_masks = textureSampleLevel(terminator_tex, linear_sampler, sample_uv, 0.0);
     }
+    let term_mask = mrt_masks.r;
     var gizmo_sample = vec4<f32>(0.0);
     if ((overlay_flags & POST_OVERLAY_GIZMOS_ACTIVE) != 0u) {
         gizmo_sample = textureSampleLevel(gizmo_tex, linear_sampler, sample_uv, 0.0);
@@ -365,6 +384,17 @@ fn fs_resolve(in: FsOut) -> @location(0) vec4<f32> {
         let is_cal_gray = (overlay_flags & POST_OVERLAY_CALIBRATED_GRAY_BG) != 0u;
         let sil_lin = select(srgb_to_linear_scalar(0.90), srgb_to_linear_scalar(0.09), is_cal_gray);
         col = select(mix(post.backdrop_color_alpha.xyz, vec3<f32>(sil_lin), alpha), vec3<f32>(sil_lin), is_transparent_export);
+    }
+
+    // Composite Form Shadow (cool slate) vs Cast Shadow (warm amber) ON TOP of color, OKLab, and Notan modes.
+    if ((overlay_flags & POST_OVERLAY_FORM_VS_CAST_SHADOW) != 0u && alpha > 0.01) {
+        let mask_scale = select(1.0, 1.0 / max(alpha, 0.05), is_transparent_export);
+        let form_w = clamp(mrt_masks.g * mask_scale, 0.0, 1.0);
+        let cast_w = clamp(mrt_masks.b * mask_scale, 0.0, 1.0);
+        let cool_form = vec3<f32>(0.052, 0.145, 0.340);
+        let warm_cast = vec3<f32>(0.410, 0.130, 0.025);
+        col = mix(col, cool_form, form_w * 0.52);
+        col = mix(col, warm_cast, cast_w * 0.58);
     }
 
     // Composite sleek continuous Terminator highlight ON TOP of value/tonemap modes.

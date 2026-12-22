@@ -34,9 +34,15 @@ use crate::hdri::{
     PrefilteredIbl,
 };
 use crate::mesh::{FormMesh, FormVertex};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::png_card::{encode_rgba8_png_with_state, resolve_contact_sheet_cameras};
 use crate::procedural::{generate_ground_plane, generate_procedural, generate_shadow_blocker};
 use crate::sss_lut::{cached_penner_sss_lut, SSS_LUT_HEIGHT, SSS_LUT_WIDTH};
-use crate::state::{HdriSource, HeliodonState, StateController};
+use crate::state::{GoboMode, HdriSource, HeliodonState, StateController};
+use crate::textures::{
+    build_gobo_mip_chain_from_png, build_matcap_mip_chain_from_png, cached_builtin_gobo,
+    cached_builtin_matcap, CpuTextureMipChain,
+};
 use crate::uniforms::{
     CameraUniforms, GizmoUniforms, LightRigUniforms, MaterialUniforms, PostProcessUniforms,
     SkinningUniforms, MATERIAL_FLAG_GROUND_PLANE, MATERIAL_PRESET_MATTE_CLAY, SKIN_FLAG_MIRROR_X,
@@ -326,13 +332,29 @@ struct ForwardPassKey {
     ground_plane_enabled: bool,
     shadow_pass_version: u64,
     hdri_source_key: (bool, usize, u64),
+    gobo_tex_key: (bool, usize, u64),
+    matcap_tex_key: (bool, usize, u64),
     cam_bytes: [u8; 256],
-    rig_bytes: [u8; 448],
-    mat_bytes: [u8; 64],
+    rig_bytes: [u8; 528],
+    mat_bytes: [u8; 96],
     skin_bytes: [u8; 2064],
     width: u32,
     height: u32,
     msaa_samples: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct LightingBgKey {
+    shadow_view_gen: u64,
+    use_custom_hdri: bool,
+    hdri_idx: usize,
+    custom_hdri_gen: u64,
+    use_custom_gobo: bool,
+    gobo_idx: usize,
+    custom_gobo_gen: u64,
+    use_custom_matcap: bool,
+    matcap_idx: usize,
+    custom_matcap_gen: u64,
 }
 
 struct MeshBuffers {
@@ -367,9 +389,13 @@ pub struct FormCoreEngine {
     scene_bg: BindGroup,
     ground_scene_bg: BindGroup,
     lighting_tex_bgl: BindGroupLayout,
-    lighting_bgls: [Option<BindGroup>; 4],
+    ibl_views: [Option<(TextureView, TextureView)>; 4],
     custom_hdri_views: Option<(TextureView, TextureView)>,
-    custom_hdri_bg: Option<BindGroup>,
+    gobo_builtin_views: [Option<TextureView>; 5],
+    custom_gobo_view: Option<TextureView>,
+    matcap_builtin_views: [Option<TextureView>; 4],
+    custom_matcap_view: Option<TextureView>,
+    active_lighting_bg: Option<(LightingBgKey, BindGroup)>,
 
     gizmo_front_bg: BindGroup,
     gizmo_back_bg: BindGroup,
@@ -380,6 +406,7 @@ pub struct FormCoreEngine {
     post_bgl: BindGroupLayout,
     linear_sampler: Sampler,
     hdri_sampler: Sampler,
+    gobo_matcap_sampler: Sampler,
 
     forward_mod: ShaderModule,
     gizmo_mod: ShaderModule,
@@ -396,14 +423,17 @@ pub struct FormCoreEngine {
     cpu_mesh: Arc<FormMesh>,
     mesh: MeshBuffers,
     mesh_generation: u64,
+    shadow_view_generation: u64,
     custom_hdri_generation: u64,
+    custom_gobo_generation: u64,
+    custom_matcap_generation: u64,
     shadow_pass_version: u64,
     ground_mesh: MeshBuffers,
     blocker_mesh: Option<MeshBuffers>,
     blocker_key: Option<(i32, i32, i32)>,
     last_cam_u: Option<[u8; 256]>,
-    last_rig_u: Option<[u8; 448]>,
-    last_mat_u: Option<[u8; 64]>,
+    last_rig_u: Option<[u8; 528]>,
+    last_mat_u: Option<[u8; 96]>,
     last_post_u: Option<[u8; 80]>,
     last_skinning: Option<SkinningUniforms>,
     last_shadow_key: Option<ShadowPassKey>,
@@ -466,7 +496,6 @@ impl FormCoreEngine {
             .contains(TextureFormatFeatureFlags::MULTISAMPLE_X4);
         let max_msaa_samples = if depth_4x
             && supports_4x_color(tier.hdr_format)
-            && supports_4x_color(TextureFormat::R8Unorm)
             && supports_4x_color(TextureFormat::Rgba8Unorm)
         {
             4
@@ -565,6 +594,8 @@ impl FormCoreEngine {
             surface_params: [0.0, 0.0, 1.0, 0.0],
             sss_scatter_color: [0.0, 0.0, 0.0, 2.0],
             material_flags: [MATERIAL_PRESET_MATTE_CLAY, 0, 0, MATERIAL_FLAG_GROUND_PLANE],
+            params0: [0.0; 4],
+            params1: [0.0; 4],
         };
         queue.write_buffer(&ground_material_buf, 0, bytes_of(&ground_mat));
         let identity_skin = SkinningUniforms::default();
@@ -777,6 +808,32 @@ impl FormCoreEngine {
                     ty: BindingType::Sampler(SamplerBindingType::Filtering),
                     count: None,
                 },
+                BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Texture {
+                        sample_type: TextureSampleType::Float { filterable: true },
+                        view_dimension: TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 8,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Texture {
+                        sample_type: TextureSampleType::Float { filterable: true },
+                        view_dimension: TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 9,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Sampler(SamplerBindingType::Filtering),
+                    count: None,
+                },
             ],
         });
 
@@ -858,6 +915,16 @@ impl FormCoreEngine {
             ..Default::default()
         });
 
+        let gobo_matcap_sampler = device.create_sampler(&SamplerDescriptor {
+            label: Some("gobo-matcap-sampler"),
+            address_mode_u: AddressMode::ClampToEdge,
+            address_mode_v: AddressMode::ClampToEdge,
+            mag_filter: FilterMode::Linear,
+            min_filter: FilterMode::Linear,
+            mipmap_filter: MipmapFilterMode::Linear,
+            ..Default::default()
+        });
+
         let shadow_tex = device.create_texture(&TextureDescriptor {
             label: Some("key-shadow-map"),
             size: Extent3d {
@@ -913,8 +980,10 @@ impl FormCoreEngine {
         );
         let sss_lut_view = sss_lut_tex.create_view(&TextureViewDescriptor::default());
 
-        // Built-in studio HDRIs are generated & uploaded lazily on first use.
-        let lighting_bgls: [Option<BindGroup>; 4] = [None, None, None, None];
+        // Built-in studio HDRIs, Gobos, and MatCaps are generated & uploaded lazily on first use.
+        let ibl_views: [Option<(TextureView, TextureView)>; 4] = [None, None, None, None];
+        let gobo_builtin_views: [Option<TextureView>; 5] = [None, None, None, None, None];
+        let matcap_builtin_views: [Option<TextureView>; 4] = [None, None, None, None];
 
         // Shaders & Pipelines
         let shadow_mod = device.create_shader_module(ShaderModuleDescriptor {
@@ -1023,9 +1092,9 @@ impl FormCoreEngine {
                             write_mask: ColorWrites::ALL,
                         }),
                         Some(ColorTargetState {
-                            format: TextureFormat::R8Unorm,
+                            format: TextureFormat::Rgba8Unorm,
                             blend: None,
-                            write_mask: ColorWrites::RED,
+                            write_mask: ColorWrites::ALL,
                         }),
                     ],
                 }),
@@ -1149,9 +1218,13 @@ impl FormCoreEngine {
             scene_bg,
             ground_scene_bg,
             lighting_tex_bgl,
-            lighting_bgls,
+            ibl_views,
             custom_hdri_views: None,
-            custom_hdri_bg: None,
+            gobo_builtin_views,
+            custom_gobo_view: None,
+            matcap_builtin_views,
+            custom_matcap_view: None,
+            active_lighting_bg: None,
             gizmo_front_bg,
             gizmo_back_bg,
             shadow_view,
@@ -1160,6 +1233,7 @@ impl FormCoreEngine {
             post_bgl,
             linear_sampler,
             hdri_sampler,
+            gobo_matcap_sampler,
             forward_mod,
             gizmo_mod,
             forward_layout,
@@ -1173,7 +1247,10 @@ impl FormCoreEngine {
             cpu_mesh: Arc::new(default_mesh),
             mesh,
             mesh_generation: 1,
+            shadow_view_generation: 1,
             custom_hdri_generation: 0,
+            custom_gobo_generation: 0,
+            custom_matcap_generation: 0,
             shadow_pass_version: 0,
             ground_mesh,
             blocker_mesh: None,
@@ -1192,20 +1269,198 @@ impl FormCoreEngine {
         })
     }
 
-    fn ensure_procedural_hdri_bg(&mut self, idx: usize) {
+    fn upload_mip_chain_texture(
+        device: &Device,
+        queue: &Queue,
+        label: &str,
+        format: TextureFormat,
+        chain: &CpuTextureMipChain,
+    ) -> Result<TextureView, RenderError> {
+        let base = chain.mips.first().ok_or(RenderError::InvalidDimensions)?;
+        let tex = device.create_texture(&TextureDescriptor {
+            label: Some(label),
+            size: Extent3d {
+                width: base.width,
+                height: base.height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: chain.mips.len() as u32,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format,
+            usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        for (mip_idx, mip) in chain.mips.iter().enumerate() {
+            queue.write_texture(
+                TexelCopyTextureInfo {
+                    texture: &tex,
+                    mip_level: mip_idx as u32,
+                    origin: Origin3d::ZERO,
+                    aspect: TextureAspect::All,
+                },
+                &mip.rgba8,
+                TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(mip.width * 4),
+                    rows_per_image: Some(mip.height),
+                },
+                Extent3d {
+                    width: mip.width,
+                    height: mip.height,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+        Ok(tex.create_view(&TextureViewDescriptor::default()))
+    }
+
+    fn ensure_procedural_ibl_views(&mut self, idx: usize) {
         let slot = idx.min(3);
-        if self.lighting_bgls[slot].is_some() {
+        if self.ibl_views[slot].is_some() {
             return;
         }
         let (ibl_w, ibl_h) = self.tier.ibl_resolution;
         let ibl = cached_procedural_ibl(slot as u32, ibl_w, ibl_h);
-        let (spec_view, irrad_view) = Self::upload_ibl_textures(
+        let views = Self::upload_ibl_textures(
             &self.device,
             &self.queue,
             self.tier.hdr_format,
             &format!("procedural-hdri-{slot}"),
             &ibl,
         );
+        self.ibl_views[slot] = Some(views);
+    }
+
+    fn ensure_builtin_gobo_view(&mut self, idx: usize) {
+        let slot = idx.min(4);
+        if self.gobo_builtin_views[slot].is_some() {
+            return;
+        }
+        let mode = GoboMode::from_u32(slot as u32).unwrap_or(GoboMode::Off);
+        let chain = cached_builtin_gobo(mode);
+        let view = Self::upload_mip_chain_texture(
+            &self.device,
+            &self.queue,
+            &format!("builtin-gobo-{slot}"),
+            TextureFormat::Rgba8Unorm,
+            &chain,
+        )
+        .expect("builtin gobo upload");
+        self.gobo_builtin_views[slot] = Some(view);
+    }
+
+    fn ensure_builtin_matcap_view(&mut self, idx: usize) {
+        let slot = idx.min(3);
+        if self.matcap_builtin_views[slot].is_some() {
+            return;
+        }
+        let chain = cached_builtin_matcap(slot as u32);
+        let view = Self::upload_mip_chain_texture(
+            &self.device,
+            &self.queue,
+            &format!("builtin-matcap-{slot}"),
+            TextureFormat::Rgba8UnormSrgb,
+            &chain,
+        )
+        .expect("builtin matcap upload");
+        self.matcap_builtin_views[slot] = Some(view);
+    }
+
+    fn resolve_lighting_keys(&self, state: &HeliodonState) -> LightingBgKey {
+        let use_custom_hdri =
+            matches!(state.lighting.hdri.source, HdriSource::Custom) && self.custom_hdri_views.is_some();
+        let hdri_idx = if use_custom_hdri {
+            0
+        } else {
+            (state.lighting.hdri.source.index() as usize).min(3)
+        };
+        let use_custom_gobo =
+            matches!(state.lighting.gobo_mode, GoboMode::Custom) && self.custom_gobo_view.is_some();
+        let gobo_idx =
+            if use_custom_gobo || matches!(state.lighting.gobo_mode, GoboMode::Custom) {
+                0
+            } else {
+                (state.lighting.gobo_mode.gpu_code() as usize).min(4)
+            };
+        let use_custom_matcap =
+            state.material.matcap_preset_id == 4 && self.custom_matcap_view.is_some();
+        let matcap_idx = if use_custom_matcap {
+            0
+        } else {
+            (state.material.matcap_preset_id as usize).min(3)
+        };
+        LightingBgKey {
+            shadow_view_gen: self.shadow_view_generation,
+            use_custom_hdri,
+            hdri_idx,
+            custom_hdri_gen: if use_custom_hdri {
+                self.custom_hdri_generation
+            } else {
+                0
+            },
+            use_custom_gobo,
+            gobo_idx,
+            custom_gobo_gen: if use_custom_gobo {
+                self.custom_gobo_generation
+            } else {
+                0
+            },
+            use_custom_matcap,
+            matcap_idx,
+            custom_matcap_gen: if use_custom_matcap {
+                self.custom_matcap_generation
+            } else {
+                0
+            },
+        }
+    }
+
+    fn ensure_lighting_bind_group(&mut self, key: LightingBgKey) -> &BindGroup {
+        if let Some((cached_key, _)) = self.active_lighting_bg {
+            if cached_key == key {
+                return &self.active_lighting_bg.as_ref().expect("active_lighting_bg").1;
+            }
+        }
+        if !key.use_custom_hdri {
+            self.ensure_procedural_ibl_views(key.hdri_idx);
+        }
+        if !key.use_custom_gobo {
+            self.ensure_builtin_gobo_view(key.gobo_idx);
+        }
+        if !key.use_custom_matcap {
+            self.ensure_builtin_matcap_view(key.matcap_idx);
+        }
+
+        let (hdri_view, irrad_view) = if key.use_custom_hdri {
+            self.custom_hdri_views
+                .as_ref()
+                .expect("custom_hdri_views populated")
+        } else {
+            self.ibl_views[key.hdri_idx]
+                .as_ref()
+                .expect("ibl_views populated")
+        };
+        let gobo_view = if key.use_custom_gobo {
+            self.custom_gobo_view
+                .as_ref()
+                .expect("custom_gobo_view populated")
+        } else {
+            self.gobo_builtin_views[key.gobo_idx]
+                .as_ref()
+                .expect("gobo_builtin_views populated")
+        };
+        let matcap_view = if key.use_custom_matcap {
+            self.custom_matcap_view
+                .as_ref()
+                .expect("custom_matcap_view populated")
+        } else {
+            self.matcap_builtin_views[key.matcap_idx]
+                .as_ref()
+                .expect("matcap_builtin_views populated")
+        };
+
         let bg = self.device.create_bind_group(&BindGroupDescriptor {
             label: Some("lighting-tex-bg"),
             layout: &self.lighting_tex_bgl,
@@ -1220,7 +1475,7 @@ impl FormCoreEngine {
                 },
                 BindGroupEntry {
                     binding: 2,
-                    resource: BindingResource::TextureView(&spec_view),
+                    resource: BindingResource::TextureView(hdri_view),
                 },
                 BindGroupEntry {
                     binding: 3,
@@ -1232,15 +1487,28 @@ impl FormCoreEngine {
                 },
                 BindGroupEntry {
                     binding: 5,
-                    resource: BindingResource::TextureView(&irrad_view),
+                    resource: BindingResource::TextureView(irrad_view),
                 },
                 BindGroupEntry {
                     binding: 6,
                     resource: BindingResource::Sampler(&self.hdri_sampler),
                 },
+                BindGroupEntry {
+                    binding: 7,
+                    resource: BindingResource::TextureView(gobo_view),
+                },
+                BindGroupEntry {
+                    binding: 8,
+                    resource: BindingResource::TextureView(matcap_view),
+                },
+                BindGroupEntry {
+                    binding: 9,
+                    resource: BindingResource::Sampler(&self.gobo_matcap_sampler),
+                },
             ],
         });
-        self.lighting_bgls[slot] = Some(bg);
+        self.active_lighting_bg = Some((key, bg));
+        &self.active_lighting_bg.as_ref().expect("active_lighting_bg").1
     }
 
     fn upload_ibl_textures(
@@ -1339,48 +1607,6 @@ impl FormCoreEngine {
         (spec_view, irrad_view)
     }
 
-    fn rebuild_custom_hdri_bg(&mut self) {
-        let Some((ref custom_view, ref irrad_view)) = self.custom_hdri_views else {
-            self.custom_hdri_bg = None;
-            return;
-        };
-        let bg = self.device.create_bind_group(&BindGroupDescriptor {
-            label: Some("custom-lighting-tex-bg"),
-            layout: &self.lighting_tex_bgl,
-            entries: &[
-                BindGroupEntry {
-                    binding: 0,
-                    resource: BindingResource::TextureView(&self.shadow_view),
-                },
-                BindGroupEntry {
-                    binding: 1,
-                    resource: BindingResource::Sampler(&self.shadow_sampler),
-                },
-                BindGroupEntry {
-                    binding: 2,
-                    resource: BindingResource::TextureView(custom_view),
-                },
-                BindGroupEntry {
-                    binding: 3,
-                    resource: BindingResource::TextureView(&self.sss_lut_view),
-                },
-                BindGroupEntry {
-                    binding: 4,
-                    resource: BindingResource::Sampler(&self.linear_sampler),
-                },
-                BindGroupEntry {
-                    binding: 5,
-                    resource: BindingResource::TextureView(irrad_view),
-                },
-                BindGroupEntry {
-                    binding: 6,
-                    resource: BindingResource::Sampler(&self.hdri_sampler),
-                },
-            ],
-        });
-        self.custom_hdri_bg = Some(bg);
-    }
-
     /// Uploads a parsed equirectangular linear-float HDRI for `HdriSource::Custom`.
     pub fn set_custom_hdri(
         &mut self,
@@ -1408,10 +1634,78 @@ impl FormCoreEngine {
             &ibl,
         );
         self.custom_hdri_views = Some((custom_view, irrad_view));
-        self.rebuild_custom_hdri_bg();
+        self.active_lighting_bg = None;
         self.custom_hdri_generation = self.custom_hdri_generation.saturating_add(1);
         self.last_forward_key = None;
         Ok(())
+    }
+
+    /// Uploads a pre-built CPU 2x2 box-filter mipmap chain as the custom Gobo mask (`GoboMode::Custom`).
+    pub fn set_custom_gobo_mips(&mut self, chain: &CpuTextureMipChain) -> Result<(), RenderError> {
+        let max_dim = self.max_texture_dimension_2d();
+        let base = chain.mips.first().ok_or(RenderError::InvalidDimensions)?;
+        if base.width > max_dim || base.height > max_dim {
+            return Err(RenderError::InvalidDimensions);
+        }
+        let view = Self::upload_mip_chain_texture(
+            &self.device,
+            &self.queue,
+            "custom-gobo",
+            TextureFormat::Rgba8Unorm,
+            chain,
+        )?;
+        self.custom_gobo_view = Some(view);
+        self.custom_gobo_generation = self.custom_gobo_generation.saturating_add(1);
+        self.active_lighting_bg = None;
+        self.last_forward_key = None;
+        Ok(())
+    }
+
+    /// Decodes a custom Gobo PNG mask, generates CPU 2x2 box-filter mipmaps, and uploads it.
+    pub fn set_custom_gobo_png(&mut self, png_bytes: &[u8]) -> Result<(), RenderError> {
+        let chain = build_gobo_mip_chain_from_png(png_bytes).map_err(RenderError::PngEncode)?;
+        self.set_custom_gobo_mips(&chain)
+    }
+
+    pub fn clear_custom_gobo(&mut self) {
+        self.custom_gobo_view = None;
+        self.custom_gobo_generation = self.custom_gobo_generation.saturating_add(1);
+        self.active_lighting_bg = None;
+        self.last_forward_key = None;
+    }
+
+    /// Uploads a pre-built CPU 2x2 box-filter mipmap chain as the custom MatCap sphere (`matcap_preset_id == 4`).
+    pub fn set_custom_matcap_mips(&mut self, chain: &CpuTextureMipChain) -> Result<(), RenderError> {
+        let max_dim = self.max_texture_dimension_2d();
+        let base = chain.mips.first().ok_or(RenderError::InvalidDimensions)?;
+        if base.width > max_dim || base.height > max_dim {
+            return Err(RenderError::InvalidDimensions);
+        }
+        let view = Self::upload_mip_chain_texture(
+            &self.device,
+            &self.queue,
+            "custom-matcap",
+            TextureFormat::Rgba8UnormSrgb,
+            chain,
+        )?;
+        self.custom_matcap_view = Some(view);
+        self.custom_matcap_generation = self.custom_matcap_generation.saturating_add(1);
+        self.active_lighting_bg = None;
+        self.last_forward_key = None;
+        Ok(())
+    }
+
+    /// Decodes a custom MatCap PNG sphere image, generates CPU 2x2 box-filter mipmaps, and uploads it.
+    pub fn set_custom_matcap_png(&mut self, png_bytes: &[u8]) -> Result<(), RenderError> {
+        let chain = build_matcap_mip_chain_from_png(png_bytes).map_err(RenderError::PngEncode)?;
+        self.set_custom_matcap_mips(&chain)
+    }
+
+    pub fn clear_custom_matcap(&mut self) {
+        self.custom_matcap_view = None;
+        self.custom_matcap_generation = self.custom_matcap_generation.saturating_add(1);
+        self.active_lighting_bg = None;
+        self.last_forward_key = None;
     }
 
     pub fn set_quality_settings(
@@ -1470,9 +1764,9 @@ impl FormCoreEngine {
                                 write_mask: ColorWrites::ALL,
                             }),
                             Some(ColorTargetState {
-                                format: TextureFormat::R8Unorm,
+                                format: TextureFormat::Rgba8Unorm,
                                 blend: None,
-                                write_mask: ColorWrites::RED,
+                                write_mask: ColorWrites::ALL,
                             }),
                         ],
                     }),
@@ -1550,8 +1844,8 @@ impl FormCoreEngine {
                 texture_binding_view_dimension: None,
             });
             self.shadow_view = shadow_tex.create_view(&TextureViewDescriptor::default());
-            self.lighting_bgls = [None, None, None, None];
-            self.rebuild_custom_hdri_bg();
+            self.shadow_view_generation = self.shadow_view_generation.saturating_add(1);
+            self.active_lighting_bg = None;
             self.last_shadow_key = None;
             self.last_forward_key = None;
         }
@@ -1671,7 +1965,7 @@ impl FormCoreEngine {
             mip_level_count: 1,
             sample_count: 1,
             dimension: TextureDimension::D2,
-            format: TextureFormat::R8Unorm,
+            format: TextureFormat::Rgba8Unorm,
             usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
             texture_binding_view_dimension: None,
@@ -1710,7 +2004,7 @@ impl FormCoreEngine {
         };
 
         let hdr_msaa_view = make_msaa_view("hdr-msaa", self.tier.hdr_format);
-        let terminator_msaa_view = make_msaa_view("terminator-msaa", TextureFormat::R8Unorm);
+        let terminator_msaa_view = make_msaa_view("terminator-msaa", TextureFormat::Rgba8Unorm);
         let gizmo_msaa_view = make_msaa_view("gizmo-msaa", TextureFormat::Rgba8Unorm);
 
         let depth_tex = self.device.create_texture(&TextureDescriptor {
@@ -1980,8 +2274,8 @@ impl FormCoreEngine {
         }
 
         let cam_bytes: [u8; 256] = bytes_of(&cam_u).try_into().expect("CameraUniforms 256B");
-        let rig_bytes: [u8; 448] = bytes_of(&rig_u).try_into().expect("LightRigUniforms 448B");
-        let mat_bytes: [u8; 64] = bytes_of(&mat_u).try_into().expect("MaterialUniforms 64B");
+        let rig_bytes: [u8; 528] = bytes_of(&rig_u).try_into().expect("LightRigUniforms 528B");
+        let mat_bytes: [u8; 96] = bytes_of(&mat_u).try_into().expect("MaterialUniforms 96B");
         let skin_bytes: [u8; 2064] = bytes_of(&skin_u).try_into().expect("SkinningUniforms 2064B");
         let post_bytes: [u8; 80] = bytes_of(&post_u).try_into().expect("PostProcessUniforms 80B");
 
@@ -2013,11 +2307,7 @@ impl FormCoreEngine {
             }
         }
 
-        let use_custom_hdri = matches!(state.lighting.hdri.source, HdriSource::Custom);
-        let hdri_idx = (state.lighting.hdri.source.index() as usize).min(3);
-        if !use_custom_hdri || self.custom_hdri_bg.is_none() {
-            self.ensure_procedural_hdri_bg(if use_custom_hdri { 0 } else { hdri_idx });
-        }
+        let lighting_bg_key = self.resolve_lighting_keys(state);
 
         let key_casts_shadow = state.lighting.lights.first().is_some_and(|l| {
             l.enabled
@@ -2046,15 +2336,27 @@ impl FormCoreEngine {
         }
 
         let hdri_source_key = (
-            use_custom_hdri && self.custom_hdri_bg.is_some(),
-            if use_custom_hdri && self.custom_hdri_bg.is_some() { 0 } else { hdri_idx },
-            if use_custom_hdri { self.custom_hdri_generation } else { 0 },
+            lighting_bg_key.use_custom_hdri,
+            lighting_bg_key.hdri_idx,
+            lighting_bg_key.custom_hdri_gen,
+        );
+        let gobo_tex_key = (
+            lighting_bg_key.use_custom_gobo,
+            lighting_bg_key.gobo_idx,
+            lighting_bg_key.custom_gobo_gen,
+        );
+        let matcap_tex_key = (
+            lighting_bg_key.use_custom_matcap,
+            lighting_bg_key.matcap_idx,
+            lighting_bg_key.custom_matcap_gen,
         );
         let forward_key = ForwardPassKey {
             mesh_generation: self.mesh_generation,
             ground_plane_enabled: state.asset.ground_plane_enabled,
             shadow_pass_version: self.shadow_pass_version,
             hdri_source_key,
+            gobo_tex_key,
+            matcap_tex_key,
             cam_bytes,
             rig_bytes,
             mat_bytes,
@@ -2072,6 +2374,10 @@ impl FormCoreEngine {
             }
             !skip
         };
+
+        if need_forward_pass {
+            let _ = self.ensure_lighting_bind_group(lighting_bg_key);
+        }
 
         let targets = if use_snapshot_targets {
             self.snapshot_targets.as_ref().expect("snapshot_targets populated")
@@ -2175,16 +2481,11 @@ impl FormCoreEngine {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            let lighting_bg = if use_custom_hdri {
-                self.custom_hdri_bg
-                    .as_ref()
-                    .or_else(|| self.lighting_bgls[0].as_ref())
-                    .expect("fallback procedural hdri populated")
-            } else {
-                self.lighting_bgls[hdri_idx]
-                    .as_ref()
-                    .expect("procedural hdri populated")
-            };
+            let lighting_bg = &self
+                .active_lighting_bg
+                .as_ref()
+                .expect("lighting bind group populated")
+                .1;
             let subject_pipeline = if (skin_u.skin_meta[2] & SKIN_FLAG_MIRROR_X) != 0 {
                 &self.forward_pipeline_cw
             } else {
@@ -2514,6 +2815,86 @@ impl FormCoreEngine {
         }
 
         Ok((width, height, self.tier.tier as u32))
+    }
+
+    /// Renders a 3-Slot horizontal Contact Sheet (`3 * tile_width` x `tile_height`, transparent-capable)
+    /// using `camera.slots[0..3]` and falling back to canonical `Front / 3/4 / Side` angles for empty slots.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn render_contact_sheet_3slot_rgba8(
+        &mut self,
+        state: &HeliodonState,
+        skin_override: Option<&SkinningUniforms>,
+        tile_width: u32,
+        tile_height: u32,
+        transparent_bg: bool,
+    ) -> Result<RenderedFrame, RenderError> {
+        let max_dim = self.device.limits().max_texture_dimension_2d;
+        if tile_width == 0 || tile_height == 0 || tile_width > max_dim || tile_height > max_dim {
+            return Err(RenderError::InvalidDimensions);
+        }
+        let total_w = tile_width
+            .checked_mul(3)
+            .ok_or(RenderError::InvalidDimensions)?;
+        let total_bytes = (total_w as usize)
+            .checked_mul(tile_height as usize)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or(RenderError::InvalidDimensions)?;
+        let mut sheet_rgba = vec![0_u8; total_bytes];
+        let slots = resolve_contact_sheet_cameras(state);
+        let tile_row_bytes = (tile_width as usize) * 4;
+        let sheet_row_bytes = (total_w as usize) * 4;
+
+        for (slot_idx, slot) in slots.iter().enumerate() {
+            let mut tile_state = state.clone();
+            tile_state.camera.yaw_deg = slot.yaw_deg;
+            tile_state.camera.pitch_deg = slot.pitch_deg;
+            tile_state.camera.distance = slot.distance;
+            tile_state.camera.target = slot.target;
+            tile_state.camera.projection = slot.projection;
+            tile_state.camera.focal_length_mm = slot.focal_length_mm;
+
+            let frame = self.render_snapshot_to_rgba8(
+                &tile_state,
+                skin_override,
+                tile_width,
+                tile_height,
+                transparent_bg,
+            )?;
+            let x_off = slot_idx * tile_row_bytes;
+            for y in 0..(tile_height as usize) {
+                let src_start = y * tile_row_bytes;
+                let dst_start = y * sheet_row_bytes + x_off;
+                sheet_rgba[dst_start..dst_start + tile_row_bytes]
+                    .copy_from_slice(&frame.rgba8[src_start..src_start + tile_row_bytes]);
+            }
+        }
+
+        Ok(RenderedFrame {
+            width: total_w,
+            height: tile_height,
+            tier_level: self.tier.tier as u32,
+            rgba8: sheet_rgba,
+        })
+    }
+
+    /// Renders a 3-Slot Contact Sheet and encodes it as a PNG with embedded `heliodon_state_v2` `iTXt`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn render_contact_sheet_3slot_png(
+        &mut self,
+        state: &HeliodonState,
+        skin_override: Option<&SkinningUniforms>,
+        tile_width: u32,
+        tile_height: u32,
+        transparent_bg: bool,
+    ) -> Result<Vec<u8>, RenderError> {
+        let frame = self.render_contact_sheet_3slot_rgba8(
+            state,
+            skin_override,
+            tile_width,
+            tile_height,
+            transparent_bg,
+        )?;
+        encode_rgba8_png_with_state(frame.width, frame.height, &frame.rgba8, state)
     }
 }
 

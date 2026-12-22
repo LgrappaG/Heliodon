@@ -5,7 +5,7 @@
 //! In `crates/formcore`, enable feature `bytemuck` (`#[cfg_attr(feature = "bytemuck", derive(bytemuck::Pod, bytemuck::Zeroable))]`).
 //! Standalone contract test: `rustc --test contracts/gpu_uniforms.rs`.
 
-use core::mem::{align_of, offset_of, size_of};
+use std::mem::{align_of, offset_of, size_of};
 
 pub const MAX_LIGHTS: usize = 4;
 pub const MAX_JOINTS: usize = 64;
@@ -27,6 +27,18 @@ pub const MATERIAL_PRESET_SKIN_SSS: u32 = 1;
 pub const MATERIAL_PRESET_METALLIC: u32 = 2;
 pub const MATERIAL_PRESET_FRESNEL: u32 = 3;
 pub const MATERIAL_PRESET_CUSTOM: u32 = 4;
+pub const MATERIAL_PRESET_TOON: u32 = 5;
+pub const MATERIAL_PRESET_HAIR: u32 = 6;
+pub const MATERIAL_PRESET_CLOTH: u32 = 7;
+pub const MATERIAL_PRESET_CERAMIC: u32 = 8;
+pub const MATERIAL_PRESET_MATCAP: u32 = 9;
+
+pub const GOBO_MODE_OFF: u32 = 0;
+pub const GOBO_MODE_WINDOW: u32 = 1;
+pub const GOBO_MODE_BLINDS: u32 = 2;
+pub const GOBO_MODE_FOLIAGE: u32 = 3;
+pub const GOBO_MODE_ARCH: u32 = 4;
+pub const GOBO_MODE_CUSTOM: u32 = 5;
 
 pub const MATERIAL_FLAG_PLANAR_SHADING: u32 = 1 << 0;
 pub const MATERIAL_FLAG_GROUND_PLANE: u32 = 1 << 1;
@@ -47,6 +59,7 @@ pub const POST_OVERLAY_CALIBRATED_GRAY_FRAME: u32 = 1 << 1;
 pub const POST_OVERLAY_CALIBRATED_GRAY_BG: u32 = 1 << 2;
 pub const POST_OVERLAY_FLIP_H: u32 = 1 << 3;
 pub const POST_OVERLAY_GIZMOS_ACTIVE: u32 = 1 << 4;
+pub const POST_OVERLAY_FORM_VS_CAST_SHADOW: u32 = 1 << 5;
 
 pub const GIZMO_STATE_SELECTED: u32 = 1 << 0;
 pub const GIZMO_STATE_HOVERED: u32 = 1 << 1;
@@ -148,7 +161,7 @@ pub struct LightGpu {
     pub flags_and_meta: [u32; 4],
 }
 
-/// Mirror of WGSL `LightRigUniforms` (448 bytes).
+/// Mirror of WGSL `LightRigUniforms` (528 bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "bytemuck", derive(bytemuck::Pod, bytemuck::Zeroable))]
@@ -163,9 +176,11 @@ pub struct LightRigUniforms {
     pub hemi_sky_intensity: [f32; 4],
     pub hemi_ground_enabled: [f32; 4],
     pub blocker_params: [f32; 4],
+    pub gobo_proj: [[f32; 4]; 4],
+    pub gobo_params: [f32; 4],
 }
 
-/// Mirror of WGSL `MaterialUniforms` (64 bytes).
+/// Mirror of WGSL `MaterialUniforms` (96 bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "bytemuck", derive(bytemuck::Pod, bytemuck::Zeroable))]
@@ -174,6 +189,8 @@ pub struct MaterialUniforms {
     pub surface_params: [f32; 4],
     pub sss_scatter_color: [f32; 4],
     pub material_flags: [u32; 4],
+    pub params0: [f32; 4],
+    pub params1: [f32; 4],
 }
 
 /// Mirror of WGSL `PostProcessUniforms` (80 bytes).
@@ -278,7 +295,7 @@ const _: () = {
     assert!(offset_of!(LightGpu, area_tangent_height) == 32);
     assert!(offset_of!(LightGpu, flags_and_meta) == 48);
 
-    assert!(size_of::<LightRigUniforms>() == 448);
+    assert!(size_of::<LightRigUniforms>() == 528);
     assert!(size_of::<LightRigUniforms>() % 16 == 0);
     assert!(size_of::<LightRigUniforms>() <= WEBGPU_MIN_UNIFORM_SIZE_LIMIT);
     assert!(offset_of!(LightRigUniforms, key_light_view_proj) == 0);
@@ -291,14 +308,18 @@ const _: () = {
     assert!(offset_of!(LightRigUniforms, hemi_sky_intensity) == 400);
     assert!(offset_of!(LightRigUniforms, hemi_ground_enabled) == 416);
     assert!(offset_of!(LightRigUniforms, blocker_params) == 432);
+    assert!(offset_of!(LightRigUniforms, gobo_proj) == 448);
+    assert!(offset_of!(LightRigUniforms, gobo_params) == 512);
 
-    assert!(size_of::<MaterialUniforms>() == 64);
+    assert!(size_of::<MaterialUniforms>() == 96);
     assert!(size_of::<MaterialUniforms>() % 16 == 0);
     assert!(size_of::<MaterialUniforms>() <= WEBGPU_MIN_UNIFORM_SIZE_LIMIT);
     assert!(offset_of!(MaterialUniforms, base_color_roughness) == 0);
     assert!(offset_of!(MaterialUniforms, surface_params) == 16);
     assert!(offset_of!(MaterialUniforms, sss_scatter_color) == 32);
     assert!(offset_of!(MaterialUniforms, material_flags) == 48);
+    assert!(offset_of!(MaterialUniforms, params0) == 64);
+    assert!(offset_of!(MaterialUniforms, params1) == 80);
 
     assert!(size_of::<PostProcessUniforms>() == 80);
     assert!(size_of::<PostProcessUniforms>() % 16 == 0);
@@ -342,8 +363,8 @@ mod tests {
     fn test_uniform_abi_alignment() {
         assert_eq!(size_of::<CameraUniforms>(), 256);
         assert_eq!(size_of::<LightGpu>(), 64);
-        assert_eq!(size_of::<LightRigUniforms>(), 448);
-        assert_eq!(size_of::<MaterialUniforms>(), 64);
+        assert_eq!(size_of::<LightRigUniforms>(), 528);
+        assert_eq!(size_of::<MaterialUniforms>(), 96);
         assert_eq!(size_of::<PostProcessUniforms>(), 80);
         assert_eq!(size_of::<DualQuat>(), 32);
         assert_eq!(size_of::<SkinningUniforms>(), 2064);
@@ -354,6 +375,10 @@ mod tests {
         assert_eq!(offset_of!(LightRigUniforms, hdri_params), 320);
         assert_eq!(offset_of!(LightRigUniforms, hemi_sky_intensity), 400);
         assert_eq!(offset_of!(LightRigUniforms, blocker_params), 432);
+        assert_eq!(offset_of!(LightRigUniforms, gobo_proj), 448);
+        assert_eq!(offset_of!(LightRigUniforms, gobo_params), 512);
+        assert_eq!(offset_of!(MaterialUniforms, params0), 64);
+        assert_eq!(offset_of!(MaterialUniforms, params1), 80);
         assert_eq!(offset_of!(PostProcessUniforms, resolution_info), 64);
         assert_eq!(offset_of!(DualQuat, real), 0);
         assert_eq!(offset_of!(DualQuat, dual), 16);

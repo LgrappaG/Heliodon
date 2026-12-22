@@ -70,10 +70,17 @@ typedef enum FcParamId {
     FC_PARAM_BLOCKER_ELEVATION_DEG  = 19,
     FC_PARAM_BLOCKER_SIZE           = 20,
     FC_PARAM_LIGHT_SOFTNESS         = 21,
+    FC_PARAM_GOBO_SCALE             = 22,
+    FC_PARAM_GOBO_ROTATION_DEG      = 23,
+    FC_PARAM_GOBO_SOFTNESS          = 24,
+    FC_PARAM_TOON_HARDNESS          = 25,
+    FC_PARAM_HAIR_ANISOTROPY        = 26,
+    FC_PARAM_CLOTH_SHEEN            = 27,
+    FC_PARAM_CERAMIC_CLEARCOAT      = 28,
 
     /* Uint32 / enum / bool parameters (fc_set_param_u32) */
     FC_PARAM_VALUE_MODE             = 100, /* 0=Off, 1=Rec709, 2=OKLab, 3=Notan2T, 4=Notan3T, 5=Notan5T, 6=Silhouette */
-    FC_PARAM_MATERIAL_PRESET        = 101, /* 0=MatteClay, 1=SkinSSS, 2=Metallic, 3=Fresnel, 4=Custom */
+    FC_PARAM_MATERIAL_PRESET        = 101, /* 0=MatteClay, 1=SkinSSS, 2=Metallic, 3=Fresnel, 4=Custom, 5=Toon, 6=Hair, 7=Cloth, 8=Ceramic, 9=MatCap */
     FC_PARAM_HDRI_INDEX             = 102, /* 0..3 procedural HDRIs, 4=custom */
     FC_PARAM_PROJECTION_MODE        = 103, /* 0=Perspective, 1=Orthographic */
     FC_PARAM_TONEMAP_MODE           = 104, /* 0=Neutral, 1=AgX */
@@ -88,7 +95,12 @@ typedef enum FcParamId {
     FC_PARAM_SHADOW_BLOCKER         = 113, /* 0|1 */
     FC_PARAM_GIZMOS_VISIBLE         = 114, /* 0|1 */
     FC_PARAM_GIZMOS_AUTO_HIDE       = 115, /* 0|1 */
-    FC_PARAM_HEMI_ENABLED           = 116  /* 0|1 */
+    FC_PARAM_HEMI_ENABLED           = 116, /* 0|1 */
+    FC_PARAM_GOBO_MODE              = 117, /* 0=Off, 1=Window, 2=Blinds, 3=Foliage, 4=Arch, 5=Custom */
+    FC_PARAM_WARM_KEY_COOL_BOUNCE   = 118, /* 0|1 */
+    FC_PARAM_FORM_VS_CAST_SHADOW    = 119, /* 0|1 */
+    FC_PARAM_TOON_STEPS             = 120, /* 2..6 */
+    FC_PARAM_MATCAP_PRESET          = 121  /* 0..3 built-in, 4=custom PNG */
 } FcParamId;
 
 typedef enum FcRigRegion {
@@ -367,6 +379,57 @@ FC_API FcStatus fc_gizmo_toggle_solo(FcContext* ctx, uint32_t light_idx);
 FC_API FcStatus fc_gizmo_toggle_mute(FcContext* ctx, uint32_t light_idx);
 FC_API FcStatus fc_gizmo_set_kind(FcContext* ctx, uint32_t light_idx, uint32_t kind);
 FC_API FcStatus fc_set_viewport_transparent(FcContext* ctx, bool transparent);
+
+/* --- Wave 1A: Gobo / MatCap PNG Textures, iTXt State Cards & 3-Slot Contact Sheet --- */
+FC_API FcStatus fc_load_gobo_png(
+    FcContext* ctx,
+    const uint8_t* png_bytes,
+    size_t png_len,
+    const char* asset_id_utf8
+);
+FC_API FcStatus fc_clear_gobo_png(FcContext* ctx);
+FC_API FcStatus fc_load_matcap_png(
+    FcContext* ctx,
+    const uint8_t* png_bytes,
+    size_t png_len,
+    const char* asset_id_utf8
+);
+FC_API FcStatus fc_clear_matcap_png(FcContext* ctx);
+FC_API FcStatus fc_render_contact_sheet_png(
+    FcContext* ctx,
+    uint32_t tile_width_px,
+    uint32_t tile_height_px,
+    bool transparent_bg,
+    uint8_t** out_png_bytes,
+    size_t* out_len
+);
+FC_API FcStatus fc_render_contact_sheet_rgba(
+    FcContext* ctx,
+    uint32_t tile_width_px,
+    uint32_t tile_height_px,
+    bool transparent_bg,
+    uint8_t** out_rgba_bytes,
+    size_t* out_len,
+    uint32_t* out_total_width_px,
+    uint32_t* out_total_height_px
+);
+FC_API FcStatus fc_parse_png_state_json(
+    const FcContext* ctx,
+    const uint8_t* png_bytes,
+    size_t png_len,
+    char* out_buf,
+    size_t buf_len,
+    size_t* out_written,
+    bool* out_found
+);
+FC_API FcStatus fc_export_png_with_state(
+    FcContext* ctx,
+    uint32_t width_px,
+    uint32_t height_px,
+    bool transparent_bg,
+    uint8_t** out_png_bytes,
+    size_t* out_len
+);
 
 #ifdef __cplusplus
 }

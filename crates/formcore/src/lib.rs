@@ -7,12 +7,14 @@ pub mod hand_rig;
 pub mod hdri;
 pub mod mesh;
 pub mod pipeline;
+pub mod png_card;
 pub mod procedural;
 pub mod sampler;
 pub mod sss_lut;
 pub mod state;
 #[cfg(feature = "native-fs")]
 pub mod storage;
+pub mod textures;
 pub mod uniforms;
 
 pub use capability::{
@@ -33,6 +35,15 @@ pub use pipeline::{
     unpack_padded_rgba8_into, FormCoreEngine, HeadlessConfig, PickedPixelResult, RenderError,
     RenderedFrame,
 };
+pub use png_card::{
+    encode_rgba8_png_with_state, inject_png_itxt_state, parse_png_heliodon_state,
+    parse_png_heliodon_state_with_fallback, resolve_contact_sheet_cameras,
+    HELIODON_PNG_ITXT_KEYWORD, MAX_PNG_ITXT_PAYLOAD_BYTES,
+};
 pub use procedural::generate_procedural;
 pub use sampler::{sample_canvas_rgba8, CanvasSampleResult, SampleError};
-pub use state::{HeliodonState, LightColorMode, StateController, StateError};
+pub use state::{GoboMode, HeliodonState, LightColorMode, MaterialPreset, StateController, StateError};
+pub use textures::{
+    build_gobo_mip_chain_from_png, build_matcap_mip_chain_from_png, build_rgba8_mip_chain,
+    cached_builtin_gobo, cached_builtin_matcap, CpuMipLevel, CpuTextureMipChain,
+};

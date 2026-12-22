@@ -106,6 +106,43 @@ def test_headless_347x513_and_wave2_ergonomics() -> None:
             hover = bridge.gizmo_get_hover_info(347.0, 513.0)
             assert hover.visible
 
+            # Wave 1A: Warm Key <-> Cool Bounce, Gobo, MatCap/Toon, iTXt PNG card & 3-Slot Contact Sheet
+            bridge.set_param_u32(FcParamId.WARM_KEY_COOL_BOUNCE, 1)
+            bridge.set_param_f32(FcParamId.KEY_KELVIN, 3200.0)
+            bridge.set_param_u32(FcParamId.GOBO_MODE, 1)
+            bridge.set_param_f32(FcParamId.GOBO_SCALE, 1.25)
+            bridge.set_param_f32(FcParamId.GOBO_ROTATION_DEG, 15.0)
+            bridge.set_param_f32(FcParamId.GOBO_SOFTNESS, 0.35)
+            bridge.set_param_u32(FcParamId.MATERIAL_PRESET, 5)
+            bridge.set_param_u32(FcParamId.TOON_STEPS, 3)
+            bridge.set_param_f32(FcParamId.TOON_HARDNESS, 0.9)
+            bridge.set_param_u32(FcParamId.FORM_VS_CAST_SHADOW, 1)
+
+            card_png = bridge.export_png_with_state(128, 128, transparent_bg=True)
+            assert card_png[:8] == b"\x89PNG\r\n\x1a\n"
+            parsed_state = bridge.parse_png_state(card_png)
+            assert parsed_state is not None
+            assert parsed_state["lighting"]["gobo_mode"] == "window"
+            assert parsed_state["material"]["preset"] == "toon"
+            assert parsed_state["value_study"]["form_vs_cast_shadow_mode"] is True
+
+            # Plain PNG without iTXt must return None cleanly
+            assert bridge.parse_png_state(png_bytes) is None
+
+            # Custom Gobo & MatCap PNG upload/clear roundtrip
+            bridge.load_gobo_png(png_bytes, "smoke_gobo")
+            bridge.clear_gobo_png()
+            bridge.load_matcap_png(png_bytes, "smoke_matcap")
+            bridge.clear_matcap_png()
+
+            # 3-Slot Contact Sheet (3x width)
+            sheet_png = bridge.render_contact_sheet_png(96, 96, transparent_bg=True)
+            assert sheet_png[:8] == b"\x89PNG\r\n\x1a\n"
+            assert bridge.parse_png_state(sheet_png) is not None
+            sw, sh, srgba = bridge.render_contact_sheet_rgba(96, 96, transparent_bg=True)
+            assert (sw, sh) == (288, 96)
+            assert len(srgba) == 288 * 96 * 4
+
 
 if __name__ == "__main__":
     test_header_symbol_parity()

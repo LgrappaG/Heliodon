@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 description = "Native asset importers (.glb/.gltf, .obj, .fbx via ufbx, .hdr), auto-normalizer, MikkTSpace, and 64-joint rig mapper."
 
+[features]
+default = ["fbx"]
+fbx = ["dep:ufbx"]
+
 [dependencies]
 formcore = { path = "../formcore" }
 bytemuck.workspace = true
@@ -13,6 +17,6 @@ serde.workspace = true
 serde_json.workspace = true
 gltf.workspace = true
 tobj.workspace = true
-ufbx.workspace = true
+ufbx = { workspace = true, optional = true }
 mikktspace.workspace = true
 meshoptimizer-rs.workspace = true

@@ -65,6 +65,13 @@ class FcParamId:
     BLOCKER_ELEVATION_DEG = 19
     BLOCKER_SIZE = 20
     LIGHT_SOFTNESS = 21
+    GOBO_SCALE = 22
+    GOBO_ROTATION_DEG = 23
+    GOBO_SOFTNESS = 24
+    TOON_HARDNESS = 25
+    HAIR_ANISOTROPY = 26
+    CLOTH_SHEEN = 27
+    CERAMIC_CLEARCOAT = 28
 
     VALUE_MODE = 100
     MATERIAL_PRESET = 101
@@ -83,6 +90,11 @@ class FcParamId:
     GIZMOS_VISIBLE = 114
     GIZMOS_AUTO_HIDE = 115
     HEMI_ENABLED = 116
+    GOBO_MODE = 117
+    WARM_KEY_COOL_BOUNCE = 118
+    FORM_VS_CAST_SHADOW = 119
+    TOON_STEPS = 120
+    MATCAP_PRESET = 121
 
 
 class FcRigRegion:
@@ -254,6 +266,14 @@ ALL_CONTRACT_SYMBOLS = (
     "fc_gizmo_toggle_mute",
     "fc_gizmo_set_kind",
     "fc_set_viewport_transparent",
+    "fc_load_gobo_png",
+    "fc_clear_gobo_png",
+    "fc_load_matcap_png",
+    "fc_clear_matcap_png",
+    "fc_render_contact_sheet_png",
+    "fc_render_contact_sheet_rgba",
+    "fc_parse_png_state_json",
+    "fc_export_png_with_state",
 )
 
 
@@ -518,6 +538,61 @@ def _bind_library(lib: ctypes.CDLL) -> None:
 
     lib.fc_set_viewport_transparent.argtypes = [c_void_p, c_bool]
     lib.fc_set_viewport_transparent.restype = c_int
+
+    lib.fc_load_gobo_png.argtypes = [c_void_p, POINTER(c_uint8), c_size_t, c_char_p]
+    lib.fc_load_gobo_png.restype = c_int
+
+    lib.fc_clear_gobo_png.argtypes = [c_void_p]
+    lib.fc_clear_gobo_png.restype = c_int
+
+    lib.fc_load_matcap_png.argtypes = [c_void_p, POINTER(c_uint8), c_size_t, c_char_p]
+    lib.fc_load_matcap_png.restype = c_int
+
+    lib.fc_clear_matcap_png.argtypes = [c_void_p]
+    lib.fc_clear_matcap_png.restype = c_int
+
+    lib.fc_render_contact_sheet_png.argtypes = [
+        c_void_p,
+        c_uint32,
+        c_uint32,
+        c_bool,
+        POINTER(POINTER(c_uint8)),
+        POINTER(c_size_t),
+    ]
+    lib.fc_render_contact_sheet_png.restype = c_int
+
+    lib.fc_render_contact_sheet_rgba.argtypes = [
+        c_void_p,
+        c_uint32,
+        c_uint32,
+        c_bool,
+        POINTER(POINTER(c_uint8)),
+        POINTER(c_size_t),
+        POINTER(c_uint32),
+        POINTER(c_uint32),
+    ]
+    lib.fc_render_contact_sheet_rgba.restype = c_int
+
+    lib.fc_parse_png_state_json.argtypes = [
+        c_void_p,
+        POINTER(c_uint8),
+        c_size_t,
+        POINTER(c_char),
+        c_size_t,
+        POINTER(c_size_t),
+        POINTER(c_bool),
+    ]
+    lib.fc_parse_png_state_json.restype = c_int
+
+    lib.fc_export_png_with_state.argtypes = [
+        c_void_p,
+        c_uint32,
+        c_uint32,
+        c_bool,
+        POINTER(POINTER(c_uint8)),
+        POINTER(c_size_t),
+    ]
+    lib.fc_export_png_with_state.restype = c_int
 
 
 _DLL_DIR_HANDLES: list[object] = []
@@ -1074,3 +1149,118 @@ class FormCoreBridge:
 
     def session_sync_write(self) -> None:
         self._check(self._lib.fc_session_sync_write(self._ctx))
+
+    def load_gobo_png(self, png_bytes: bytes, asset_id: str | None = None) -> None:
+        if not png_bytes:
+            raise ValueError("png_bytes cannot be empty")
+        arr = (c_uint8 * len(png_bytes)).from_buffer_copy(png_bytes)
+        aid = asset_id.encode("utf-8") if asset_id else None
+        self._check(self._lib.fc_load_gobo_png(self._ctx, arr, len(png_bytes), aid))
+
+    def clear_gobo_png(self) -> None:
+        self._check(self._lib.fc_clear_gobo_png(self._ctx))
+
+    def load_matcap_png(self, png_bytes: bytes, asset_id: str | None = None) -> None:
+        if not png_bytes:
+            raise ValueError("png_bytes cannot be empty")
+        arr = (c_uint8 * len(png_bytes)).from_buffer_copy(png_bytes)
+        aid = asset_id.encode("utf-8") if asset_id else None
+        self._check(self._lib.fc_load_matcap_png(self._ctx, arr, len(png_bytes), aid))
+
+    def clear_matcap_png(self) -> None:
+        self._check(self._lib.fc_clear_matcap_png(self._ctx))
+
+    def render_contact_sheet_png(
+        self, tile_width_px: int, tile_height_px: int, transparent_bg: bool = True
+    ) -> bytes:
+        png_ptr = POINTER(c_uint8)()
+        png_len = c_size_t(0)
+        self._check(
+            self._lib.fc_render_contact_sheet_png(
+                self._ctx,
+                int(tile_width_px),
+                int(tile_height_px),
+                bool(transparent_bg),
+                ctypes.byref(png_ptr),
+                ctypes.byref(png_len),
+            )
+        )
+        try:
+            return ctypes.string_at(png_ptr, int(png_len.value))
+        finally:
+            self._lib.fc_free_bytes(png_ptr, png_len.value)
+
+    def render_contact_sheet_rgba(
+        self, tile_width_px: int, tile_height_px: int, transparent_bg: bool = True
+    ) -> tuple[int, int, bytes]:
+        rgba_ptr = POINTER(c_uint8)()
+        rgba_len = c_size_t(0)
+        total_w = c_uint32(0)
+        total_h = c_uint32(0)
+        self._check(
+            self._lib.fc_render_contact_sheet_rgba(
+                self._ctx,
+                int(tile_width_px),
+                int(tile_height_px),
+                bool(transparent_bg),
+                ctypes.byref(rgba_ptr),
+                ctypes.byref(rgba_len),
+                ctypes.byref(total_w),
+                ctypes.byref(total_h),
+            )
+        )
+        try:
+            return (
+                int(total_w.value),
+                int(total_h.value),
+                ctypes.string_at(rgba_ptr, int(rgba_len.value)),
+            )
+        finally:
+            self._lib.fc_free_bytes(rgba_ptr, rgba_len.value)
+
+    def export_png_with_state(
+        self, width_px: int, height_px: int, transparent_bg: bool = True
+    ) -> bytes:
+        png_ptr = POINTER(c_uint8)()
+        png_len = c_size_t(0)
+        self._check(
+            self._lib.fc_export_png_with_state(
+                self._ctx,
+                int(width_px),
+                int(height_px),
+                bool(transparent_bg),
+                ctypes.byref(png_ptr),
+                ctypes.byref(png_len),
+            )
+        )
+        try:
+            return ctypes.string_at(png_ptr, int(png_len.value))
+        finally:
+            self._lib.fc_free_bytes(png_ptr, png_len.value)
+
+    def parse_png_state(self, png_bytes: bytes) -> dict[str, Any] | None:
+        if not png_bytes:
+            return None
+        arr = (c_uint8 * len(png_bytes)).from_buffer_copy(png_bytes)
+        cap = 32_768
+        for _ in range(3):
+            buf = create_string_buffer(cap)
+            written = c_size_t(0)
+            found = c_bool(False)
+            status = self._lib.fc_parse_png_state_json(
+                self._ctx,
+                arr,
+                len(png_bytes),
+                buf,
+                cap,
+                ctypes.byref(written),
+                ctypes.byref(found),
+            )
+            if status == FcStatus.ERR_BUFFER_TOO_SMALL:
+                cap = max(cap * 2, int(written.value) + 16)
+                continue
+            self._check(status)
+            if not found.value:
+                return None
+            return json.loads(buf.value.decode("utf-8"))
+        raise FormCoreError(FcStatus.ERR_BUFFER_TOO_SMALL, "parsed PNG state JSON exceeded buffer")
