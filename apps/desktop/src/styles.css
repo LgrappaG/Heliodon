@@ -109,12 +109,12 @@ button:active:not(:disabled):not(.pro-scrub-val):not(.no-press-scale) {
 .viewport-topbar {
   position: absolute;
   top: 10px;
-  left: 12px;
-  right: 12px;
+  left: 10px;
+  right: 10px;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 6px;
   pointer-events: none;
   z-index: 10;
 }
@@ -126,14 +126,34 @@ button:active:not(:disabled):not(.pro-scrub-val):not(.no-press-scale) {
   pointer-events: auto;
 }
 
+.topbar-group-left {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+.topbar-group-right {
+  flex-shrink: 0;
+  gap: 4px;
+}
+
 .brand-lockup {
   display: inline-flex;
   align-items: center;
+  flex-shrink: 0;
   gap: 7px;
   padding: 4px 8px 4px 5px;
   border-radius: var(--radius-control);
   background: color-mix(in srgb, var(--bg-surface) 84%, transparent);
   border: 1px solid var(--border-hairline);
+}
+
+@media (max-width: 1360px) {
+  .brand-lockup {
+    padding: 4px;
+  }
+  .brand-wordmark {
+    display: none;
+  }
 }
 
 .brand-wordmark {
@@ -145,10 +165,13 @@ button:active:not(:disabled):not(.pro-scrub-val):not(.no-press-scale) {
 
 .model-switcher {
   position: relative;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .model-switcher-btn {
   height: 30px;
+  max-width: 100%;
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -170,7 +193,8 @@ button:active:not(:disabled):not(.pro-scrub-val):not(.no-press-scale) {
 
 .model-switcher-name {
   font-weight: 500;
-  max-width: 190px;
+  max-width: 240px;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -178,10 +202,13 @@ button:active:not(:disabled):not(.pro-scrub-val):not(.no-press-scale) {
 
 .model-switcher-sep {
   color: var(--text-muted);
+  flex-shrink: 0;
 }
 
 .model-switcher-mat {
   color: var(--text-secondary);
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .model-popover {
@@ -217,7 +244,7 @@ button:active:not(:disabled):not(.pro-scrub-val):not(.no-press-scale) {
 
 .topbar-text-btn {
   height: 28px;
-  padding: 0 8px;
+  padding: 0 7px;
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -2762,5 +2789,225 @@ button:active:not(:disabled):not(.pro-scrub-val):not(.no-press-scale) {
   to {
     opacity: 1;
     scale: 1;
+  }
+}
+
+/* =========================================================================
+   Wave 1B: Guides / Reference Popover, Diptych Divider & Transient Pin H / S
+   ========================================================================= */
+.guides-picker {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.guides-popover {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  width: 282px;
+  max-height: calc(100vh - 108px);
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 10px;
+  border-radius: var(--radius-panel);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  box-shadow:
+    inset 0 1px 0 var(--surface-top-rim),
+    0 14px 32px rgba(10, 12, 16, 0.38);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  z-index: 44;
+  transform-origin: top right;
+  animation: springPopIn var(--dur-popover) var(--ease-out);
+}
+
+.guides-section {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.guides-toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.guides-hint-muted {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.guides-slider-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.guides-persp-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.guides-persp-row .seg-group {
+  flex-shrink: 0;
+}
+
+.guides-persp-row .seg-btn {
+  padding: 0 7px;
+  font-size: 11px;
+}
+
+.guides-ref-filename {
+  font-size: 11px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: clip;
+}
+
+.ref-mode-seg {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  width: 100%;
+}
+
+.ref-mode-seg .seg-btn {
+  padding: 0 4px;
+  font-size: 11px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-align: center;
+  justify-content: center;
+}
+
+.ref-mode-seg .seg-btn:disabled {
+  opacity: 0.36;
+  cursor: default;
+}
+
+.guides-ref-actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: nowrap;
+}
+
+.guides-ref-actions .option-btn {
+  flex: 1 1 auto;
+  min-width: 0;
+  justify-content: center;
+  padding: 0 6px;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.guides-match-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 7px;
+  border-top: 1px solid var(--hairline-alpha);
+}
+
+.guides-match-btn {
+  width: 100%;
+  height: 26px;
+  justify-content: center;
+}
+
+.guides-inline-note {
+  font-size: 10.5px;
+  line-height: 1.3;
+  color: var(--text-muted);
+}
+
+.diptych-divider-hit {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 12px;
+  margin-left: -6px;
+  z-index: 9;
+  cursor: col-resize;
+  touch-action: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.diptych-divider-line {
+  width: 1px;
+  height: 100%;
+  background: var(--hairline-strong-alpha);
+  transition: background-color var(--dur-fast) ease;
+}
+
+.diptych-divider-hit:hover .diptych-divider-line,
+.diptych-divider-hit:focus-visible .diptych-divider-line {
+  background: var(--accent-primary);
+}
+
+.diptych-divider-grip {
+  position: absolute;
+  width: 6px;
+  height: 24px;
+  border-radius: var(--radius-control);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  pointer-events: none;
+}
+
+.ref-pin-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 8;
+}
+
+.ref-pin-badge {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  width: 18px;
+  height: 18px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--radius-control);
+  font-size: 10.5px;
+  font-weight: 700;
+  border: 1px solid var(--border-strong);
+  color: var(--text-primary);
+  background: var(--bg-surface);
+}
+
+.ref-pin-badge.is-highlight {
+  border-color: var(--accent-primary);
+  background: var(--accent-soft);
+}
+
+.ref-pin-badge.is-shadow {
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .guides-popover,
+  .angle-popover,
+  .model-popover,
+  .export-menu-popover,
+  .color-popover,
+  .studio-tooltip,
+  .viewport-toast {
+    animation: none;
   }
 }

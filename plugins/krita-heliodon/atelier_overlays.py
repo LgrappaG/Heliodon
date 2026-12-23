@@ -6,6 +6,7 @@ from typing import Any, Callable
 
 from .atelier_icons import render_brand_pixmap, render_icon
 from .atelier_widgets import (
+    AtelierSegmented,
     OverlayPopover,
     ScrubSlider,
     SemanticTag,
@@ -13,6 +14,7 @@ from .atelier_widgets import (
     make_hairline,
     make_section_title,
 )
+from .ffi_bridge import FcParamId
 from .qt_compat import (
     ALIGN_CENTER,
     ALIGN_VCENTER,
@@ -25,6 +27,7 @@ from .qt_compat import (
     WA_STYLED_BG,
     WA_TRANSPARENT_MOUSE,
     QBrush,
+    QCheckBox,
     QColor,
     QFrame,
     QGridLayout,
@@ -44,11 +47,13 @@ from .qt_compat import (
 )
 from .state_sync import (
     BUILTIN_HEAD_MODELS,
+    PERSPECTIVE_GRID_MODES,
     PRIMITIVE_MODELS,
     UserModelInfo,
     middle_truncate,
     short_asset_label,
     short_material_label,
+    supports_loomis_guides,
 )
 from .theme import get_palette
 
@@ -751,8 +756,9 @@ class ModelSwitcherPopover(OverlayPopover):
 
 
 class StudioMenuPopover(OverlayPopover):
-    """Android-style Studio Menu (⋯) popover with Flip H, Lock, N5, Frame, Theme, Mode, Reset."""
+    """Android-style Studio Menu (⋯) popover with Guides, Flip H, Lock, N5, Frame, Theme, Mode, Reset."""
 
+    open_guides = pyqtSignal()
     toggle_flip_h = pyqtSignal()
     toggle_cam_lock = pyqtSignal()
     toggle_invert_orbit_x = pyqtSignal()
@@ -844,12 +850,27 @@ class StudioMenuPopover(OverlayPopover):
 
         ui = self._state.get("ui", {})
         cam = self._state.get("camera", {})
+        guides = self._state.get("guides", {})
+        asset_id = str(self._state.get("asset", {}).get("asset_id", "proc_sphere"))
+        guides_active = (
+            bool(guides.get("loomis_guides_enabled", False)) and supports_loomis_guides(asset_id)
+        ) or str(guides.get("perspective_grid_mode", "off")) != "off"
         flip_h = bool(cam.get("flip_h", False))
         cam_lock = bool(cam.get("locked", False))
         gray_bg = bool(ui.get("calibrated_gray_backdrop", False)) or ui.get("theme") == "editorial_light"
         gray_frame = bool(ui.get("calibrated_gray_frame", False))
         is_light = ui.get("theme") == "editorial_light"
         is_adv = ui.get("mode") == "advanced"
+
+        self._add_menu_row(
+            "Guides (Loomis / Grid)",
+            "guides",
+            "ON" if guides_active else "OFF",
+            guides_active,
+            "key" if guides_active else "neutral",
+            self.open_guides.emit,
+            close_on_click=True,
+        )
 
         self._add_menu_row(
             "Flip Horizontal (M)",
@@ -936,3 +957,112 @@ class StudioMenuPopover(OverlayPopover):
             close_on_click=True,
         )
         layout.addStretch(1)
+
+
+class GuidesPopover(OverlayPopover):
+    """Lightweight Krita 320px Guides popover: 3D Loomis + Perspective Grid ONLY (no Ref Photo)."""
+
+    state_patch_requested = pyqtSignal(object, bool)
+    fast_param_f32_requested = pyqtSignal(int, float)
+    gesture_started = pyqtSignal()
+    gesture_finished = pyqtSignal()
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__("Guides", parent)
+        self._theme = "dark_studio"
+        self._syncing = False
+
+        layout = self.content_layout()
+
+        layout.addWidget(make_section_title("3D Loomis Cranial Ball"))
+        self._loomis_chk = QCheckBox("3D Loomis Guides")
+        self._loomis_chk.toggled.connect(self._on_loomis_toggled)
+        layout.addWidget(self._loomis_chk)
+
+        self._loomis_hint = QLabel("Heads, Sphere & custom models")
+        self._loomis_hint.setObjectName("MutedHint")
+        self._loomis_hint.setWordWrap(True)
+        self._loomis_hint.setVisible(False)
+        layout.addWidget(self._loomis_hint)
+
+        self._loomis_sliders_box = QWidget()
+        l_lay = QVBoxLayout(self._loomis_sliders_box)
+        l_lay.setContentsMargins(0, 0, 0, 0)
+        l_lay.setSpacing(6)
+        self._loomis_off_y = ScrubSlider("Offset Y", -0.5, 0.5, 0.01, 0.0, decimals=2)
+        self._loomis_scale = ScrubSlider("Scale", 0.5, 1.6, 0.02, 1.0, decimals=2)
+        for sl, pid in (
+            (self._loomis_off_y, FcParamId.LOOMIS_OFFSET_Y),
+            (self._loomis_scale, FcParamId.LOOMIS_SCALE),
+        ):
+            sl.setMinimumWidth(0)
+            sl.gesture_started.connect(self.gesture_started.emit)
+            sl.gesture_finished.connect(self.gesture_finished.emit)
+            sl.value_changed.connect(
+                lambda v, p=pid: None if self._syncing else self.fast_param_f32_requested.emit(p, float(v))
+            )
+            l_lay.addWidget(sl)
+        self._loomis_sliders_box.setVisible(False)
+        layout.addWidget(self._loomis_sliders_box)
+
+        layout.addWidget(make_hairline())
+        layout.addWidget(make_section_title("Perspective Grid"))
+        self._persp_seg = AtelierSegmented(PERSPECTIVE_GRID_MODES, "off", compact=True)
+        self._persp_seg.selection_changed.connect(self._on_persp_changed)
+        layout.addWidget(self._persp_seg)
+
+        self._grid_opacity = ScrubSlider("Opacity", 0.0, 100.0, 1.0, 28.0, unit="%", decimals=0)
+        self._grid_opacity.setMinimumWidth(0)
+        self._grid_opacity.gesture_started.connect(self.gesture_started.emit)
+        self._grid_opacity.gesture_finished.connect(self.gesture_finished.emit)
+        self._grid_opacity.value_changed.connect(
+            lambda v: None
+            if self._syncing
+            else self.fast_param_f32_requested.emit(FcParamId.GRID_OPACITY, float(v) / 100.0)
+        )
+        self._grid_opacity.setVisible(False)
+        layout.addWidget(self._grid_opacity)
+        layout.addStretch(1)
+
+    def _on_loomis_toggled(self, checked: bool) -> None:
+        if self._syncing:
+            return
+        self.state_patch_requested.emit(
+            lambda s: {**s, "guides": {**s.get("guides", {}), "loomis_guides_enabled": bool(checked)}},
+            True,
+        )
+
+    def _on_persp_changed(self, mode: str) -> None:
+        if self._syncing:
+            return
+        self.state_patch_requested.emit(
+            lambda s: {**s, "guides": {**s.get("guides", {}), "perspective_grid_mode": mode}},
+            True,
+        )
+
+    def set_theme(self, theme_name: str) -> None:
+        self._theme = theme_name
+        super().set_theme(theme_name)
+        for sl in (self._loomis_off_y, self._loomis_scale, self._grid_opacity):
+            sl.set_theme(theme_name, False)
+
+    def sync_state(self, state: dict[str, Any]) -> None:
+        self._syncing = True
+        try:
+            guides = state.get("guides", {})
+            asset_id = str(state.get("asset", {}).get("asset_id", "proc_sphere"))
+            supported = supports_loomis_guides(asset_id)
+            loomis_on = bool(guides.get("loomis_guides_enabled", False))
+            self._loomis_chk.setEnabled(supported)
+            self._loomis_chk.setChecked(loomis_on and supported)
+            self._loomis_hint.setVisible(not supported)
+            self._loomis_sliders_box.setVisible(loomis_on and supported)
+            self._loomis_off_y.set_value(float(guides.get("loomis_offset_y", 0.0)))
+            self._loomis_scale.set_value(float(guides.get("loomis_scale", 1.0)))
+
+            pmode = str(guides.get("perspective_grid_mode", "off"))
+            self._persp_seg.set_selected(pmode)
+            self._grid_opacity.setVisible(pmode != "off")
+            self._grid_opacity.set_value(round(float(guides.get("grid_opacity", 0.28)) * 100.0))
+        finally:
+            self._syncing = False

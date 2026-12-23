@@ -232,6 +232,45 @@
         "shadow_hex": { "type": "string", "pattern": "^#[0-9A-Fa-f]{6}$" },
         "estimated_kelvin": { "type": "integer", "minimum": 1800, "maximum": 12000 }
       }
+    },
+    "guides": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "loomis_guides_enabled": { "type": "boolean", "default": false },
+        "loomis_offset_y": { "type": "number", "minimum": -0.5, "maximum": 0.5, "default": 0.0 },
+        "loomis_scale": { "type": "number", "minimum": 0.5, "maximum": 1.6, "default": 1.0 },
+        "perspective_grid_mode": {
+          "type": "string",
+          "enum": ["off", "horizon", "grid_1p", "grid_2p"],
+          "default": "off"
+        },
+        "grid_opacity": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.28 }
+      }
+    },
+    "reference": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "view_mode": {
+          "type": "string",
+          "enum": ["off", "underlay", "overlay", "diptych"],
+          "default": "off"
+        },
+        "opacity": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.5 },
+        "split_pos": { "type": "number", "minimum": 0.2, "maximum": 0.8, "default": 0.5 },
+        "filter_enabled": { "type": "boolean", "default": false },
+        "lock_pan_zoom": { "type": "boolean", "default": true },
+        "pan_xy": {
+          "type": "array",
+          "items": { "type": "number", "minimum": -2.0, "maximum": 2.0 },
+          "minItems": 2,
+          "maxItems": 2,
+          "default": [0.0, 0.0]
+        },
+        "zoom": { "type": "number", "minimum": 0.25, "maximum": 4.0, "default": 1.0 },
+        "light_is_rim": { "type": "boolean", "default": false }
+      }
     }
   },
   "$defs": {

@@ -77,6 +77,14 @@ typedef enum FcParamId {
     FC_PARAM_HAIR_ANISOTROPY        = 26,
     FC_PARAM_CLOTH_SHEEN            = 27,
     FC_PARAM_CERAMIC_CLEARCOAT      = 28,
+    FC_PARAM_LOOMIS_OFFSET_Y        = 29,
+    FC_PARAM_LOOMIS_SCALE           = 30,
+    FC_PARAM_GRID_OPACITY           = 31,
+    FC_PARAM_REF_OPACITY            = 32,
+    FC_PARAM_REF_SPLIT_POS          = 33,
+    FC_PARAM_REF_PAN_X              = 34,
+    FC_PARAM_REF_PAN_Y              = 35,
+    FC_PARAM_REF_ZOOM               = 36,
 
     /* Uint32 / enum / bool parameters (fc_set_param_u32) */
     FC_PARAM_VALUE_MODE             = 100, /* 0=Off, 1=Rec709, 2=OKLab, 3=Notan2T, 4=Notan3T, 5=Notan5T, 6=Silhouette */
@@ -100,7 +108,13 @@ typedef enum FcParamId {
     FC_PARAM_WARM_KEY_COOL_BOUNCE   = 118, /* 0|1 */
     FC_PARAM_FORM_VS_CAST_SHADOW    = 119, /* 0|1 */
     FC_PARAM_TOON_STEPS             = 120, /* 2..6 */
-    FC_PARAM_MATCAP_PRESET          = 121  /* 0..3 built-in, 4=custom PNG */
+    FC_PARAM_MATCAP_PRESET          = 121, /* 0..3 built-in, 4=custom PNG */
+    FC_PARAM_LOOMIS_GUIDES_ENABLED  = 122, /* 0|1 */
+    FC_PARAM_PERSPECTIVE_GRID_MODE  = 123, /* 0=Off, 1=Horizon, 2=Grid1p, 3=Grid2p */
+    FC_PARAM_REF_VIEW_MODE          = 124, /* 0=Off, 1=Underlay, 2=Overlay, 3=Diptych */
+    FC_PARAM_REF_FILTER_ENABLED     = 125, /* 0|1 */
+    FC_PARAM_REF_LOCK_PAN_ZOOM      = 126, /* 0|1 */
+    FC_PARAM_REF_LIGHT_IS_RIM       = 127  /* 0|1 */
 } FcParamId;
 
 typedef enum FcRigRegion {
@@ -429,6 +443,36 @@ FC_API FcStatus fc_export_png_with_state(
     bool transparent_bg,
     uint8_t** out_png_bytes,
     size_t* out_len
+);
+
+/* --- Wave 1B: GPU Reference Photo Texture, Zero-ML Lighting Analysis & Pin Key Estimation --- */
+FC_API FcStatus fc_load_ref_photo_png(
+    FcContext* ctx,
+    const uint8_t* png_bytes,
+    size_t png_len
+);
+FC_API FcStatus fc_load_ref_photo_rgba(
+    FcContext* ctx,
+    const uint8_t* rgba8,
+    uint32_t width,
+    uint32_t height
+);
+FC_API FcStatus fc_clear_ref_photo(FcContext* ctx);
+FC_API FcStatus fc_analyze_ref_photo(
+    const FcContext* ctx,
+    char* out_buf,
+    size_t buf_len,
+    size_t* out_written
+);
+FC_API FcStatus fc_estimate_key_from_pins(
+    const FcContext* ctx,
+    float highlight_u,
+    float highlight_v,
+    float shadow_u,
+    float shadow_v,
+    bool is_rim,
+    float* out_azimuth_deg,
+    float* out_elevation_deg
 );
 
 #ifdef __cplusplus

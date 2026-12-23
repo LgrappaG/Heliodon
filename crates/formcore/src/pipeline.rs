@@ -29,6 +29,7 @@ use wgpu::TexelCopyBufferInfo;
 
 use crate::capability::{probe_adapter_tier, SurfaceTargetProfile, TierConfig};
 use crate::color::{linear_srgb_to_oklab_l, srgb_to_linear};
+use crate::guides::{build_guide_vertices, GuideVertex};
 use crate::hdri::{
     build_prefiltered_ibl, cached_procedural_ibl, pack_hdr_rgba16f, pack_hdr_rgba8_tier2,
     PrefilteredIbl,
@@ -38,14 +39,19 @@ use crate::mesh::{FormMesh, FormVertex};
 use crate::png_card::{encode_rgba8_png_with_state, resolve_contact_sheet_cameras};
 use crate::procedural::{generate_ground_plane, generate_procedural, generate_shadow_blocker};
 use crate::sss_lut::{cached_penner_sss_lut, SSS_LUT_HEIGHT, SSS_LUT_WIDTH};
-use crate::state::{GoboMode, HdriSource, HeliodonState, StateController};
+use crate::state::{
+    viewport_3d_rect, GoboMode, HdriSource, HeliodonState, PerspectiveGridMode, ProjectionMode,
+    RefViewMode, StateController,
+};
 use crate::textures::{
     build_gobo_mip_chain_from_png, build_matcap_mip_chain_from_png, cached_builtin_gobo,
-    cached_builtin_matcap, CpuTextureMipChain,
+    cached_builtin_matcap, decode_ref_photo_png, prepare_ref_photo_rgba8, CpuTextureMipChain,
 };
 use crate::uniforms::{
-    CameraUniforms, GizmoUniforms, LightRigUniforms, MaterialUniforms, PostProcessUniforms,
-    SkinningUniforms, MATERIAL_FLAG_GROUND_PLANE, MATERIAL_PRESET_MATTE_CLAY, SKIN_FLAG_MIRROR_X,
+    CameraUniforms, GizmoUniforms, GuideUniforms, LightRigUniforms, MaterialUniforms,
+    PostProcessUniforms, SkinningUniforms, GUIDE_PASS_BACK, GUIDE_PASS_FRONT,
+    MATERIAL_FLAG_GROUND_PLANE, MATERIAL_PRESET_MATTE_CLAY, POST_OVERLAY_GIZMOS_ACTIVE,
+    SKIN_FLAG_MIRROR_X,
 };
 
 const SHADOW_WGSL: &str = include_str!("../shaders/shadow.wgsl");
@@ -312,6 +318,7 @@ struct RenderTargets {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     resolve_tex: Option<(Texture, TextureView)>,
     post_bg: BindGroup,
+    ref_tex_generation: u64,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -340,7 +347,21 @@ struct ForwardPassKey {
     skin_bytes: [u8; 2064],
     width: u32,
     height: u32,
+    vp_3d: (u32, u32, u32, u32),
     msaa_samples: u32,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct GuideCacheKey {
+    asset_id: String,
+    turntable_bits: [u32; 3],
+    loomis_enabled: bool,
+    loomis_offset_y_bits: u32,
+    loomis_scale_bits: u32,
+    grid_mode: u32,
+    grid_opacity_bits: u32,
+    cam_bits: [u32; 7],
+    cam_ortho: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -385,6 +406,10 @@ pub struct FormCoreEngine {
     identity_skin_buf: Buffer,
     gizmo_front_buf: Buffer,
     gizmo_back_buf: Buffer,
+    #[allow(dead_code)]
+    guide_front_buf: Buffer,
+    #[allow(dead_code)]
+    guide_back_buf: Buffer,
 
     scene_bg: BindGroup,
     ground_scene_bg: BindGroup,
@@ -395,10 +420,16 @@ pub struct FormCoreEngine {
     custom_gobo_view: Option<TextureView>,
     matcap_builtin_views: [Option<TextureView>; 4],
     custom_matcap_view: Option<TextureView>,
+    dummy_ref_view: TextureView,
+    ref_photo_view: Option<TextureView>,
+    ref_photo_dims: Option<(u32, u32)>,
+    ref_tex_generation: u64,
     active_lighting_bg: Option<(LightingBgKey, BindGroup)>,
 
     gizmo_front_bg: BindGroup,
     gizmo_back_bg: BindGroup,
+    guide_front_bg: BindGroup,
+    guide_back_bg: BindGroup,
 
     shadow_view: TextureView,
     shadow_sampler: Sampler,
@@ -412,12 +443,15 @@ pub struct FormCoreEngine {
     gizmo_mod: ShaderModule,
     forward_layout: PipelineLayout,
     gizmo_layout: PipelineLayout,
+    guide_layout: PipelineLayout,
 
     shadow_pipeline: RenderPipeline,
     forward_pipeline: RenderPipeline,
     forward_pipeline_cw: RenderPipeline,
     gizmo_pipeline_front: RenderPipeline,
     gizmo_pipeline_back: RenderPipeline,
+    guide_pipeline_front: RenderPipeline,
+    guide_pipeline_back: RenderPipeline,
     resolve_pipeline: RenderPipeline,
 
     cpu_mesh: Arc<FormMesh>,
@@ -431,10 +465,13 @@ pub struct FormCoreEngine {
     ground_mesh: MeshBuffers,
     blocker_mesh: Option<MeshBuffers>,
     blocker_key: Option<(i32, i32, i32)>,
+    guide_vbuf: Option<(Buffer, usize)>,
+    guide_vbuf_count: u32,
+    last_guide_key: Option<GuideCacheKey>,
     last_cam_u: Option<[u8; 256]>,
     last_rig_u: Option<[u8; 528]>,
     last_mat_u: Option<[u8; 96]>,
-    last_post_u: Option<[u8; 80]>,
+    last_post_u: Option<[u8; 128]>,
     last_skinning: Option<SkinningUniforms>,
     last_shadow_key: Option<ShadowPassKey>,
     last_forward_key: Option<Box<ForwardPassKey>>,
@@ -588,6 +625,24 @@ impl FormCoreEngine {
             "gizmo-back-uniforms",
             std::mem::size_of::<GizmoUniforms>(),
         );
+        let guide_front_buf = create_uniform_buf(
+            "guide-front-uniforms",
+            std::mem::size_of::<GuideUniforms>(),
+        );
+        let guide_back_buf = create_uniform_buf(
+            "guide-back-uniforms",
+            std::mem::size_of::<GuideUniforms>(),
+        );
+        let guide_front_u = GuideUniforms {
+            guide_meta: [GUIDE_PASS_FRONT, 0, 0, 0],
+            guide_params: [1.0, 1.0, 0.00025, 0.0],
+        };
+        let guide_back_u = GuideUniforms {
+            guide_meta: [GUIDE_PASS_BACK, 0, 0, 0],
+            guide_params: [1.0, 1.0, 0.00025, 0.0],
+        };
+        queue.write_buffer(&guide_front_buf, 0, bytes_of(&guide_front_u));
+        queue.write_buffer(&guide_back_buf, 0, bytes_of(&guide_back_u));
 
         let ground_mat = MaterialUniforms {
             base_color_roughness: [0.09, 0.095, 0.105, 0.92],
@@ -747,6 +802,60 @@ impl FormCoreEngine {
             ],
         });
 
+        let guide_bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: Some("guide-bgl"),
+            entries: &[
+                BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::VERTEX_FRAGMENT,
+                    ty: BindingType::Buffer {
+                        ty: BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: ShaderStages::VERTEX_FRAGMENT,
+                    ty: BindingType::Buffer {
+                        ty: BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let guide_front_bg = device.create_bind_group(&BindGroupDescriptor {
+            label: Some("guide-front-bg"),
+            layout: &guide_bgl,
+            entries: &[
+                BindGroupEntry {
+                    binding: 0,
+                    resource: camera_buf.as_entire_binding(),
+                },
+                BindGroupEntry {
+                    binding: 2,
+                    resource: guide_front_buf.as_entire_binding(),
+                },
+            ],
+        });
+        let guide_back_bg = device.create_bind_group(&BindGroupDescriptor {
+            label: Some("guide-back-bg"),
+            layout: &guide_bgl,
+            entries: &[
+                BindGroupEntry {
+                    binding: 0,
+                    resource: camera_buf.as_entire_binding(),
+                },
+                BindGroupEntry {
+                    binding: 2,
+                    resource: guide_back_buf.as_entire_binding(),
+                },
+            ],
+        });
+
         let lighting_tex_bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
             label: Some("lighting-tex-bgl"),
             entries: &[
@@ -886,6 +995,16 @@ impl FormCoreEngine {
                     },
                     count: None,
                 },
+                BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Texture {
+                        sample_type: TextureSampleType::Float { filterable: true },
+                        view_dimension: TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
 
@@ -979,6 +1098,42 @@ impl FormCoreEngine {
             },
         );
         let sss_lut_view = sss_lut_tex.create_view(&TextureViewDescriptor::default());
+
+        let dummy_ref_tex = device.create_texture(&TextureDescriptor {
+            label: Some("dummy-ref-photo"),
+            size: Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba8UnormSrgb,
+            usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        queue.write_texture(
+            TexelCopyTextureInfo {
+                texture: &dummy_ref_tex,
+                mip_level: 0,
+                origin: Origin3d::ZERO,
+                aspect: TextureAspect::All,
+            },
+            &[128_u8, 128, 128, 255],
+            TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4),
+                rows_per_image: Some(1),
+            },
+            Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+        let dummy_ref_view = dummy_ref_tex.create_view(&TextureViewDescriptor::default());
 
         // Built-in studio HDRIs, Gobos, and MatCaps are generated & uploaded lazily on first use.
         let ibl_views: [Option<(TextureView, TextureView)>; 4] = [None, None, None, None];
@@ -1193,6 +1348,55 @@ impl FormCoreEngine {
         let gizmo_pipeline_front = make_gizmo_pipeline("gizmo-front-pipeline", CompareFunction::LessEqual);
         let gizmo_pipeline_back = make_gizmo_pipeline("gizmo-back-pipeline", CompareFunction::Greater);
 
+        let guide_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+            label: Some("guide-pipeline-layout"),
+            bind_group_layouts: &[Some(&guide_bgl)],
+            immediate_size: 0,
+        });
+        let make_guide_pipeline = |label: &str, compare: CompareFunction| -> RenderPipeline {
+            device.create_render_pipeline(&RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&guide_layout),
+                vertex: VertexState {
+                    module: &gizmo_mod,
+                    entry_point: Some("vs_guide"),
+                    compilation_options: PipelineCompilationOptions::default(),
+                    buffers: &[Some(GuideVertex::desc())],
+                },
+                primitive: PrimitiveState {
+                    topology: PrimitiveTopology::TriangleList,
+                    strip_index_format: None,
+                    front_face: FrontFace::Ccw,
+                    cull_mode: None,
+                    unclipped_depth: false,
+                    polygon_mode: PolygonMode::Fill,
+                    conservative: false,
+                },
+                depth_stencil: Some(DepthStencilState {
+                    format: TextureFormat::Depth32Float,
+                    depth_write_enabled: Some(false),
+                    depth_compare: Some(compare),
+                    stencil: StencilState::default(),
+                    bias: DepthBiasState::default(),
+                }),
+                multisample: scene_msaa,
+                fragment: Some(FragmentState {
+                    module: &gizmo_mod,
+                    entry_point: Some("fs_guide"),
+                    compilation_options: PipelineCompilationOptions::default(),
+                    targets: &[Some(ColorTargetState {
+                        format: TextureFormat::Rgba8Unorm,
+                        blend: Some(BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                        write_mask: ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let guide_pipeline_front = make_guide_pipeline("guide-front-pipeline", CompareFunction::LessEqual);
+        let guide_pipeline_back = make_guide_pipeline("guide-back-pipeline", CompareFunction::Greater);
+
         let default_mesh = generate_procedural("proc_sphere")
             .ok_or_else(|| RenderError::AssetNotFound("proc_sphere".into()))?;
         let mesh = Self::upload_mesh(&device, &queue, &default_mesh)?;
@@ -1215,6 +1419,8 @@ impl FormCoreEngine {
             identity_skin_buf,
             gizmo_front_buf,
             gizmo_back_buf,
+            guide_front_buf,
+            guide_back_buf,
             scene_bg,
             ground_scene_bg,
             lighting_tex_bgl,
@@ -1224,9 +1430,15 @@ impl FormCoreEngine {
             custom_gobo_view: None,
             matcap_builtin_views,
             custom_matcap_view: None,
+            dummy_ref_view,
+            ref_photo_view: None,
+            ref_photo_dims: None,
+            ref_tex_generation: 0,
             active_lighting_bg: None,
             gizmo_front_bg,
             gizmo_back_bg,
+            guide_front_bg,
+            guide_back_bg,
             shadow_view,
             shadow_sampler,
             sss_lut_view,
@@ -1238,11 +1450,14 @@ impl FormCoreEngine {
             gizmo_mod,
             forward_layout,
             gizmo_layout,
+            guide_layout,
             shadow_pipeline,
             forward_pipeline,
             forward_pipeline_cw,
             gizmo_pipeline_front,
             gizmo_pipeline_back,
+            guide_pipeline_front,
+            guide_pipeline_back,
             resolve_pipeline,
             cpu_mesh: Arc::new(default_mesh),
             mesh,
@@ -1255,6 +1470,9 @@ impl FormCoreEngine {
             ground_mesh,
             blocker_mesh: None,
             blocker_key: None,
+            guide_vbuf: None,
+            guide_vbuf_count: 0,
+            last_guide_key: None,
             last_cam_u: None,
             last_rig_u: None,
             last_mat_u: None,
@@ -1708,6 +1926,84 @@ impl FormCoreEngine {
         self.last_forward_key = None;
     }
 
+    /// Uploads an sRGB RGBA8 reference photo texture (downscaling any side > 2048px cleanly).
+    pub fn load_ref_photo_rgba8(
+        &mut self,
+        width: u32,
+        height: u32,
+        rgba8: &[u8],
+    ) -> Result<(u32, u32), RenderError> {
+        let max_dim = self.max_texture_dimension_2d().clamp(64, 2048);
+        let (w, h, scaled) = prepare_ref_photo_rgba8(width, height, rgba8)
+            .and_then(|(w0, h0, buf)| {
+                if w0 > max_dim || h0 > max_dim {
+                    crate::textures::downscale_rgba8_max_dim(&buf, w0, h0, max_dim)
+                } else {
+                    Ok((w0, h0, buf))
+                }
+            })
+            .map_err(RenderError::PngEncode)?;
+        let tex = self.device.create_texture(&TextureDescriptor {
+            label: Some("ref-photo-srgb"),
+            size: Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba8UnormSrgb,
+            usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        self.queue.write_texture(
+            TexelCopyTextureInfo {
+                texture: &tex,
+                mip_level: 0,
+                origin: Origin3d::ZERO,
+                aspect: TextureAspect::All,
+            },
+            &scaled,
+            TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(w * 4),
+                rows_per_image: Some(h),
+            },
+            Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.ref_photo_view = Some(tex.create_view(&TextureViewDescriptor::default()));
+        self.ref_photo_dims = Some((w, h));
+        self.ref_tex_generation = self.ref_tex_generation.saturating_add(1);
+        Ok((w, h))
+    }
+
+    /// Decodes PNG bytes and uploads the reference photo GPU texture (downscaling > 2048px).
+    pub fn load_ref_photo_png(&mut self, png_bytes: &[u8]) -> Result<(u32, u32), RenderError> {
+        let (w, h, rgba) = decode_ref_photo_png(png_bytes).map_err(RenderError::PngEncode)?;
+        self.load_ref_photo_rgba8(w, h, &rgba)
+    }
+
+    /// Clears the GPU reference photo texture and bumps `ref_tex_generation` so `post_bg` refreshes.
+    pub fn clear_ref_photo(&mut self) {
+        self.ref_photo_view = None;
+        self.ref_photo_dims = None;
+        self.ref_tex_generation = self.ref_tex_generation.saturating_add(1);
+    }
+
+    pub fn has_ref_photo(&self) -> bool {
+        self.ref_photo_view.is_some()
+    }
+
+    pub fn ref_photo_dimensions(&self) -> Option<(u32, u32)> {
+        self.ref_photo_dims
+    }
+
     pub fn set_quality_settings(
         &mut self,
         msaa_enabled: bool,
@@ -1820,6 +2116,50 @@ impl FormCoreEngine {
             };
             self.gizmo_pipeline_front = make_gizmo("gizmo-front-pipeline", CompareFunction::LessEqual);
             self.gizmo_pipeline_back = make_gizmo("gizmo-back-pipeline", CompareFunction::Greater);
+
+            let make_guide = |label: &str, compare: CompareFunction| -> RenderPipeline {
+                self.device.create_render_pipeline(&RenderPipelineDescriptor {
+                    label: Some(label),
+                    layout: Some(&self.guide_layout),
+                    vertex: VertexState {
+                        module: &self.gizmo_mod,
+                        entry_point: Some("vs_guide"),
+                        compilation_options: PipelineCompilationOptions::default(),
+                        buffers: &[Some(GuideVertex::desc())],
+                    },
+                    primitive: PrimitiveState {
+                        topology: PrimitiveTopology::TriangleList,
+                        strip_index_format: None,
+                        front_face: FrontFace::Ccw,
+                        cull_mode: None,
+                        unclipped_depth: false,
+                        polygon_mode: PolygonMode::Fill,
+                        conservative: false,
+                    },
+                    depth_stencil: Some(DepthStencilState {
+                        format: TextureFormat::Depth32Float,
+                        depth_write_enabled: Some(false),
+                        depth_compare: Some(compare),
+                        stencil: StencilState::default(),
+                        bias: DepthBiasState::default(),
+                    }),
+                    multisample: scene_msaa,
+                    fragment: Some(FragmentState {
+                        module: &self.gizmo_mod,
+                        entry_point: Some("fs_guide"),
+                        compilation_options: PipelineCompilationOptions::default(),
+                        targets: &[Some(ColorTargetState {
+                            format: TextureFormat::Rgba8Unorm,
+                            blend: Some(BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                            write_mask: ColorWrites::ALL,
+                        })],
+                    }),
+                    multiview_mask: None,
+                    cache: None,
+                })
+            };
+            self.guide_pipeline_front = make_guide("guide-front-pipeline", CompareFunction::LessEqual);
+            self.guide_pipeline_back = make_guide("guide-back-pipeline", CompareFunction::Greater);
 
             self.targets = None;
             self.snapshot_targets = None;
@@ -2038,32 +2378,7 @@ impl FormCoreEngine {
             None
         };
 
-        let post_bg = self.device.create_bind_group(&BindGroupDescriptor {
-            label: Some("post-bg"),
-            layout: &self.post_bgl,
-            entries: &[
-                BindGroupEntry {
-                    binding: 0,
-                    resource: self.post_buf.as_entire_binding(),
-                },
-                BindGroupEntry {
-                    binding: 1,
-                    resource: BindingResource::TextureView(&hdr_view),
-                },
-                BindGroupEntry {
-                    binding: 2,
-                    resource: BindingResource::TextureView(&terminator_view),
-                },
-                BindGroupEntry {
-                    binding: 3,
-                    resource: BindingResource::Sampler(&self.linear_sampler),
-                },
-                BindGroupEntry {
-                    binding: 4,
-                    resource: BindingResource::TextureView(&gizmo_view),
-                },
-            ],
-        });
+        let post_bg = self.create_post_bind_group(&hdr_view, &terminator_view, &gizmo_view);
 
         RenderTargets {
             width,
@@ -2077,7 +2392,47 @@ impl FormCoreEngine {
             depth_view,
             resolve_tex,
             post_bg,
+            ref_tex_generation: self.ref_tex_generation,
         }
+    }
+
+    fn create_post_bind_group(
+        &self,
+        hdr_view: &TextureView,
+        terminator_view: &TextureView,
+        gizmo_view: &TextureView,
+    ) -> BindGroup {
+        let ref_view = self.ref_photo_view.as_ref().unwrap_or(&self.dummy_ref_view);
+        self.device.create_bind_group(&BindGroupDescriptor {
+            label: Some("post-bg"),
+            layout: &self.post_bgl,
+            entries: &[
+                BindGroupEntry {
+                    binding: 0,
+                    resource: self.post_buf.as_entire_binding(),
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::TextureView(hdr_view),
+                },
+                BindGroupEntry {
+                    binding: 2,
+                    resource: BindingResource::TextureView(terminator_view),
+                },
+                BindGroupEntry {
+                    binding: 3,
+                    resource: BindingResource::Sampler(&self.linear_sampler),
+                },
+                BindGroupEntry {
+                    binding: 4,
+                    resource: BindingResource::TextureView(gizmo_view),
+                },
+                BindGroupEntry {
+                    binding: 5,
+                    resource: BindingResource::TextureView(ref_view),
+                },
+            ],
+        })
     }
 
     fn ensure_targets_in_slot(
@@ -2097,6 +2452,57 @@ impl FormCoreEngine {
                 .is_some_and(|t| t.width == width && t.height == height)
         };
         if existing_matches {
+            let needs_bg_refresh = {
+                let slot = if use_snapshot_targets {
+                    &self.snapshot_targets
+                } else {
+                    &self.targets
+                };
+                slot.as_ref()
+                    .is_some_and(|t| t.ref_tex_generation != self.ref_tex_generation)
+            };
+            if needs_bg_refresh {
+                let ref_view = self.ref_photo_view.as_ref().unwrap_or(&self.dummy_ref_view);
+                let ref_gen = self.ref_tex_generation;
+                let slot = if use_snapshot_targets {
+                    &mut self.snapshot_targets
+                } else {
+                    &mut self.targets
+                };
+                if let Some(t) = slot.as_mut() {
+                    t.post_bg = self.device.create_bind_group(&BindGroupDescriptor {
+                        label: Some("post-bg"),
+                        layout: &self.post_bgl,
+                        entries: &[
+                            BindGroupEntry {
+                                binding: 0,
+                                resource: self.post_buf.as_entire_binding(),
+                            },
+                            BindGroupEntry {
+                                binding: 1,
+                                resource: BindingResource::TextureView(&t.hdr_view),
+                            },
+                            BindGroupEntry {
+                                binding: 2,
+                                resource: BindingResource::TextureView(&t.terminator_view),
+                            },
+                            BindGroupEntry {
+                                binding: 3,
+                                resource: BindingResource::Sampler(&self.linear_sampler),
+                            },
+                            BindGroupEntry {
+                                binding: 4,
+                                resource: BindingResource::TextureView(&t.gizmo_view),
+                            },
+                            BindGroupEntry {
+                                binding: 5,
+                                resource: BindingResource::TextureView(ref_view),
+                            },
+                        ],
+                    });
+                    t.ref_tex_generation = ref_gen;
+                }
+            }
             if need_resolve_tex {
                 let slot = if use_snapshot_targets {
                     &mut self.snapshot_targets
@@ -2255,29 +2661,110 @@ impl FormCoreEngine {
             external_resolve_view.is_none(),
         );
 
-        let cam_u = StateController::build_camera_uniforms_from(state, width, height, dpr);
+        let allow_overlays = !transparent_bg && !use_snapshot_targets;
+        let effective_ref_mode = if allow_overlays {
+            state.reference.view_mode
+        } else {
+            RefViewMode::Off
+        };
+        let vp_3d = viewport_3d_rect(width, height, effective_ref_mode, state.reference.split_pos);
+        let actual_split_pos = if effective_ref_mode == RefViewMode::Diptych {
+            (vp_3d.x as f32 / width as f32).clamp(0.20, 0.80)
+        } else {
+            state.reference.split_pos.clamp(0.20, 0.80)
+        };
+
+        let guides_wanted = allow_overlays
+            && (state.guides.loomis_guides_enabled
+                || state.guides.perspective_grid_mode != PerspectiveGridMode::Off);
+        if guides_wanted {
+            let g_key = GuideCacheKey {
+                asset_id: state.asset.asset_id.clone(),
+                turntable_bits: [
+                    state.asset.turntable_deg.yaw.to_bits(),
+                    state.asset.turntable_deg.pitch.to_bits(),
+                    state.asset.turntable_deg.roll.to_bits(),
+                ],
+                loomis_enabled: state.guides.loomis_guides_enabled,
+                loomis_offset_y_bits: state.guides.loomis_offset_y.to_bits(),
+                loomis_scale_bits: state.guides.loomis_scale.to_bits(),
+                grid_mode: state.guides.perspective_grid_mode.gpu_code(),
+                grid_opacity_bits: state.guides.grid_opacity.to_bits(),
+                cam_bits: [
+                    state.camera.yaw_deg.to_bits(),
+                    state.camera.pitch_deg.to_bits(),
+                    state.camera.distance.to_bits(),
+                    state.camera.target[0].to_bits(),
+                    state.camera.target[1].to_bits(),
+                    state.camera.target[2].to_bits(),
+                    state.camera.focal_length_mm,
+                ],
+                cam_ortho: matches!(state.camera.projection, ProjectionMode::Ortho),
+            };
+            if self.last_guide_key.as_ref() != Some(&g_key) {
+                let verts = build_guide_vertices(state);
+                self.guide_vbuf_count = verts.len() as u32;
+                if !verts.is_empty() {
+                    let g_bytes = bytemuck::cast_slice(&verts);
+                    let reuse = self
+                        .guide_vbuf
+                        .as_ref()
+                        .is_some_and(|(_, cap)| *cap >= g_bytes.len());
+                    if reuse {
+                        if let Some((ref buf, _)) = self.guide_vbuf {
+                            self.queue.write_buffer(buf, 0, g_bytes);
+                        }
+                    } else {
+                        let buf = self.device.create_buffer(&BufferDescriptor {
+                            label: Some("guide-ribbon-vbuf"),
+                            size: g_bytes.len() as u64,
+                            usage: BufferUsages::VERTEX | BufferUsages::COPY_DST,
+                            mapped_at_creation: false,
+                        });
+                        self.queue.write_buffer(&buf, 0, g_bytes);
+                        self.guide_vbuf = Some((buf, g_bytes.len()));
+                    }
+                }
+                self.last_guide_key = Some(g_key);
+            }
+        } else {
+            self.guide_vbuf_count = 0;
+            self.last_guide_key = None;
+        }
+        let draw_guides = allow_overlays && self.guide_vbuf_count > 0;
+
+        let cam_u = StateController::build_camera_uniforms_from(state, vp_3d.w, vp_3d.h, dpr);
         let rig_u = StateController::build_light_rig_uniforms_from(state, &self.tier);
         let mat_u = StateController::build_material_uniforms_from(state);
         let skin_u = skin_override
             .copied()
             .unwrap_or_else(|| StateController::build_skinning_uniforms_from(state));
         let draw_gizmos = gizmos.is_some_and(|(front, _)| front.gizmo_meta[0] > 0);
-        let mut post_u = StateController::build_post_process_uniforms_from(
+        let has_ref_tex = self.ref_photo_view.is_some();
+        let ref_aspect = self
+            .ref_photo_dims
+            .map(|(rw, rh)| rw as f32 / rh.max(1) as f32)
+            .unwrap_or(1.0);
+        let mut post_u = StateController::build_post_process_uniforms_with_ref(
             state,
             width,
             height,
             transparent_bg,
             output_needs_srgb_encode,
+            has_ref_tex,
+            ref_aspect,
+            effective_ref_mode,
+            actual_split_pos,
         );
-        if draw_gizmos {
-            post_u.modes_packed[2] |= crate::uniforms::POST_OVERLAY_GIZMOS_ACTIVE;
+        if draw_gizmos || draw_guides {
+            post_u.modes_packed[2] |= POST_OVERLAY_GIZMOS_ACTIVE;
         }
 
         let cam_bytes: [u8; 256] = bytes_of(&cam_u).try_into().expect("CameraUniforms 256B");
         let rig_bytes: [u8; 528] = bytes_of(&rig_u).try_into().expect("LightRigUniforms 528B");
         let mat_bytes: [u8; 96] = bytes_of(&mat_u).try_into().expect("MaterialUniforms 96B");
         let skin_bytes: [u8; 2064] = bytes_of(&skin_u).try_into().expect("SkinningUniforms 2064B");
-        let post_bytes: [u8; 80] = bytes_of(&post_u).try_into().expect("PostProcessUniforms 80B");
+        let post_bytes: [u8; 128] = bytes_of(&post_u).try_into().expect("PostProcessUniforms 128B");
 
         if self.last_cam_u.as_ref() != Some(&cam_bytes) {
             self.queue.write_buffer(&self.camera_buf, 0, &cam_bytes);
@@ -2363,6 +2850,7 @@ impl FormCoreEngine {
             skin_bytes,
             width,
             height,
+            vp_3d: (vp_3d.x, vp_3d.y, vp_3d.w, vp_3d.h),
             msaa_samples: self.msaa_samples,
         };
         let need_forward_pass = if use_snapshot_targets {
@@ -2481,6 +2969,15 @@ impl FormCoreEngine {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
+            pass.set_viewport(
+                vp_3d.x as f32,
+                vp_3d.y as f32,
+                vp_3d.w as f32,
+                vp_3d.h as f32,
+                0.0,
+                1.0,
+            );
+            pass.set_scissor_rect(vp_3d.x, vp_3d.y, vp_3d.w, vp_3d.h);
             let lighting_bg = &self
                 .active_lighting_bg
                 .as_ref()
@@ -2510,8 +3007,8 @@ impl FormCoreEngine {
             }
         }
 
-        // Stage 2.5: Diegetic 3D Light Gizmo Overlay Pass (skipped entirely when draw_gizmos == false)
-        if draw_gizmos {
+        // Stage 2.5: 2-Pass 3D Loomis/Grid Guides & Diegetic 3D Light Gizmo Overlay Pass
+        if draw_gizmos || draw_guides {
             let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
                 label: Some("stage2b-gizmo-overlay-pass"),
                 color_attachments: &[Some(RenderPassColorAttachment {
@@ -2539,15 +3036,38 @@ impl FormCoreEngine {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            if let Some((front_u, _)) = gizmos {
-                let count = front_u.gizmo_meta[0].min(4);
-                pass.set_pipeline(&self.gizmo_pipeline_back);
-                pass.set_bind_group(0, &self.gizmo_back_bg, &[]);
-                pass.draw(0..6, 0..count);
+            pass.set_viewport(
+                vp_3d.x as f32,
+                vp_3d.y as f32,
+                vp_3d.w as f32,
+                vp_3d.h as f32,
+                0.0,
+                1.0,
+            );
+            pass.set_scissor_rect(vp_3d.x, vp_3d.y, vp_3d.w, vp_3d.h);
+            if draw_guides {
+                if let Some((ref vbuf, _)) = self.guide_vbuf {
+                    pass.set_vertex_buffer(0, vbuf.slice(..));
+                    pass.set_pipeline(&self.guide_pipeline_back);
+                    pass.set_bind_group(0, &self.guide_back_bg, &[]);
+                    pass.draw(0..self.guide_vbuf_count, 0..1);
 
-                pass.set_pipeline(&self.gizmo_pipeline_front);
-                pass.set_bind_group(0, &self.gizmo_front_bg, &[]);
-                pass.draw(0..6, 0..count);
+                    pass.set_pipeline(&self.guide_pipeline_front);
+                    pass.set_bind_group(0, &self.guide_front_bg, &[]);
+                    pass.draw(0..self.guide_vbuf_count, 0..1);
+                }
+            }
+            if draw_gizmos {
+                if let Some((front_u, _)) = gizmos {
+                    let count = front_u.gizmo_meta[0].min(4);
+                    pass.set_pipeline(&self.gizmo_pipeline_back);
+                    pass.set_bind_group(0, &self.gizmo_back_bg, &[]);
+                    pass.draw(0..6, 0..count);
+
+                    pass.set_pipeline(&self.gizmo_pipeline_front);
+                    pass.set_bind_group(0, &self.gizmo_front_bg, &[]);
+                    pass.draw(0..6, 0..count);
+                }
             }
         }
 

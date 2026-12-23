@@ -20,18 +20,22 @@ import {
   normalizeSettings,
 } from "../lib/settings";
 import {
+  analyzeRefPhotoRgba8Fallback,
   deletePreset,
+  estimateKeyFromPinsFallback,
   listPresets,
   loadPreset,
   savePresetAtomic,
 } from "../lib/tauriBridge";
 import {
   applyHandPresetLocal,
+  computeViewport3dRect,
   createDefaultState,
   isHandAsset,
   normalizeLegacyState,
   orbitLightById,
   resetHandPoseLocal,
+  supportsLoomisGuides,
   updateLightById,
 } from "../types/heliodon";
 import { complementaryBounceKelvin, middleTruncate } from "../lib/uiHelpers";
@@ -376,5 +380,106 @@ describe("Heliodon Desktop Design Tokens, Gizmos & Interactive State", () => {
     expect(reset.curl).toBe(0);
     expect(reset.mirror_left).toBe(true);
     expect(reset.anatomical_limits).toBe(false);
+  });
+
+  it("supports Wave 1B Guides, Viewport 3D Diptych rect, Ref analysis, and Pin H/S without double-mirror", () => {
+    const schema = JSON.parse(
+      fs.readFileSync(path.join(repoRoot, "contracts", "state_schema.json"), "utf8")
+    ) as {
+      properties: {
+        guides: { properties: { perspective_grid_mode: { enum: string[] } } };
+        reference: { properties: { view_mode: { enum: string[] } } };
+      };
+    };
+    expect(schema.properties.guides.properties.perspective_grid_mode.enum).toEqual(
+      expect.arrayContaining(["off", "horizon", "grid_1p", "grid_2p"])
+    );
+    expect(schema.properties.reference.properties.view_mode.enum).toEqual(
+      expect.arrayContaining(["off", "underlay", "overlay", "diptych"])
+    );
+
+    const legacy = createDefaultState() as unknown as Record<string, unknown>;
+    delete legacy.guides;
+    delete legacy.reference;
+    const upgraded = normalizeLegacyState(legacy as unknown as ReturnType<typeof createDefaultState>);
+    expect(upgraded.guides.loomis_guides_enabled).toBe(false);
+    expect(upgraded.guides.perspective_grid_mode).toBe("off");
+    expect(upgraded.guides.grid_opacity).toBeCloseTo(0.28, 4);
+    expect(upgraded.reference.view_mode).toBe("off");
+    expect(upgraded.reference.split_pos).toBe(0.5);
+    expect(upgraded.reference.lock_pan_zoom).toBe(true);
+
+    expect(supportsLoomisGuides("model1")).toBe(true);
+    expect(supportsLoomisGuides("model2")).toBe(true);
+    expect(supportsLoomisGuides("model4")).toBe(true);
+    expect(supportsLoomisGuides("proc_sphere")).toBe(true);
+    expect(supportsLoomisGuides("custom_bust_v1")).toBe(true);
+    expect(supportsLoomisGuides("hand_right")).toBe(false);
+    expect(supportsLoomisGuides("proc_box")).toBe(false);
+    expect(supportsLoomisGuides("proc_cylinder")).toBe(false);
+
+    expect(computeViewport3dRect(1000, 700, "off", 0.5, true)).toEqual({
+      x: 0,
+      y: 0,
+      w: 1000,
+      h: 700,
+    });
+    expect(computeViewport3dRect(1000, 700, "diptych", 0.5, false)).toEqual({
+      x: 0,
+      y: 0,
+      w: 1000,
+      h: 700,
+    });
+    expect(computeViewport3dRect(1000, 700, "diptych", 0.5, true)).toEqual({
+      x: 500,
+      y: 0,
+      w: 500,
+      h: 700,
+    });
+    expect(computeViewport3dRect(1000, 700, "diptych", 0.05, true)).toEqual({
+      x: 200,
+      y: 0,
+      w: 800,
+      h: 700,
+    });
+
+    // Pin H / S raw UV + Flip H single-mirror + Front/Rim
+    const stNormal = createDefaultState();
+    stNormal.camera.yaw_deg = 0;
+    stNormal.camera.pitch_deg = 0;
+    stNormal.camera.flip_h = false;
+    const estFront = estimateKeyFromPinsFallback(stNormal, 0.75, 0.35, 0.25, 0.65, false);
+    expect(estFront.azimuthDeg).toBeGreaterThan(10);
+    const estRim = estimateKeyFromPinsFallback(stNormal, 0.75, 0.35, 0.25, 0.65, true);
+    expect(estRim.azimuthDeg).toBeGreaterThan(90);
+
+    const stFlipped = { ...stNormal, camera: { ...stNormal.camera, flip_h: true } };
+    const estFlipped = estimateKeyFromPinsFallback(stFlipped, 0.75, 0.35, 0.25, 0.65, false);
+    expect(estFlipped.azimuthDeg).toBeLessThan(-10);
+
+    // Ref lighting fallback analysis contrast & low-confidence
+    const splitBuf = new Uint8ClampedArray(64 * 64 * 4);
+    const flatBuf = new Uint8ClampedArray(64 * 64 * 4);
+    for (let y = 0; y < 64; y++) {
+      for (let x = 0; x < 64; x++) {
+        const i = (y * 64 + x) * 4;
+        const rgb = y < 32 ? [242, 208, 172] : [36, 46, 72];
+        splitBuf[i] = rgb[0];
+        splitBuf[i + 1] = rgb[1];
+        splitBuf[i + 2] = rgb[2];
+        splitBuf[i + 3] = 255;
+
+        flatBuf[i] = 128;
+        flatBuf[i + 1] = 128;
+        flatBuf[i + 2] = 128;
+        flatBuf[i + 3] = 255;
+      }
+    }
+    const splitAnalysis = analyzeRefPhotoRgba8Fallback(splitBuf, 64, 64);
+    expect(splitAnalysis.confidence).toBeGreaterThanOrEqual(0.25);
+    expect(splitAnalysis.key_kelvin).toBeLessThan(5500);
+
+    const flatAnalysis = analyzeRefPhotoRgba8Fallback(flatBuf, 64, 64);
+    expect(flatAnalysis.confidence).toBeLessThan(0.25);
   });
 });

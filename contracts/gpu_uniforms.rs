@@ -68,6 +68,18 @@ pub const GIZMO_STATE_MUTED: u32 = 1 << 3;
 pub const GIZMO_STATE_SOLO: u32 = 1 << 4;
 pub const GIZMO_STATE_SHOW_GAUGE: u32 = 1 << 5;
 
+pub const REF_VIEW_OFF: u32 = 0;
+pub const REF_VIEW_UNDERLAY: u32 = 1;
+pub const REF_VIEW_OVERLAY: u32 = 2;
+pub const REF_VIEW_DIPTYCH: u32 = 3;
+
+pub const REF_FLAG_FILTER_TOO: u32 = 1 << 0;
+pub const REF_FLAG_HAS_TEX: u32 = 1 << 1;
+pub const REF_FLAG_FLIP_H: u32 = 1 << 2;
+
+pub const GUIDE_PASS_FRONT: u32 = 0;
+pub const GUIDE_PASS_BACK: u32 = 1;
+
 pub const RIG_TIER_STATIC_TURNTABLE: u32 = 0;
 pub const RIG_TIER_SKINNED_64: u32 = 1;
 
@@ -193,7 +205,7 @@ pub struct MaterialUniforms {
     pub params1: [f32; 4],
 }
 
-/// Mirror of WGSL `PostProcessUniforms` (80 bytes).
+/// Mirror of WGSL `PostProcessUniforms` (128 bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "bytemuck", derive(bytemuck::Pod, bytemuck::Zeroable))]
@@ -203,6 +215,9 @@ pub struct PostProcessUniforms {
     pub terminator_color_squint: [f32; 4],
     pub modes_packed: [u32; 4],
     pub resolution_info: [f32; 4],
+    pub ref_params0: [f32; 4],
+    pub ref_params1: [f32; 4],
+    pub ref_modes: [u32; 4],
 }
 
 /// Mirror of WGSL `SkinningUniforms` (2064 bytes).
@@ -232,6 +247,15 @@ pub struct GizmoLightGpu {
 pub struct GizmoUniforms {
     pub gizmos: [GizmoLightGpu; MAX_LIGHTS],
     pub gizmo_meta: [u32; 4],
+}
+
+/// Mirror of WGSL `GuideUniforms` (32 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "bytemuck", derive(bytemuck::Pod, bytemuck::Zeroable))]
+pub struct GuideUniforms {
+    pub guide_meta: [u32; 4],
+    pub guide_params: [f32; 4],
 }
 
 impl Default for LightGpu {
@@ -321,7 +345,7 @@ const _: () = {
     assert!(offset_of!(MaterialUniforms, params0) == 64);
     assert!(offset_of!(MaterialUniforms, params1) == 80);
 
-    assert!(size_of::<PostProcessUniforms>() == 80);
+    assert!(size_of::<PostProcessUniforms>() == 128);
     assert!(size_of::<PostProcessUniforms>() % 16 == 0);
     assert!(size_of::<PostProcessUniforms>() <= WEBGPU_MIN_UNIFORM_SIZE_LIMIT);
     assert!(offset_of!(PostProcessUniforms, backdrop_color_alpha) == 0);
@@ -329,6 +353,9 @@ const _: () = {
     assert!(offset_of!(PostProcessUniforms, terminator_color_squint) == 32);
     assert!(offset_of!(PostProcessUniforms, modes_packed) == 48);
     assert!(offset_of!(PostProcessUniforms, resolution_info) == 64);
+    assert!(offset_of!(PostProcessUniforms, ref_params0) == 80);
+    assert!(offset_of!(PostProcessUniforms, ref_params1) == 96);
+    assert!(offset_of!(PostProcessUniforms, ref_modes) == 112);
 
     assert!(size_of::<DualQuat>() == 32);
     assert!(size_of::<DualQuat>() % 16 == 0);
@@ -353,6 +380,12 @@ const _: () = {
     assert!(size_of::<GizmoUniforms>() <= WEBGPU_MIN_UNIFORM_SIZE_LIMIT);
     assert!(offset_of!(GizmoUniforms, gizmos) == 0);
     assert!(offset_of!(GizmoUniforms, gizmo_meta) == 256);
+
+    assert!(size_of::<GuideUniforms>() == 32);
+    assert!(size_of::<GuideUniforms>() % 16 == 0);
+    assert!(size_of::<GuideUniforms>() <= WEBGPU_MIN_UNIFORM_SIZE_LIMIT);
+    assert!(offset_of!(GuideUniforms, guide_meta) == 0);
+    assert!(offset_of!(GuideUniforms, guide_params) == 16);
 };
 
 #[cfg(test)]
@@ -365,11 +398,12 @@ mod tests {
         assert_eq!(size_of::<LightGpu>(), 64);
         assert_eq!(size_of::<LightRigUniforms>(), 528);
         assert_eq!(size_of::<MaterialUniforms>(), 96);
-        assert_eq!(size_of::<PostProcessUniforms>(), 80);
+        assert_eq!(size_of::<PostProcessUniforms>(), 128);
         assert_eq!(size_of::<DualQuat>(), 32);
         assert_eq!(size_of::<SkinningUniforms>(), 2064);
         assert_eq!(size_of::<GizmoLightGpu>(), 64);
         assert_eq!(size_of::<GizmoUniforms>(), 272);
+        assert_eq!(size_of::<GuideUniforms>(), 32);
 
         assert_eq!(offset_of!(LightRigUniforms, lights), 64);
         assert_eq!(offset_of!(LightRigUniforms, hdri_params), 320);
@@ -380,11 +414,16 @@ mod tests {
         assert_eq!(offset_of!(MaterialUniforms, params0), 64);
         assert_eq!(offset_of!(MaterialUniforms, params1), 80);
         assert_eq!(offset_of!(PostProcessUniforms, resolution_info), 64);
+        assert_eq!(offset_of!(PostProcessUniforms, ref_params0), 80);
+        assert_eq!(offset_of!(PostProcessUniforms, ref_params1), 96);
+        assert_eq!(offset_of!(PostProcessUniforms, ref_modes), 112);
         assert_eq!(offset_of!(DualQuat, real), 0);
         assert_eq!(offset_of!(DualQuat, dual), 16);
         assert_eq!(offset_of!(SkinningUniforms, joint_dual_quats), 0);
         assert_eq!(offset_of!(SkinningUniforms, skin_meta), 2048);
         assert_eq!(offset_of!(GizmoUniforms, gizmo_meta), 256);
+        assert_eq!(offset_of!(GuideUniforms, guide_meta), 0);
+        assert_eq!(offset_of!(GuideUniforms, guide_params), 16);
     }
 
     #[test]

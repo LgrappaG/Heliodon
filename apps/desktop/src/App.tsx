@@ -37,12 +37,16 @@ import {
   triggerThemeSwitchFreeze,
 } from "./lib/uiHelpers";
 import {
+  analyzeRefPhotoLighting,
   clearGoboPng,
   clearMatcapPng,
+  clearRefPhoto,
   copyContactSheetToClipboard,
   copyPngToClipboard,
+  decodeImageFileToRgba8,
   deletePreset,
   deleteUserModel,
+  estimateKeyFromRefPins,
   exportContactSheetPngBytes,
   exportPngBytes,
   exportPresetsBundleJson,
@@ -54,6 +58,7 @@ import {
   listPresets,
   listUserModels,
   loadPreset,
+  loadRefPhotoRgba8,
   nativeGizmoPointerDown,
   nativeGizmoPointerEnter,
   nativeGizmoPointerLeave,
@@ -76,15 +81,18 @@ import {
   startWindowResizeSE,
   trimIdleMemory,
   writeSessionSync,
+  type DecodedRefImage,
 } from "./lib/tauriBridge";
 import {
   applyHandPresetLocal,
+  computeViewport3dRect,
   createDefaultState,
   isHandAsset,
   normalizeLegacyState,
   resetHandPoseLocal,
   updateLightById,
   type GizmoHoverInfo,
+  type GuidesState,
   type HandFingerIndex,
   type HandPartSelection,
   type HandPoseState,
@@ -98,6 +106,7 @@ import {
   type PresetFile,
   type ProjectedFingerCapsule,
   type ProjectedGizmoPoint,
+  type ReferencePhotoState,
   type ThemeMode,
   type UserModelInfo,
   type ValueMode,
@@ -352,12 +361,18 @@ export const App: React.FC = () => {
   const [hoverInfo, setHoverInfo] = useState<GizmoHoverInfo | null>(null);
   const [abActive, setAbActive] = useState(false);
   const [abHasSnapshot, setAbHasSnapshot] = useState(false);
+  const [refPhotoName, setRefPhotoName] = useState<string | null>(null);
+  const [refLowConfidence, setRefLowConfidence] = useState(false);
+  const [pinModeActive, setPinModeActive] = useState(false);
+  const [pinHighlightUv, setPinHighlightUv] = useState<[number, number] | null>(null);
+  const [pinShadowUv, setPinShadowUv] = useState<[number, number] | null>(null);
   const [undoCounts, setUndoCounts] = useState<{ undo: number; redo: number }>({
     undo: 0,
     redo: 0,
   });
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const refImageRef = useRef<DecodedRefImage | null>(null);
   const dirtyRef = useRef<boolean>(true);
   const stateRef = useRef<HeliodonState>(state);
   const settingsRef = useRef<AppSettings>(settings);
@@ -624,7 +639,14 @@ export const App: React.FC = () => {
               canvas.width = targetW;
               canvas.height = targetH;
             }
-            drawAnalyticalFallback(canvas, snapshot, fallbackGizmoRef.current);
+            const refSrc = refImageRef.current
+              ? {
+                  canvas: refImageRef.current.bitmapCanvas,
+                  width: refImageRef.current.width,
+                  height: refImageRef.current.height,
+                }
+              : null;
+            drawAnalyticalFallback(canvas, snapshot, fallbackGizmoRef.current, refSrc);
           })
           .finally(() => {
             inFlightRef.current = false;
@@ -640,7 +662,14 @@ export const App: React.FC = () => {
           canvas.width = targetW;
           canvas.height = targetH;
         }
-        drawAnalyticalFallback(canvas, snapshot, fallbackGizmoRef.current);
+        const refSrc = refImageRef.current
+          ? {
+              canvas: refImageRef.current.bitmapCanvas,
+              width: refImageRef.current.width,
+              height: refImageRef.current.height,
+            }
+          : null;
+        drawAnalyticalFallback(canvas, snapshot, fallbackGizmoRef.current, refSrc);
       }
     });
   }, [cancelIdleTrim, refreshProjectedPoints, scheduleIdleTrim]);
@@ -867,15 +896,26 @@ export const App: React.FC = () => {
     }
   }, [state.lighting.lights, selectedLightId]);
 
+  const buildFallbackCleanExportCanvas = useCallback((): HTMLCanvasElement | null => {
+    const srcCanvas = canvasRef.current;
+    if (!srcCanvas) return null;
+    const clean = document.createElement("canvas");
+    clean.width = Math.max(512, srcCanvas.width || 1024);
+    clean.height = Math.max(512, srcCanvas.height || 1024);
+    drawAnalyticalFallback(clean, stateRef.current, undefined, null, { suppressOverlays: true });
+    return clean;
+  }, []);
+
   const handleCopyPngClipboard = useCallback(() => {
-    void copyPngToClipboard(stateRef.current, canvasRef.current, true)
+    const exportCanvas = isTauriRuntime() ? canvasRef.current : buildFallbackCleanExportCanvas();
+    void copyPngToClipboard(stateRef.current, exportCanvas, true)
       .then((bytes) => {
         showToast(`Copied transparent PNG (${Math.max(1, Math.round(bytes / 1024))} KB)`);
       })
       .catch((err: unknown) => {
         showToast(err instanceof Error ? err.message : "PNG clipboard copy failed");
       });
-  }, [showToast]);
+  }, [buildFallbackCleanExportCanvas, showToast]);
 
   const handleExportPng = useCallback(() => {
     const saveBlob = (blob: Blob) => {
@@ -900,7 +940,7 @@ export const App: React.FC = () => {
         });
       return;
     }
-    const c = canvasRef.current;
+    const c = buildFallbackCleanExportCanvas();
     if (c) {
       c.toBlob((blob) => {
         if (blob) {
@@ -909,7 +949,7 @@ export const App: React.FC = () => {
         }
       }, "image/png");
     }
-  }, [showToast]);
+  }, [buildFallbackCleanExportCanvas, showToast]);
 
   const buildFallbackContactSheetCanvas = useCallback((): HTMLCanvasElement => {
     const tileW = 360;
@@ -944,7 +984,7 @@ export const App: React.FC = () => {
       const tile = document.createElement("canvas");
       tile.width = tileW;
       tile.height = tileH;
-      drawAnalyticalFallback(tile, tileState);
+      drawAnalyticalFallback(tile, tileState, undefined, null, { suppressOverlays: true });
       sctx?.drawImage(tile, i * tileW, 0);
     }
     return sheet;
@@ -1048,6 +1088,13 @@ export const App: React.FC = () => {
   const handleResetAllScene = useCallback(() => {
     const fresh = createDefaultState();
     setSelectedLightId("key_1");
+    refImageRef.current = null;
+    setRefPhotoName(null);
+    setRefLowConfidence(false);
+    setPinModeActive(false);
+    setPinHighlightUv(null);
+    setPinShadowUv(null);
+    void clearRefPhoto().catch(() => {});
     commitState((s) => ({
       ...fresh,
       ui: {
@@ -1248,6 +1295,9 @@ export const App: React.FC = () => {
       const tag = (e.target as HTMLElement | null)?.tagName ?? "";
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
         return;
+      }
+      if (e.key === "Escape") {
+        setPinModeActive(false);
       }
       const sc = settingsRef.current.shortcuts;
       if (matchesShortcut(e, sc.openSettings)) {
@@ -1457,10 +1507,17 @@ export const App: React.FC = () => {
         return bestIdx;
       }
 
-      const cx = viewW * 0.5;
-      const cy = viewH * 0.5;
+      const vp3d = computeViewport3dRect(
+        viewW,
+        viewH,
+        st.reference.view_mode,
+        st.reference.split_pos,
+        Boolean(refImageRef.current)
+      );
+      const cx = vp3d.x + vp3d.w * 0.5;
+      const cy = vp3d.y + vp3d.h * 0.5;
       const orbitR =
-        Math.min(viewW, viewH) *
+        Math.min(vp3d.w, vp3d.h) *
         0.32 *
         effectiveOrbitRadius(st.camera.distance, st.camera.focal_length_mm);
       let bestIdx = -1;
@@ -1495,16 +1552,23 @@ export const App: React.FC = () => {
       return;
     }
     const l = st.lighting.lights[idx];
+    const vp3d = computeViewport3dRect(
+      viewW,
+      viewH,
+      st.reference.view_mode,
+      st.reference.split_pos,
+      Boolean(refImageRef.current)
+    );
     const orbitR =
-      Math.min(viewW, viewH) *
+      Math.min(vp3d.w, vp3d.h) *
       0.32 *
       effectiveOrbitRadius(st.camera.distance, st.camera.focal_length_mm);
     const p = projectLightToGizmo(
       l,
       st.camera.yaw_deg,
       st.camera.pitch_deg,
-      viewW * 0.5,
-      viewH * 0.5,
+      vp3d.x + vp3d.w * 0.5,
+      vp3d.y + vp3d.h * 0.5,
       orbitR,
       st.camera.flip_h
     );
@@ -1689,16 +1753,26 @@ export const App: React.FC = () => {
           fallbackGizmoRef.current.selectedLightIdx = idx;
           fallbackGizmoRef.current.draggingLightIdx = idx;
           fallbackDragAltRef.current = altHeld && !ctrlHeld;
+          const vp3d = computeViewport3dRect(
+            viewW,
+            viewH,
+            st.reference.view_mode,
+            st.reference.split_pos,
+            Boolean(refImageRef.current)
+          );
+          const vpCx = vp3d.x + vp3d.w * 0.5;
+          const vpCy = vp3d.y + vp3d.h * 0.5;
+          const vpMinDim = Math.min(vp3d.w, vp3d.h);
           const orbitR =
-            Math.min(viewW, viewH) *
+            vpMinDim *
             0.32 *
             effectiveOrbitRadius(st.camera.distance, st.camera.focal_length_mm);
           const proj = projectLightToGizmo(
             st.lighting.lights[idx],
             st.camera.yaw_deg,
             st.camera.pitch_deg,
-            viewW * 0.5,
-            viewH * 0.5,
+            vpCx,
+            vpCy,
             orbitR,
             st.camera.flip_h
           );
@@ -1706,9 +1780,9 @@ export const App: React.FC = () => {
           setSelectedLightId(st.lighting.lights[idx].id);
           if (ctrlHeld && altHeld) {
             const nx =
-              ((xLogical - viewW * 0.5) / (Math.min(viewW, viewH) * 0.24)) *
+              ((xLogical - vpCx) / Math.max(24, vpMinDim * 0.24)) *
               (st.camera.flip_h ? -1 : 1);
-            const ny = -(yLogical - viewH * 0.5) / (Math.min(viewW, viewH) * 0.24);
+            const ny = -(yLogical - vpCy) / Math.max(24, vpMinDim * 0.24);
             const rr = nx * nx + ny * ny;
             if (rr <= 1.2) {
               const nz = Math.sqrt(Math.max(0.05, 1 - Math.min(0.95, rr)));
@@ -1935,8 +2009,15 @@ export const App: React.FC = () => {
           azimuthDeg = sph.azimuthDeg;
           elevationDeg = sph.elevationDeg;
         } else {
+          const vp3d = computeViewport3dRect(
+            viewW,
+            viewH,
+            st.reference.view_mode,
+            st.reference.split_pos,
+            Boolean(refImageRef.current)
+          );
           const orbitR =
-            Math.min(viewW, viewH) *
+            Math.min(vp3d.w, vp3d.h) *
             0.32 *
             effectiveOrbitRadius(st.camera.distance, st.camera.focal_length_mm);
           const nextDir = directSphereLightDir(
@@ -1944,8 +2025,8 @@ export const App: React.FC = () => {
             st.camera.pitch_deg,
             xLogical,
             yLogical,
-            viewW * 0.5,
-            viewH * 0.5,
+            vp3d.x + vp3d.w * 0.5,
+            vp3d.y + vp3d.h * 0.5,
             orbitR,
             st.camera.flip_h,
             fallbackDragBackRef.current
@@ -2613,6 +2694,307 @@ export const App: React.FC = () => {
       });
   };
 
+  const handleUpdateGuides = useCallback(
+    (patch: Partial<GuidesState>, pushUndo = true) => {
+      commitState(
+        (s) => ({
+          ...s,
+          guides: { ...s.guides, ...patch },
+        }),
+        pushUndo
+      );
+    },
+    [commitState]
+  );
+
+  const handleUpdateReference = useCallback(
+    (patch: Partial<ReferencePhotoState>, pushUndo = true) => {
+      if (patch.view_mode === "off") {
+        setPinModeActive(false);
+        setPinHighlightUv(null);
+        setPinShadowUv(null);
+      }
+      commitState(
+        (s) => ({
+          ...s,
+          reference: { ...s.reference, ...patch },
+        }),
+        pushUndo
+      );
+    },
+    [commitState]
+  );
+
+  const handleLoadRefPhotoFile = useCallback(
+    (file: File, fromDrop = false) => {
+      void decodeImageFileToRgba8(file, 2048)
+        .then(async (decoded) => {
+          await loadRefPhotoRgba8(decoded.rgba, decoded.width, decoded.height);
+          refImageRef.current = decoded;
+          setRefPhotoName(file.name);
+          setRefLowConfidence(false);
+          setPinHighlightUv(null);
+          setPinShadowUv(null);
+          const switchedFromSimple = stateRef.current.ui.mode === "simple";
+          commitState((s) => ({
+            ...s,
+            ui: switchedFromSimple ? { ...s.ui, mode: "advanced" } : s.ui,
+            reference: {
+              ...s.reference,
+              view_mode:
+                fromDrop || s.reference.view_mode === "off"
+                  ? "diptych"
+                  : s.reference.view_mode,
+              pan_xy: [0, 0],
+              zoom: 1.0,
+            },
+          }));
+          showToast(
+            switchedFromSimple
+              ? `Loaded Ref Photo: ${file.name} (switched to Advanced)`
+              : `Loaded Ref Photo: ${file.name}`
+          );
+        })
+        .catch((err: unknown) => {
+          showToast(err instanceof Error ? err.message : "Failed to load reference photo");
+        });
+    },
+    [commitState, showToast]
+  );
+
+  const handleClearRefPhoto = useCallback(() => {
+    void clearRefPhoto()
+      .catch(() => {})
+      .finally(() => {
+        refImageRef.current = null;
+        setRefPhotoName(null);
+        setRefLowConfidence(false);
+        setPinModeActive(false);
+        setPinHighlightUv(null);
+        setPinShadowUv(null);
+        commitState((s) => ({
+          ...s,
+          reference: {
+            ...s.reference,
+            view_mode: "off",
+            pan_xy: [0, 0],
+            zoom: 1.0,
+          },
+        }));
+        showToast("Cleared reference photo");
+      });
+  }, [commitState, showToast]);
+
+  const handleResetRefPanZoom = useCallback(() => {
+    commitState((s) => ({
+      ...s,
+      reference: { ...s.reference, pan_xy: [0, 0], zoom: 1.0 },
+    }));
+  }, [commitState]);
+
+  const handleMatchLightAndNotan = useCallback(() => {
+    const img = refImageRef.current;
+    void analyzeRefPhotoLighting(
+      img ? { rgba: img.rgba, width: img.width, height: img.height } : null
+    )
+      .then((a) => {
+        setRefLowConfidence(a.confidence < 0.25);
+        const toHex = (rgb: [number, number, number]) =>
+          `#${rgb.map((v) => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, "0").toUpperCase()).join("")}`;
+        const skyHex = toHex(a.fill_color_srgb);
+        const gndHex = toHex(a.ambient_color_srgb);
+        commitState((s) => {
+          const lights = [...s.lighting.lights];
+          if (lights.length > 0) {
+            lights[0] = {
+              ...lights[0],
+              kelvin: a.key_kelvin,
+              intensity: a.key_intensity,
+              color_mode: "kelvin",
+              tint_rgb: [1, 1, 1],
+            };
+          }
+          const fillIdx = lights.findIndex((l, i) => i > 0 && l.kind === "fill");
+          if (fillIdx >= 0) {
+            lights[fillIdx] = {
+              ...lights[fillIdx],
+              kelvin: a.fill_kelvin,
+              intensity: a.fill_intensity,
+              color_mode: "kelvin",
+              tint_rgb: [1, 1, 1],
+            };
+          } else if (lights.length < 4) {
+            lights.push({
+              id: `fill_${lights.length + 1}`,
+              kind: "fill",
+              azimuth_deg: -55,
+              elevation_deg: 18,
+              distance: 2.5,
+              intensity: a.fill_intensity,
+              kelvin: a.fill_kelvin,
+              color_mode: "kelvin",
+              tint_rgb: [1, 1, 1],
+              area_size: [1.5, 1.5],
+              enabled: true,
+              muted: false,
+              solo: false,
+              casts_shadow: false,
+            });
+          }
+          return {
+            ...s,
+            lighting: {
+              ...s.lighting,
+              active_preset_id: null,
+              lights,
+              hemisphere: {
+                ...s.lighting.hemisphere,
+                enabled: true,
+                sky_hex: skyHex,
+                ground_hex: gndHex,
+                intensity: a.ambient_intensity,
+              },
+              hdri: {
+                ...s.lighting.hdri,
+                intensity: Math.max(0.1, Math.min(1.5, a.ambient_intensity)),
+              },
+            },
+            value_study: {
+              ...s.value_study,
+              notan_threshold_bias: a.notan_threshold_bias,
+            },
+          };
+        });
+        showToast(
+          a.confidence < 0.25
+            ? `Matched Key ${a.key_kelvin}K (low tonal contrast)`
+            : `Matched Light (${a.key_kelvin}K) & Notan Bias`
+        );
+      })
+      .catch((err: unknown) => {
+        showToast(err instanceof Error ? err.message : "Failed to match reference lighting");
+      });
+  }, [commitState, showToast]);
+
+  const handleTogglePinMode = useCallback(() => {
+    setPinModeActive((prev) => {
+      const next = !prev;
+      if (!next) {
+        setPinHighlightUv(null);
+        setPinShadowUv(null);
+      } else {
+        showToast("Click Highlight then Shadow on reference photo");
+      }
+      return next;
+    });
+  }, [showToast]);
+
+  const handlePlaceRefPin = useCallback(
+    (u: number, v: number) => {
+      if (!pinHighlightUv || pinShadowUv) {
+        setPinHighlightUv([u, v]);
+        setPinShadowUv(null);
+        return;
+      }
+      const hUv = pinHighlightUv;
+      const sUv: [number, number] = [u, v];
+      setPinShadowUv(sUv);
+      const st = stateRef.current;
+      // Pass raw screen-space panel UV; core handles flip_h internally without double-mirroring.
+      void estimateKeyFromRefPins(
+        st,
+        hUv[0],
+        hUv[1],
+        sUv[0],
+        sUv[1],
+        st.reference.light_is_rim
+      )
+        .then((est) => {
+          commitState((s) => {
+            const keyId = s.lighting.lights[0]?.id;
+            if (!keyId) return s;
+            return updateLightById(s, keyId, {
+              azimuth_deg: est.azimuthDeg,
+              elevation_deg: est.elevationDeg,
+            });
+          });
+          showToast(
+            `Pinned Key ${Math.round(est.azimuthDeg)}° az · ${Math.round(est.elevationDeg)}° el`
+          );
+        })
+        .catch(() => {});
+    },
+    [commitState, pinHighlightUv, pinShadowUv, showToast]
+  );
+
+  const handleToggleRefRim = useCallback(
+    (isRim: boolean) => {
+      commitState((s) => ({
+        ...s,
+        reference: { ...s.reference, light_is_rim: isRim },
+      }));
+      if (pinModeActive && pinHighlightUv && pinShadowUv) {
+        const nextState: HeliodonState = {
+          ...stateRef.current,
+          reference: { ...stateRef.current.reference, light_is_rim: isRim },
+        };
+        void estimateKeyFromRefPins(
+          nextState,
+          pinHighlightUv[0],
+          pinHighlightUv[1],
+          pinShadowUv[0],
+          pinShadowUv[1],
+          isRim
+        )
+          .then((est) => {
+            commitState((s) => {
+              const keyId = s.lighting.lights[0]?.id;
+              if (!keyId) return s;
+              return updateLightById(s, keyId, {
+                azimuth_deg: est.azimuthDeg,
+                elevation_deg: est.elevationDeg,
+              });
+            });
+          })
+          .catch(() => {});
+      }
+    },
+    [commitState, pinHighlightUv, pinModeActive, pinShadowUv]
+  );
+
+  const handlePanRefPhoto = useCallback(
+    (dxPx: number, dyPx: number, panelW: number, panelH: number) => {
+      commitState((s) => {
+        const signedDx = s.camera.flip_h ? -dxPx : dxPx;
+        const nextX = clampVal(s.reference.pan_xy[0] + signedDx / Math.max(1, panelW), -2, 2);
+        const nextY = clampVal(s.reference.pan_xy[1] + dyPx / Math.max(1, panelH), -2, 2);
+        return {
+          ...s,
+          reference: { ...s.reference, pan_xy: [nextX, nextY] },
+        };
+      }, false);
+    },
+    [commitState]
+  );
+
+  const handleZoomRefPhoto = useCallback(
+    (deltaY: number) => {
+      const clamped = Math.max(-180, Math.min(180, deltaY));
+      const factor = Math.pow(0.9985, clamped);
+      commitState(
+        (s) => ({
+          ...s,
+          reference: {
+            ...s.reference,
+            zoom: clampVal(s.reference.zoom * factor, 0.25, 4.0),
+          },
+        }),
+        false
+      );
+    },
+    [commitState]
+  );
+
   const handleDropFiles = (files: FileList) => {
     const file = files.item(0);
     if (!file) return;
@@ -2622,7 +3004,41 @@ export const App: React.FC = () => {
     } else if (/\.(glb|gltf|obj|fbx)$/.test(lower)) {
       handleImportMeshFile(file);
     } else if (lower.endsWith(".png")) {
-      handleImportPngCardFile(file);
+      if (file.size === 0 || file.size > 32 * 1024 * 1024) {
+        showToast("PNG file must be between 1 byte and 32 MiB");
+        return;
+      }
+      void file
+        .arrayBuffer()
+        .then((buf) => parsePngStateBytes(new Uint8Array(buf)))
+        .then((restored) => {
+          if (restored) {
+            commitState((s) =>
+              normalizeLegacyState({
+                ...restored,
+                ui: {
+                  ...restored.ui,
+                  theme: s.ui.theme,
+                  mode: s.ui.mode,
+                },
+              })
+            );
+            if (
+              restored.lighting.active_preset_id === null &&
+              restored.lighting.warm_key_cool_bounce_lock
+            ) {
+              commitState((s) => applyWarmKeyCoolBounce(s), false);
+            }
+            showToast(`Restored scene from PNG Preset Card (${file.name})`);
+          } else {
+            handleLoadRefPhotoFile(file, true);
+          }
+        })
+        .catch(() => {
+          handleLoadRefPhotoFile(file, true);
+        });
+    } else if (/\.(jpe?g|webp)$/.test(lower)) {
+      handleLoadRefPhotoFile(file, true);
     } else if (lower.endsWith(".json")) {
       handleImportPresetsFile(file);
     } else {
@@ -2881,6 +3297,12 @@ export const App: React.FC = () => {
         windowOpacity={windowOpacity}
         eyedropperActive={eyedropperActive}
         pickedPixel={pickedPixel}
+        hasRefPhoto={refPhotoName !== null}
+        refPhotoName={refPhotoName}
+        refLowConfidence={refLowConfidence}
+        pinModeActive={pinModeActive}
+        pinHighlightUv={pinHighlightUv}
+        pinShadowUv={pinShadowUv}
         canUndo={undoCounts.undo > 0}
         canRedo={undoCounts.redo > 0}
         abActive={abActive}
@@ -2939,9 +3361,12 @@ export const App: React.FC = () => {
           setSettings(nextSettings);
           void saveAppSettings(nextSettings);
         }}
-        onSetMode={(mode) =>
-          commitState((s) => ({ ...s, ui: { ...s.ui, mode } }))
-        }
+        onSetMode={(mode) => {
+          if (mode === "simple") {
+            setPinModeActive(false);
+          }
+          commitState((s) => ({ ...s, ui: { ...s.ui, mode } }));
+        }}
         onSelectAsset={handleSelectAsset}
         onDeleteUserModel={handleDeleteUserModel}
         onImportMeshFile={handleImportMeshFile}
@@ -3028,6 +3453,17 @@ export const App: React.FC = () => {
         onExportContactSheet={handleExportContactSheet}
         onImportPngCardFile={handleImportPngCardFile}
         onDropFiles={handleDropFiles}
+        onUpdateGuides={handleUpdateGuides}
+        onUpdateReference={handleUpdateReference}
+        onLoadRefPhotoFile={(f) => handleLoadRefPhotoFile(f, false)}
+        onClearRefPhoto={handleClearRefPhoto}
+        onResetRefPanZoom={handleResetRefPanZoom}
+        onMatchLightAndNotan={handleMatchLightAndNotan}
+        onTogglePinMode={handleTogglePinMode}
+        onPlaceRefPin={handlePlaceRefPin}
+        onToggleRefRim={handleToggleRefRim}
+        onPanRefPhoto={handlePanRefPhoto}
+        onZoomRefPhoto={handleZoomRefPhoto}
       />
 
       {!compactMode && (

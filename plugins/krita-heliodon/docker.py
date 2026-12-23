@@ -12,6 +12,7 @@ from .atelier_overlays import (
     AtelierValueHud,
     EyedropperStrip,
     GrayCalibrationFrame,
+    GuidesPopover,
     ModelSwitcherPopover,
     PasteRefStrip,
     SamplePreviewStrip,
@@ -1017,6 +1018,7 @@ class HeliodonDocker(KritaDockBase):
         self._model_popover.import_requested.connect(self._on_import_mesh_dialog)
 
         self._studio_menu = StudioMenuPopover(self._stage)
+        self._studio_menu.open_guides.connect(self._open_guides_popover)
         self._studio_menu.toggle_flip_h.connect(self._toggle_flip_h)
         self._studio_menu.toggle_cam_lock.connect(self._toggle_cam_lock)
         self._studio_menu.toggle_invert_orbit_x.connect(self._toggle_invert_orbit_x)
@@ -1027,6 +1029,12 @@ class HeliodonDocker(KritaDockBase):
         self._studio_menu.toggle_ui_mode.connect(self._toggle_ui_mode)
         self._studio_menu.reset_camera.connect(self._on_reset_camera)
         self._studio_menu.reset_scene.connect(self._on_reset_scene)
+
+        self._guides_popover = GuidesPopover(self._stage)
+        self._guides_popover.state_patch_requested.connect(self._on_state_patch)
+        self._guides_popover.fast_param_f32_requested.connect(self._on_fast_param_f32)
+        self._guides_popover.gesture_started.connect(self._on_gesture_started)
+        self._guides_popover.gesture_finished.connect(self._on_gesture_finished)
 
         self._snap_timer = QTimer(self)
         self._snap_timer.setInterval(15)
@@ -1093,9 +1101,11 @@ class HeliodonDocker(KritaDockBase):
 
         self._model_popover.setGeometry(0, 0, w, h)
         self._studio_menu.setGeometry(0, 0, w, h)
+        self._guides_popover.setGeometry(0, 0, w, h)
 
     def _open_model_popover(self) -> None:
         self._studio_menu.hide_popover()
+        self._guides_popover.hide_popover()
         try:
             st = self._bridge.export_state()
             asset_id = str(st.get("asset", {}).get("asset_id", "proc_sphere"))
@@ -1106,6 +1116,7 @@ class HeliodonDocker(KritaDockBase):
 
     def _open_studio_menu(self) -> None:
         self._model_popover.hide_popover()
+        self._guides_popover.hide_popover()
         try:
             st = self._bridge.export_state()
         except FormCoreError:
@@ -1114,6 +1125,16 @@ class HeliodonDocker(KritaDockBase):
             st, self._prefs.value_hud_visible, self._prefs.invert_orbit_x
         )
         self._studio_menu.show_popover()
+
+    def _open_guides_popover(self) -> None:
+        self._model_popover.hide_popover()
+        self._studio_menu.hide_popover()
+        try:
+            st = self._bridge.export_state()
+        except FormCoreError:
+            st = {}
+        self._guides_popover.sync_state(st)
+        self._guides_popover.show_popover()
 
     # ------------------------------------------------------------------
     # State Sync & Persistence
@@ -1197,6 +1218,7 @@ class HeliodonDocker(KritaDockBase):
         self._sheet.set_theme(self._theme)
         self._model_popover.set_theme(self._theme)
         self._studio_menu.set_theme(self._theme)
+        self._guides_popover.set_theme(self._theme)
         if self._canvas_overlay is not None:
             self._canvas_overlay.set_theme_and_mode(self._theme, self._mode)
 
@@ -1260,6 +1282,7 @@ class HeliodonDocker(KritaDockBase):
         self._studio_menu.sync_state(
             state, self._prefs.value_hud_visible, self._prefs.invert_orbit_x
         )
+        self._guides_popover.sync_state(state)
         self._sheet.sync_from_state(state, presets, models)
         self._sheet.set_overlay_active(self._overlay_active)
         if self._canvas_overlay is not None:
@@ -1535,6 +1558,7 @@ class HeliodonDocker(KritaDockBase):
         self._overlay_active = True
         self._model_popover.hide_popover()
         self._studio_menu.hide_popover()
+        self._guides_popover.hide_popover()
         if self._eyedropper_on:
             self._on_eyedropper_closed()
 
@@ -1629,6 +1653,7 @@ class HeliodonDocker(KritaDockBase):
             self._sheet,
             self._model_popover,
             self._studio_menu,
+            self._guides_popover,
         ):
             w.raise_()
 
@@ -1775,6 +1800,13 @@ class HeliodonDocker(KritaDockBase):
                     "shadow_hex": "#2B3242",
                     "estimated_kelvin": 5500,
                 },
+                "guides": {
+                    "loomis_guides_enabled": False,
+                    "loomis_offset_y": 0.0,
+                    "loomis_scale": 1.0,
+                    "perspective_grid_mode": "off",
+                    "grid_opacity": 0.28,
+                },
             }
 
         self._on_state_patch(_reset, True)
@@ -1790,7 +1822,9 @@ class HeliodonDocker(KritaDockBase):
             self._on_reset_camera()
             self._viewport.show_toast("Reset camera view")
         elif cmd == "esc":
-            if self._model_popover.isVisible():
+            if self._guides_popover.isVisible():
+                self._guides_popover.hide_popover()
+            elif self._model_popover.isVisible():
                 self._model_popover.hide_popover()
             elif self._studio_menu.isVisible():
                 self._studio_menu.hide_popover()

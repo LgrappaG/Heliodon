@@ -115,6 +115,7 @@ def test_qpainter_icons_and_brand_render() -> None:
         "camera",
         "reset",
         "sample",
+        "guides",
     ):
         ipm = render_icon_pixmap(name, "#ECEEF0", 16)
         assert not ipm.isNull(), f"Icon {name} failed to render"
@@ -699,6 +700,86 @@ def test_wave1a_turn2_krita_parity_320px_and_matcap_passive() -> None:
             assert docker._top_bar._btn_gizmo.isEnabled()
             assert docker._value_hud._adv_term.isEnabled()
             assert docker._viewport._gizmos_enabled
+        finally:
+            if docker is not None:
+                docker.close()
+                docker._shutdown_bridge()
+            if prev_appdata is None:
+                os.environ.pop("APPDATA", None)
+            else:
+                os.environ["APPDATA"] = prev_appdata
+
+
+def test_wave1b_turn2_krita_guides_320px_and_non_head_guard() -> None:
+    app = _app()
+    from krita_heliodon.atelier_widgets import SemanticTag
+    from krita_heliodon.qt_compat import QLabel
+
+    prev_appdata = os.environ.get("APPDATA")
+    with tempfile.TemporaryDirectory(prefix="heliodon_wave1b_krita_") as tmp_dir:
+        os.environ["APPDATA"] = tmp_dir
+        docker: HeliodonDocker | None = None
+        try:
+            docker = HeliodonDocker()
+            docker.resize(320, 680)
+            docker.show()
+            app.processEvents()
+
+            # 1. Collapsed budget & top bar 320px width stay intact
+            assert docker._top_bar.minimumSizeHint().width() <= 320
+            ratio = (docker._stage.height() - docker._sheet.height() - 38) / docker._stage.height()
+            assert ratio >= 0.78
+
+            # 2. StudioMenuPopover keeps uniform 56x20 SemanticTags & opens GuidesPopover
+            docker._open_studio_menu()
+            app.processEvents()
+            for tag in docker._studio_menu.findChildren(SemanticTag):
+                assert tag.width() == 56 and tag.height() == 20
+
+            docker._studio_menu.hide_popover()
+            docker._open_guides_popover()
+            app.processEvents()
+            gp = docker._guides_popover
+            assert gp.isVisible()
+            assert gp._loomis_chk.isEnabled()
+            assert not gp._loomis_sliders_box.isVisibleTo(gp)
+
+            # Enable 3D Loomis on proc_sphere -> reveals sliders & updates FormCore state
+            gp._loomis_chk.setChecked(True)
+            app.processEvents()
+            assert gp._loomis_sliders_box.isVisibleTo(gp)
+            st = docker._bridge.export_state()
+            assert st["guides"]["loomis_guides_enabled"] is True
+
+            # Switch Perspective -> 2P reveals Opacity slider & updates state
+            gp._persp_seg._buttons["grid_2p"].click()
+            app.processEvents()
+            assert gp._grid_opacity.isVisibleTo(gp)
+            st = docker._bridge.export_state()
+            assert st["guides"]["perspective_grid_mode"] == "grid_2p"
+            assert gp.minimumSizeHint().width() <= 320
+
+            # Switch to non-head primitive -> Loomis toggle disabled + clear hint
+            docker._on_select_asset("proc_box")
+            app.processEvents()
+            assert not gp._loomis_chk.isEnabled()
+            assert gp._loomis_hint.isVisibleTo(gp)
+            assert not docker._sheet._s_loomis_chk.isEnabled()
+
+            # Ensure Simple & all 5 Adv tabs stay <= 320px and have zero Ref Photo / Diptych / Pin H-S UI
+            docker._guides_popover.hide_popover()
+            docker._sheet.set_detent("expanded", docker._stage.height(), animate=False)
+            app.processEvents()
+            assert docker._sheet._simple_scroll.widget().minimumSizeHint().width() <= 320
+            docker._toggle_ui_mode()
+            app.processEvents()
+            for tab_id, page_layout in docker._sheet._tab_pages.items():
+                pw = page_layout.parentWidget()
+                assert pw is not None
+                assert pw.minimumSizeHint().width() <= 320, f"Tab {tab_id} overflowed 320px"
+
+            all_labels = [lbl.text().lower() for lbl in docker.findChildren(QLabel)]
+            assert not any("diptych" in t or "underlay" in t or "pin h" in t for t in all_labels)
         finally:
             if docker is not None:
                 docker.close()

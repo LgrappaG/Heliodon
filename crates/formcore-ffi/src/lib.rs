@@ -17,8 +17,8 @@ use formcore::color::{hex_to_linear_rgb, linear_rgb_to_srgb_u8, srgb_u8_to_hex};
 use formcore::procedural::generate_procedural;
 use formcore::state::{
     is_valid_logical_asset_id, sanitize_asset_id, spherical_to_dir, GoboMode, HdriSource,
-    LightColorMode, LightEntry, LightKind, MaterialPreset, ProjectionMode, SourceApp, TonemapMode,
-    ValueMode,
+    LightColorMode, LightEntry, LightKind, MaterialPreset, PerspectiveGridMode, ProjectionMode,
+    RefViewMode, SourceApp, TonemapMode, ValueMode,
 };
 use formcore::storage::{
     apply_preset_to_state, default_heliodon_data_dir, PresetCategory, PresetFile, PresetSourceApp,
@@ -26,8 +26,10 @@ use formcore::storage::{
 };
 use formcore::uniforms::GizmoUniforms;
 use formcore::{
-    build_gobo_mip_chain_from_png, build_matcap_mip_chain_from_png, encode_rgba8_png,
-    encode_rgba8_png_with_state, parse_png_heliodon_state_with_fallback, pick_pixel_from_rgba8,
+    analyze_ref_photo_lighting_and_value, build_gobo_mip_chain_from_png,
+    build_matcap_mip_chain_from_png, decode_ref_photo_png, downscale_rgba8_max_dim,
+    encode_rgba8_png, encode_rgba8_png_with_state, estimate_key_direction_from_pins,
+    parse_png_heliodon_state_with_fallback, pick_pixel_from_rgba8, prepare_ref_photo_rgba8,
     sample_canvas_rgba8, CpuTextureMipChain, FormCoreEngine, FormMesh, GizmoController,
     HeadlessConfig, HeliodonState, StateController,
 };
@@ -113,6 +115,16 @@ enum PendingTexOp {
     Clear,
 }
 
+#[derive(Clone)]
+enum PendingRefPhotoOp {
+    Upload {
+        width: u32,
+        height: u32,
+        rgba8: Vec<u8>,
+    },
+    Clear,
+}
+
 #[derive(Clone, Copy)]
 enum SnapshotKind {
     SinglePng,
@@ -150,6 +162,8 @@ struct SharedState {
     pending_hdri: Option<HdrImage>,
     pending_gobo: Option<PendingTexOp>,
     pending_matcap: Option<PendingTexOp>,
+    pending_ref_photo: Option<PendingRefPhotoOp>,
+    ref_photo_preview: Option<(u32, u32, Vec<u8>)>,
     gizmo: GizmoController,
     prev_sample_state: Option<HeliodonState>,
     width_px: u32,
@@ -362,6 +376,7 @@ fn render_worker_loop(mut engine: FormCoreEngine, shared: Arc<RenderShared>) {
                 let pending_hdri = guard.pending_hdri.take();
                 let pending_gobo = guard.pending_gobo.take();
                 let pending_matcap = guard.pending_matcap.take();
+                let pending_ref_photo = guard.pending_ref_photo.take();
                 let gizmo_pair: Option<(GizmoUniforms, GizmoUniforms)> =
                     if state.ui.gizmos_visible && state.material.preset != MaterialPreset::MatCap
                     {
@@ -379,6 +394,7 @@ fn render_worker_loop(mut engine: FormCoreEngine, shared: Arc<RenderShared>) {
                     pending_hdri,
                     pending_gobo,
                     pending_matcap,
+                    pending_ref_photo,
                     gizmo_pair,
                     guard.width_px,
                     guard.height_px,
@@ -544,6 +560,7 @@ fn render_worker_loop(mut engine: FormCoreEngine, shared: Arc<RenderShared>) {
             pending_hdri,
             pending_gobo,
             pending_matcap,
+            pending_ref_photo,
             gizmo_pair,
             width,
             height,
@@ -580,6 +597,23 @@ fn render_worker_loop(mut engine: FormCoreEngine, shared: Arc<RenderShared>) {
                 };
                 if let Err(e) = res {
                     set_last_error(&shared, format!("MatCap upload failed: {e}"));
+                    continue;
+                }
+            }
+            if let Some(op) = pending_ref_photo {
+                let res = match op {
+                    PendingRefPhotoOp::Upload {
+                        width: rw,
+                        height: rh,
+                        rgba8,
+                    } => engine.load_ref_photo_rgba8(rw, rh, &rgba8).map(|_| ()),
+                    PendingRefPhotoOp::Clear => {
+                        engine.clear_ref_photo();
+                        Ok(())
+                    }
+                };
+                if let Err(e) = res {
+                    set_last_error(&shared, format!("Ref photo upload failed: {e}"));
                     continue;
                 }
             }
@@ -745,6 +779,8 @@ pub unsafe extern "C" fn fc_create_offscreen(
                 pending_hdri: None,
                 pending_gobo: None,
                 pending_matcap: None,
+                pending_ref_photo: None,
+                ref_photo_preview: None,
                 gizmo: GizmoController::default(),
                 prev_sample_state: None,
                 width_px,
@@ -1312,6 +1348,14 @@ pub unsafe extern "C" fn fc_set_param_f32(ctx: *mut FcContext, param_id: u32, va
             26 => guard.controller.state_mut().material.hair_anisotropy = value.clamp(0.0, 1.0),
             27 => guard.controller.state_mut().material.cloth_sheen = value.clamp(0.0, 1.0),
             28 => guard.controller.state_mut().material.ceramic_clearcoat = value.clamp(0.0, 1.0),
+            29 => guard.controller.state_mut().guides.loomis_offset_y = value.clamp(-0.5, 0.5),
+            30 => guard.controller.state_mut().guides.loomis_scale = value.clamp(0.5, 1.6),
+            31 => guard.controller.state_mut().guides.grid_opacity = value.clamp(0.0, 1.0),
+            32 => guard.controller.state_mut().reference.opacity = value.clamp(0.0, 1.0),
+            33 => guard.controller.state_mut().reference.split_pos = value.clamp(0.20, 0.80),
+            34 => guard.controller.state_mut().reference.pan_xy[0] = value.clamp(-2.0, 2.0),
+            35 => guard.controller.state_mut().reference.pan_xy[1] = value.clamp(-2.0, 2.0),
+            36 => guard.controller.state_mut().reference.zoom = value.clamp(0.25, 4.0),
             _ => return Err((FcStatus::ErrInvalidArg, format!("unknown f32 param {param_id}"))),
         }
         guard.render_requested = true;
@@ -1400,6 +1444,19 @@ pub unsafe extern "C" fn fc_set_param_u32(ctx: *mut FcContext, param_id: u32, va
                 }
                 g.controller.state_mut().material.matcap_preset_id = value;
             }
+            122 => g.controller.state_mut().guides.loomis_guides_enabled = value != 0,
+            123 => {
+                g.controller.state_mut().guides.perspective_grid_mode =
+                    PerspectiveGridMode::from_u32(value)
+                        .ok_or_else(|| (FcStatus::ErrInvalidArg, "invalid perspective grid mode".into()))?;
+            }
+            124 => {
+                g.controller.state_mut().reference.view_mode = RefViewMode::from_u32(value)
+                    .ok_or_else(|| (FcStatus::ErrInvalidArg, "invalid ref view mode".into()))?;
+            }
+            125 => g.controller.state_mut().reference.filter_enabled = value != 0,
+            126 => g.controller.state_mut().reference.lock_pan_zoom = value != 0,
+            127 => g.controller.state_mut().reference.light_is_rim = value != 0,
             _ => return Err((FcStatus::ErrInvalidArg, format!("unknown u32 param {param_id}"))),
         }
         g.render_requested = true;
@@ -3557,6 +3614,205 @@ pub unsafe extern "C" fn fc_export_png_with_state(
         )?;
         // SAFETY: `out_png_bytes` and `out_len` verified non-null.
         unsafe { write_owned_bytes(png_bytes, out_png_bytes, out_len) };
+        Ok(())
+    })
+}
+
+fn queue_ref_photo_rgba(
+    ctx_ref: &FcContext,
+    w_gpu: u32,
+    h_gpu: u32,
+    rgba_gpu: Vec<u8>,
+) -> Result<(), (FcStatus, String)> {
+    let preview = downscale_rgba8_max_dim(&rgba_gpu, w_gpu, h_gpu, 256)
+        .map_err(|e| (FcStatus::ErrInvalidArg, e))?;
+    let mut guard = ctx_ref
+        .shared
+        .state
+        .lock()
+        .map_err(|_| (FcStatus::ErrPanicCaught, "state lock poisoned".into()))?;
+    guard.ref_photo_preview = Some(preview);
+    guard.pending_ref_photo = Some(PendingRefPhotoOp::Upload {
+        width: w_gpu,
+        height: h_gpu,
+        rgba8: rgba_gpu,
+    });
+    guard.render_requested = true;
+    ctx_ref.shared.wake.notify_one();
+    Ok(())
+}
+
+/// Decodes a reference photo PNG and uploads it to the GPU texture (downscaled <= 2048px).
+///
+/// # Safety
+/// `ctx` must be live; `png_bytes` must be readable for `png_len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn fc_load_ref_photo_png(
+    ctx: *mut FcContext,
+    png_bytes: *const u8,
+    png_len: usize,
+) -> FcStatus {
+    catch_status(ctx, || {
+        if ctx.is_null() || png_bytes.is_null() {
+            return Err((FcStatus::ErrNullPtr, "null pointer in fc_load_ref_photo_png".into()));
+        }
+        if png_len == 0 || png_len > isize::MAX as usize {
+            return Err((FcStatus::ErrInvalidArg, "invalid png_len in fc_load_ref_photo_png".into()));
+        }
+        // SAFETY: `png_bytes` is readable for `png_len` bytes (`<= isize::MAX`).
+        let slice = unsafe { std::slice::from_raw_parts(png_bytes, png_len) };
+        let (w_gpu, h_gpu, rgba_gpu) =
+            decode_ref_photo_png(slice).map_err(|e| (FcStatus::ErrInvalidArg, e))?;
+        // SAFETY: `ctx` verified non-null.
+        let ctx_ref = unsafe { &*ctx };
+        queue_ref_photo_rgba(ctx_ref, w_gpu, h_gpu, rgba_gpu)
+    })
+}
+
+/// Uploads raw sRGB RGBA8 reference photo pixels to the GPU texture (downscaled <= 2048px).
+///
+/// # Safety
+/// `ctx` must be live; `rgba8` must be readable for `width * height * 4` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn fc_load_ref_photo_rgba(
+    ctx: *mut FcContext,
+    rgba8: *const u8,
+    width: u32,
+    height: u32,
+) -> FcStatus {
+    catch_status(ctx, || {
+        if ctx.is_null() || rgba8.is_null() {
+            return Err((FcStatus::ErrNullPtr, "null pointer in fc_load_ref_photo_rgba".into()));
+        }
+        let len = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| (FcStatus::ErrInvalidArg, "overflow in ref photo dimensions".into()))?;
+        if len == 0 || len > isize::MAX as usize {
+            return Err((FcStatus::ErrInvalidArg, "invalid ref photo dimensions".into()));
+        }
+        // SAFETY: Caller guarantees `rgba8` is readable for `len` bytes.
+        let slice = unsafe { std::slice::from_raw_parts(rgba8, len) };
+        let (w_gpu, h_gpu, rgba_gpu) =
+            prepare_ref_photo_rgba8(width, height, slice).map_err(|e| (FcStatus::ErrInvalidArg, e))?;
+        // SAFETY: `ctx` verified non-null.
+        let ctx_ref = unsafe { &*ctx };
+        queue_ref_photo_rgba(ctx_ref, w_gpu, h_gpu, rgba_gpu)
+    })
+}
+
+/// Clears the loaded GPU reference photo texture and CPU preview copy.
+///
+/// # Safety
+/// `ctx` must be a live `FcContext` pointer.
+#[no_mangle]
+pub unsafe extern "C" fn fc_clear_ref_photo(ctx: *mut FcContext) -> FcStatus {
+    catch_status(ctx, || {
+        if ctx.is_null() {
+            return Err((FcStatus::ErrNullPtr, "ctx is null".into()));
+        }
+        // SAFETY: `ctx` verified non-null.
+        let ctx_ref = unsafe { &*ctx };
+        let mut guard = ctx_ref
+            .shared
+            .state
+            .lock()
+            .map_err(|_| (FcStatus::ErrPanicCaught, "state lock poisoned".into()))?;
+        guard.ref_photo_preview = None;
+        guard.pending_ref_photo = Some(PendingRefPhotoOp::Clear);
+        guard.render_requested = true;
+        ctx_ref.shared.wake.notify_one();
+        Ok(())
+    })
+}
+
+/// Runs zero-ML OKLab Key/Fill/Ambient + Notan bias analysis on the CPU preview copy (no GPU readback).
+///
+/// # Safety
+/// `ctx` must be live; `out_buf` must be null or writable for `buf_len` bytes; `out_written` valid or null.
+#[no_mangle]
+pub unsafe extern "C" fn fc_analyze_ref_photo(
+    ctx: *const FcContext,
+    out_buf: *mut c_char,
+    buf_len: usize,
+    out_written: *mut usize,
+) -> FcStatus {
+    catch_status(ctx, || {
+        if ctx.is_null() {
+            return Err((FcStatus::ErrNullPtr, "ctx is null".into()));
+        }
+        // SAFETY: `ctx` verified non-null.
+        let ctx_ref = unsafe { &*ctx };
+        let (pw, ph, preview) = {
+            let guard = ctx_ref
+                .shared
+                .state
+                .lock()
+                .map_err(|_| (FcStatus::ErrPanicCaught, "state lock poisoned".into()))?;
+            guard
+                .ref_photo_preview
+                .clone()
+                .ok_or_else(|| (FcStatus::ErrAssetNotFound, "no reference photo loaded".into()))?
+        };
+        let analysis = analyze_ref_photo_lighting_and_value(&preview, pw, ph)
+            .map_err(|e| (FcStatus::ErrInvalidArg, e.to_string()))?;
+        let json = serde_json::to_string(&analysis)
+            .map_err(|e| (FcStatus::ErrJsonParse, e.to_string()))?;
+        // SAFETY: Buffer validation occurs inside `write_utf8_buf`.
+        unsafe { write_utf8_buf(&json, out_buf, buf_len, out_written) }
+    })
+}
+
+/// Estimates camera-relative Heliodon Key Light `(azimuth_deg, elevation_deg)` from `[0, 1]` Highlight & Shadow pins.
+///
+/// # Safety
+/// `ctx`, `out_azimuth_deg`, and `out_elevation_deg` must be valid non-null pointers.
+#[no_mangle]
+pub unsafe extern "C" fn fc_estimate_key_from_pins(
+    ctx: *const FcContext,
+    highlight_u: f32,
+    highlight_v: f32,
+    shadow_u: f32,
+    shadow_v: f32,
+    is_rim: bool,
+    out_azimuth_deg: *mut f32,
+    out_elevation_deg: *mut f32,
+) -> FcStatus {
+    catch_status(ctx, || {
+        if ctx.is_null() || out_azimuth_deg.is_null() || out_elevation_deg.is_null() {
+            return Err((FcStatus::ErrNullPtr, "null pointer in fc_estimate_key_from_pins".into()));
+        }
+        if !highlight_u.is_finite()
+            || !highlight_v.is_finite()
+            || !shadow_u.is_finite()
+            || !shadow_v.is_finite()
+        {
+            return Err((FcStatus::ErrInvalidArg, "non-finite pin coordinates".into()));
+        }
+        // SAFETY: `ctx` verified non-null.
+        let ctx_ref = unsafe { &*ctx };
+        let (yaw_deg, pitch_deg, flip_h) = {
+            let guard = ctx_ref
+                .shared
+                .state
+                .lock()
+                .map_err(|_| (FcStatus::ErrPanicCaught, "state lock poisoned".into()))?;
+            let cam = &guard.controller.state().camera;
+            (cam.yaw_deg, cam.pitch_deg, cam.flip_h)
+        };
+        let est = estimate_key_direction_from_pins(
+            [highlight_u, highlight_v],
+            [shadow_u, shadow_v],
+            yaw_deg,
+            pitch_deg,
+            flip_h,
+            is_rim,
+        );
+        // SAFETY: Output pointers verified non-null.
+        unsafe {
+            *out_azimuth_deg = est.azimuth_deg;
+            *out_elevation_deg = est.elevation_deg;
+        }
         Ok(())
     })
 }

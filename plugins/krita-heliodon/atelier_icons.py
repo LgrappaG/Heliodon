@@ -337,6 +337,15 @@ def render_icon_pixmap(name: str, color_hex: str, size: int = 16) -> QPixmap:
         p.drawLine(pt(8, 16), pt(4, 12))
         p.drawLine(pt(16, 8), pt(20, 12))
         p.drawLine(pt(16, 16), pt(20, 12))
+    elif name == "guides":
+        p.drawEllipse(QRectF(5.0 * sc, 4.0 * sc, 14.0 * sc, 14.0 * sc))
+        brow = QPainterPath(pt(5.0, 11.0))
+        brow.quadTo(pt(12.0, 13.5), pt(19.0, 11.0))
+        p.drawPath(brow)
+        meridian = QPainterPath(pt(12.0, 4.0))
+        meridian.quadTo(pt(14.5, 11.0), pt(12.0, 18.0))
+        p.drawPath(meridian)
+        p.drawLine(pt(3.0, 20.0), pt(21.0, 20.0))
 
     p.end()
     return pm

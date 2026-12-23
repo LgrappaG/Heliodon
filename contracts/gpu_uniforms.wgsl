@@ -71,6 +71,21 @@ const GIZMO_STATE_MUTED: u32      = 8u;
 const GIZMO_STATE_SOLO: u32       = 16u;
 const GIZMO_STATE_SHOW_GAUGE: u32 = 32u;
 
+// Reference photo view modes (PostProcessUniforms.ref_modes.x)
+const REF_VIEW_OFF: u32      = 0u;
+const REF_VIEW_UNDERLAY: u32 = 1u;
+const REF_VIEW_OVERLAY: u32  = 2u;
+const REF_VIEW_DIPTYCH: u32  = 3u;
+
+// Reference photo bitflags (PostProcessUniforms.ref_modes.y)
+const REF_FLAG_FILTER_TOO: u32 = 1u;
+const REF_FLAG_HAS_TEX: u32    = 2u;
+const REF_FLAG_FLIP_H: u32     = 4u;
+
+// 3D guide pass mode (GuideUniforms.guide_meta.x)
+const GUIDE_PASS_FRONT: u32 = 0u;
+const GUIDE_PASS_BACK: u32  = 1u;
+
 // Rig tier (SkinningUniforms.skin_meta.y)
 const RIG_TIER_STATIC_TURNTABLE: u32 = 0u;
 const RIG_TIER_SKINNED_64: u32       = 1u;
@@ -123,13 +138,16 @@ struct MaterialUniforms {
     params1: vec4<f32>,              // offset 80 (16B): polymorphic per-preset secondary params
 };
 
-// Total size: 80 bytes (5 * 16)
+// Total size: 128 bytes (8 * 16)
 struct PostProcessUniforms {
-    backdrop_color_alpha: vec4<f32>,    // offset 0  (16B): xyz=linear_backdrop_rgb, w=transparent_export_flag(0/1)
-    value_notan_params: vec4<f32>,      // offset 16 (16B): x=notan_threshold_bias, y=terminator_width_px, z=terminator_opacity, w=squint_amount
-    terminator_color_squint: vec4<f32>, // offset 32 (16B): xyz=linear_terminator_rgb, w=squint_contrast_boost
-    modes_packed: vec4<u32>,            // offset 48 (16B): x=tonemap_mode, y=value_mode, z=overlay_flags, w=output_needs_srgb_encode
-    resolution_info: vec4<f32>,         // offset 64 (16B): x=w_px, y=h_px, z=1/w_px, w=1/h_px
+    backdrop_color_alpha: vec4<f32>,    // offset 0   (16B): xyz=linear_backdrop_rgb, w=transparent_export_flag(0/1)
+    value_notan_params: vec4<f32>,      // offset 16  (16B): x=notan_threshold_bias, y=terminator_width_px, z=terminator_opacity, w=squint_amount
+    terminator_color_squint: vec4<f32>, // offset 32  (16B): xyz=linear_terminator_rgb, w=squint_contrast_boost
+    modes_packed: vec4<u32>,            // offset 48  (16B): x=tonemap_mode, y=value_mode, z=overlay_flags, w=output_needs_srgb_encode
+    resolution_info: vec4<f32>,         // offset 64  (16B): x=w_px, y=h_px, z=1/w_px, w=1/h_px
+    ref_params0: vec4<f32>,             // offset 80  (16B): x=opacity, y=split_pos, z=zoom, w=tex_aspect
+    ref_params1: vec4<f32>,             // offset 96  (16B): x=pan_x, y=pan_y, z=viewport_aspect, w=reserved
+    ref_modes: vec4<u32>,               // offset 112 (16B): x=view_mode, y=ref_flags, z=reserved0, w=reserved1
 };
 
 // Total size: 32 bytes (2 * 16)
@@ -156,4 +174,10 @@ struct GizmoLightGpu {
 struct GizmoUniforms {
     gizmos: array<GizmoLightGpu, 4>, // offset 0   (256B)
     gizmo_meta: vec4<u32>,           // offset 256 (16B): x=count(0..4), y=pass_mode(0=front,1=occluded_back), z=reserved0, w=reserved1
+};
+
+// Total size: 32 bytes (2 * 16)
+struct GuideUniforms {
+    guide_meta: vec4<u32>,   // offset 0  (16B): x=pass_mode(0=front,1=back), y=reserved0, z=reserved1, w=reserved2
+    guide_params: vec4<f32>, // offset 16 (16B): x=front_alpha_scale, y=back_alpha_scale, z=depth_bias, w=reserved
 };

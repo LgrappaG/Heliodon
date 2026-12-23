@@ -20,9 +20,11 @@ use formcore::storage::{
 };
 use formcore::uniforms::{GizmoUniforms, SkinningUniforms};
 use formcore::{
-    build_gobo_mip_chain_from_png, build_matcap_mip_chain_from_png, encode_rgba8_png_with_state,
-    parse_png_heliodon_state_with_fallback, CpuTextureMipChain, FormCoreEngine, FormMesh,
-    GizmoController, HeadlessConfig, HeliodonState, StateController, SurfaceTargetProfile,
+    analyze_ref_photo_lighting_and_value, build_gobo_mip_chain_from_png,
+    build_matcap_mip_chain_from_png, downscale_rgba8_max_dim, encode_rgba8_png_with_state,
+    estimate_key_direction_from_pins, parse_png_heliodon_state_with_fallback,
+    prepare_ref_photo_rgba8, CpuTextureMipChain, FormCoreEngine, FormMesh, GizmoController,
+    HeadlessConfig, HeliodonState, RefLightAnalysis, StateController, SurfaceTargetProfile,
 };
 use formcore_io::{
     build_skinned_matrices, import_mesh_from_file_with_budget, load_asset_from_manifest,
@@ -180,12 +182,22 @@ struct CachedHandEval {
     eval: Arc<HandEvalOutput>,
 }
 
+struct CachedRefPhoto {
+    width: u32,
+    height: u32,
+    rgba8: Arc<Vec<u8>>,
+    preview_w: u32,
+    preview_h: u32,
+    preview_rgba8: Arc<Vec<u8>>,
+}
+
 struct InnerState {
     engine: Mutex<Option<FormCoreEngine>>,
     current_asset_id: Mutex<String>,
     cached_mesh: Mutex<Arc<FormMesh>>,
     cached_custom_gobo: Mutex<Option<Arc<CpuTextureMipChain>>>,
     cached_custom_matcap: Mutex<Option<Arc<CpuTextureMipChain>>>,
+    cached_ref_photo: Mutex<Option<CachedRefPhoto>>,
     cached_rig_map: Mutex<Option<RigBoneMap>>,
     cached_hand_rig: Mutex<Option<Arc<HandRigSkeleton>>>,
     cached_hand_eval: Mutex<Option<CachedHandEval>>,
@@ -225,6 +237,7 @@ impl AppState {
             cached_mesh: Mutex::new(default_mesh),
             cached_custom_gobo: Mutex::new(None),
             cached_custom_matcap: Mutex::new(None),
+            cached_ref_photo: Mutex::new(None),
             cached_rig_map: Mutex::new(None),
             cached_hand_rig: Mutex::new(None),
             cached_hand_eval: Mutex::new(None),
@@ -299,6 +312,11 @@ fn ensure_engine<'a>(
         if let Ok(matcap) = inner.cached_custom_matcap.lock() {
             if let Some(ref chain) = *matcap {
                 let _ = engine.set_custom_matcap_mips(chain);
+            }
+        }
+        if let Ok(ref_photo) = inner.cached_ref_photo.lock() {
+            if let Some(ref cached) = *ref_photo {
+                let _ = engine.load_ref_photo_rgba8(cached.width, cached.height, &cached.rgba8);
             }
         }
         *guard = Some(engine);
@@ -1803,6 +1821,158 @@ async fn import_matcap_png_bytes(
     .map_err(|e| e.to_string())?
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RefPhotoLoadedDto {
+    width: u32,
+    height: u32,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct KeyFromPinsDto {
+    azimuth_deg: f32,
+    elevation_deg: f32,
+}
+
+#[tauri::command]
+async fn load_ref_photo_rgba8(
+    state: tauri::State<'_, AppState>,
+    request: Request<'_>,
+) -> Result<RefPhotoLoadedDto, String> {
+    let bytes: Vec<u8> = match request.body() {
+        InvokeBody::Raw(raw) => raw.clone(),
+        InvokeBody::Json(_) => {
+            return Err("expected raw binary upload body for load_ref_photo_rgba8".to_string());
+        }
+    };
+    let width = header_str(&request, "x-ref-width")
+        .and_then(|s| s.parse::<u32>().ok())
+        .ok_or_else(|| "missing or invalid x-ref-width header".to_string())?;
+    let height = header_str(&request, "x-ref-height")
+        .and_then(|s| s.parse::<u32>().ok())
+        .ok_or_else(|| "missing or invalid x-ref-height header".to_string())?;
+
+    let inner = Arc::clone(&state.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        if width == 0 || height == 0 || width > MAX_RENDER_DIM || height > MAX_RENDER_DIM {
+            return Err(format!("reference photo dimensions {width}x{height} out of bounds"));
+        }
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| "reference photo byte size overflow".to_string())?;
+        if bytes.is_empty() || bytes.len() > MAX_IPC_UPLOAD_BYTES || bytes.len() != expected {
+            return Err("reference photo RGBA8 byte length mismatch".to_string());
+        }
+
+        let (gpu_w, gpu_h, gpu_rgba) = prepare_ref_photo_rgba8(width, height, &bytes)?;
+        let (prev_w, prev_h, prev_rgba) = downscale_rgba8_max_dim(&gpu_rgba, gpu_w, gpu_h, 256)?;
+        let gpu_arc = Arc::new(gpu_rgba);
+        let prev_arc = Arc::new(prev_rgba);
+
+        {
+            let mut engine_guard = lock_engine_recover(&inner.engine);
+            let engine = ensure_engine(&mut engine_guard, &inner)?;
+            engine
+                .load_ref_photo_rgba8(gpu_w, gpu_h, &gpu_arc)
+                .map_err(|e| e.to_string())?;
+        }
+        if let Ok(mut cached) = inner.cached_ref_photo.lock() {
+            *cached = Some(CachedRefPhoto {
+                width: gpu_w,
+                height: gpu_h,
+                rgba8: gpu_arc,
+                preview_w: prev_w,
+                preview_h: prev_h,
+                preview_rgba8: prev_arc,
+            });
+        }
+        Ok(RefPhotoLoadedDto {
+            width: gpu_w,
+            height: gpu_h,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn clear_ref_photo(state: tauri::State<'_, AppState>) -> Result<(), String> {
+    let inner = Arc::clone(&state.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Ok(mut cached) = inner.cached_ref_photo.lock() {
+            *cached = None;
+        }
+        let mut engine_guard = lock_engine_recover(&inner.engine);
+        if let Some(ref mut engine) = *engine_guard {
+            engine.clear_ref_photo();
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn analyze_ref_photo_lighting(
+    state: tauri::State<'_, AppState>,
+) -> Result<RefLightAnalysis, String> {
+    let inner = Arc::clone(&state.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        let (pw, ph, preview) = {
+            let guard = inner
+                .cached_ref_photo
+                .lock()
+                .map_err(|_| "ref photo cache lock poisoned".to_string())?;
+            let Some(ref cached) = *guard else {
+                return Err("no reference photo loaded".to_string());
+            };
+            (cached.preview_w, cached.preview_h, Arc::clone(&cached.preview_rgba8))
+        };
+        analyze_ref_photo_lighting_and_value(&preview, pw, ph).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn estimate_key_from_ref_pins(
+    state: tauri::State<'_, AppState>,
+    state_json: String,
+    highlight_u: f32,
+    highlight_v: f32,
+    shadow_u: f32,
+    shadow_v: f32,
+    is_rim: bool,
+) -> Result<KeyFromPinsDto, String> {
+    if !highlight_u.is_finite()
+        || !highlight_v.is_finite()
+        || !shadow_u.is_finite()
+        || !shadow_v.is_finite()
+    {
+        return Err("pin coordinates must be finite".to_string());
+    }
+    let inner = Arc::clone(&state.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        let parsed = parse_state_cached(&inner, &state_json)?;
+        let est = estimate_key_direction_from_pins(
+            [highlight_u, highlight_v],
+            [shadow_u, shadow_v],
+            parsed.camera.yaw_deg,
+            parsed.camera.pitch_deg,
+            parsed.camera.flip_h,
+            is_rim,
+        );
+        Ok(KeyFromPinsDto {
+            azimuth_deg: est.azimuth_deg,
+            elevation_deg: est.elevation_deg,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 async fn clear_matcap_png(state: tauri::State<'_, AppState>) -> Result<(), String> {
     let inner = Arc::clone(&state.0);
@@ -2136,6 +2306,10 @@ pub fn run() {
             clear_gobo_png,
             import_matcap_png_bytes,
             clear_matcap_png,
+            load_ref_photo_rgba8,
+            clear_ref_photo,
+            analyze_ref_photo_lighting,
+            estimate_key_from_ref_pins,
             parse_png_state_bytes,
             set_always_on_top,
             set_compact_mode,
@@ -2174,4 +2348,137 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running Heliodon Studio");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use formcore::state::{PerspectiveGridMode, RefViewMode};
+
+    #[test]
+    fn test_cached_ref_photo_survives_engine_reinit_and_export_stays_clean() {
+        let app_state = AppState::new();
+        let inner = Arc::clone(&app_state.0);
+
+        let mut cyan = Vec::with_capacity(64 * 64 * 4);
+        for _ in 0..(64 * 64) {
+            cyan.extend_from_slice(&[20, 220, 240, 255]);
+        }
+        {
+            let mut cached = inner.cached_ref_photo.lock().unwrap();
+            *cached = Some(CachedRefPhoto {
+                width: 64,
+                height: 64,
+                rgba8: Arc::new(cyan.clone()),
+                preview_w: 64,
+                preview_h: 64,
+                preview_rgba8: Arc::new(cyan),
+            });
+        }
+
+        {
+            let mut eng_guard = lock_engine_recover(&inner.engine);
+            let eng = ensure_engine(&mut eng_guard, &inner).expect("engine init");
+            assert!(eng.has_ref_photo(), "cached ref photo must upload on init");
+            *eng_guard = None;
+        }
+        {
+            let mut eng_guard = lock_engine_recover(&inner.engine);
+            let eng = ensure_engine(&mut eng_guard, &inner).expect("engine re-init");
+            assert!(eng.has_ref_photo(), "cached ref photo must survive engine drop/re-init");
+        }
+
+        let mut st = HeliodonState::default();
+        st.reference.view_mode = RefViewMode::Diptych;
+        st.reference.split_pos = 0.5;
+        st.guides.loomis_guides_enabled = true;
+        st.guides.perspective_grid_mode = PerspectiveGridMode::Grid2p;
+        let state_json = st.to_json_string().unwrap();
+
+        let png_trans = render_png_internal(&inner, &state_json, 160, 160, true).unwrap();
+        let (wt, ht, buf_t) = formcore::decode_ref_photo_png(&png_trans).unwrap();
+        assert_eq!((wt, ht), (160, 160));
+        assert_eq!(&buf_t[0..4], &[0, 0, 0, 0], "transparent export corner must have alpha=0");
+        let center_idx = ((80 * 160 + 80) * 4) as usize;
+        assert_eq!(buf_t[center_idx + 3], 255, "transparent export must center 3D sphere");
+
+        let png_opaque = render_png_internal(&inner, &state_json, 160, 160, false).unwrap();
+        let (wo, ho, buf_o) = formcore::decode_ref_photo_png(&png_opaque).unwrap();
+        assert_eq!((wo, ho), (160, 160));
+        assert!(buf_o[2] < 45, "opaque export corner must not leak cyan ref photo: {:?}", &buf_o[0..4]);
+    }
+
+    #[test]
+    fn test_ref_analysis_and_pin_flip_h_no_double_mirror() {
+        let mut img = Vec::with_capacity(64 * 64 * 4);
+        for y in 0..64 {
+            for _x in 0..64 {
+                let rgb = if y < 32 { [240, 210, 180] } else { [36, 46, 72] };
+                img.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+            }
+        }
+        let analysis = analyze_ref_photo_lighting_and_value(&img, 64, 64).unwrap();
+        assert!(analysis.confidence >= 0.25);
+
+        let front = estimate_key_direction_from_pins([0.75, 0.35], [0.25, 0.65], 0.0, 0.0, false, false);
+        let flipped = estimate_key_direction_from_pins([0.75, 0.35], [0.25, 0.65], 0.0, 0.0, true, false);
+        assert!(front.azimuth_deg > 10.0);
+        assert!(flipped.azimuth_deg < -10.0, "raw UV + flip_h=true must mirror azimuth once, got {}", flipped.azimuth_deg);
+    }
+
+    #[test]
+    fn test_render_loomis_calibration_models() {
+        let app_state = AppState::new();
+        let inner = Arc::clone(&app_state.0);
+        let dump_dir = std::env::var_os("HELIODON_DUMP_LOOMIS_DIR").map(PathBuf::from);
+        if let Some(ref dir) = dump_dir {
+            let _ = std::fs::create_dir_all(dir);
+        }
+
+        let mut eng_guard = lock_engine_recover(&inner.engine);
+        let eng = ensure_engine(&mut eng_guard, &inner).expect("headless GPU engine");
+
+        for asset_id in ["model1", "model2", "model3", "model4", "model5", "proc_sphere"] {
+            let (mesh, _, _) = load_asset_fast(&inner, asset_id).expect("load asset");
+            eng.set_mesh_shared(mesh).expect("upload mesh");
+
+            let mut st = HeliodonState::default();
+            st.asset.asset_id = asset_id.to_string();
+            st.camera.yaw_deg = 22.0;
+            st.camera.pitch_deg = 6.0;
+            st.camera.distance = 3.2;
+            st.guides.loomis_guides_enabled = true;
+            st.guides.perspective_grid_mode = PerspectiveGridMode::Grid2p;
+
+            let mut base_st = st.clone();
+            base_st.guides.loomis_guides_enabled = false;
+            base_st.guides.perspective_grid_mode = PerspectiveGridMode::Off;
+
+            let base_f = eng.render_to_rgba8(&base_st, 384, 384, false).unwrap();
+            let guide_f = eng.render_to_rgba8(&st, 384, 384, false).unwrap();
+            let diff_px = base_f
+                .rgba8
+                .chunks_exact(4)
+                .zip(guide_f.rgba8.chunks_exact(4))
+                .filter(|(a, b)| {
+                    (a[0] as i32 - b[0] as i32).abs() > 8
+                        || (a[1] as i32 - b[1] as i32).abs() > 8
+                        || (a[2] as i32 - b[2] as i32).abs() > 8
+                })
+                .count();
+            assert!(diff_px >= 120, "{asset_id} must render Loomis+Grid pixels, got {diff_px}");
+
+            if let Some(ref dir) = dump_dir {
+                let png_bytes = formcore::encode_rgba8_png(guide_f.width, guide_f.height, &guide_f.rgba8).unwrap();
+                std::fs::write(dir.join(format!("loomis_{asset_id}.png")), png_bytes).unwrap();
+                if asset_id == "model4" {
+                    let mut st_front = st.clone();
+                    st_front.camera.yaw_deg = -68.0;
+                    let front_f = eng.render_to_rgba8(&st_front, 384, 384, false).unwrap();
+                    let front_png = formcore::encode_rgba8_png(front_f.width, front_f.height, &front_f.rgba8).unwrap();
+                    std::fs::write(dir.join("loomis_model4_front34.png"), front_png).unwrap();
+                }
+            }
+        }
+    }
 }

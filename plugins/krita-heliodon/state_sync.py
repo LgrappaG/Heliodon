@@ -233,9 +233,22 @@ VALUE_MODES_ADV: tuple[tuple[str, str], ...] = (
 )
 
 LIGHT_KINDS: tuple[str, ...] = ("key", "fill", "rim", "area", "point")
+PERSPECTIVE_GRID_MODES: tuple[tuple[str, str], ...] = (
+    ("off", "Off"),
+    ("horizon", "Horiz"),
+    ("grid_1p", "1P"),
+    ("grid_2p", "2P"),
+)
+NON_HEAD_LOOMIS_IDS = frozenset(
+    {"hand_right", "proc_box", "proc_cylinder", "proc_cone", "proc_torus", "proc_cluster"}
+)
 MESH_EXTS = {".glb", ".gltf", ".obj", ".fbx"}
 HDRI_EXTS = {".hdr"}
 PNG_EXTS = {".png"}
+
+
+def supports_loomis_guides(asset_id: str) -> bool:
+    return not (asset_id in NON_HEAD_LOOMIS_IDS or asset_id.startswith("hand_"))
 
 
 def middle_truncate(text: str, max_chars: int = 24) -> str:

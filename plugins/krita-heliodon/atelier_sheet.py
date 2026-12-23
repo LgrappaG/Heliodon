@@ -67,6 +67,7 @@ from .state_sync import (
     LIGHT_KINDS,
     MATCAP_PRESETS,
     MATERIALS,
+    PERSPECTIVE_GRID_MODES,
     PRIMITIVE_MODELS,
     SIMPLE_MATERIALS,
     VALUE_MODES_SIMPLE,
@@ -77,6 +78,7 @@ from .state_sync import (
     kelvin_to_srgb_hex,
     middle_truncate,
     resolve_light_display_hex,
+    supports_loomis_guides,
     sync_warm_key_cool_bounce,
 )
 from .theme import get_palette
@@ -700,6 +702,43 @@ class AtelierInspectorSheet(QFrame):
         self._s_value_seg = AtelierSegmented(VALUE_MODES_SIMPLE, "off", compact=True)
         self._s_value_seg.selection_changed.connect(lambda vm: self._emit_patch(self._patch_vs({"value_mode": vm})))
         lay.addWidget(self._s_value_seg)
+
+        lay.addWidget(make_hairline())
+        lay.addWidget(make_section_title("Guides"))
+        self._s_loomis_chk = QCheckBox("3D Loomis")
+        self._s_loomis_chk.toggled.connect(lambda chk: self._emit_patch(self._patch_guides({"loomis_guides_enabled": chk})))
+        lay.addWidget(self._s_loomis_chk)
+
+        self._s_loomis_hint = QLabel("Heads, Sphere & custom models")
+        self._s_loomis_hint.setObjectName("MutedHint")
+        self._s_loomis_hint.setWordWrap(True)
+        self._s_loomis_hint.setVisible(False)
+        lay.addWidget(self._s_loomis_hint)
+
+        self._s_loomis_box = QWidget()
+        sl_lay = QVBoxLayout(self._s_loomis_box)
+        sl_lay.setContentsMargins(0, 0, 0, 0)
+        sl_lay.setSpacing(5)
+        self._s_loomis_off_y = ScrubSlider("Offset Y", -0.5, 0.5, 0.01, 0.0, decimals=2, simple_mode=True)
+        self._s_loomis_scale = ScrubSlider("Scale", 0.5, 1.6, 0.02, 1.0, decimals=2, simple_mode=True)
+        self._s_loomis_off_y.setMinimumWidth(0)
+        self._s_loomis_scale.setMinimumWidth(0)
+        self._wire_scalar_slider(self._s_loomis_off_y, FcParamId.LOOMIS_OFFSET_Y)
+        self._wire_scalar_slider(self._s_loomis_scale, FcParamId.LOOMIS_SCALE)
+        sl_lay.addWidget(self._s_loomis_off_y)
+        sl_lay.addWidget(self._s_loomis_scale)
+        self._s_loomis_box.setVisible(False)
+        lay.addWidget(self._s_loomis_box)
+
+        self._s_persp_seg = AtelierSegmented(PERSPECTIVE_GRID_MODES, "off", compact=True)
+        self._s_persp_seg.selection_changed.connect(lambda m: self._emit_patch(self._patch_guides({"perspective_grid_mode": m})))
+        lay.addWidget(self._s_persp_seg)
+
+        self._s_grid_opacity = ScrubSlider("Grid Opacity", 0.0, 100.0, 1.0, 28.0, unit="%", decimals=0, simple_mode=True)
+        self._s_grid_opacity.setMinimumWidth(0)
+        self._wire_scalar_slider(self._s_grid_opacity, FcParamId.GRID_OPACITY, 0.01)
+        self._s_grid_opacity.setVisible(False)
+        lay.addWidget(self._s_grid_opacity)
 
         hint = QLabel("Switch to Adv for 4-Light Rig, Blocker, Rig Pose & Presets")
         hint.setObjectName("MutedHint")
@@ -1337,6 +1376,44 @@ class AtelierInspectorSheet(QFrame):
         btn_reset_pose.setCursor(CURSOR_POINTING)
         btn_reset_pose.clicked.connect(lambda: self._emit_patch(self._patch_head_pose({"yaw": 0.0, "pitch": 0.0, "roll": 0.0})))
         lay.addWidget(btn_reset_pose)
+
+        lay.addWidget(make_hairline())
+        lay.addWidget(make_section_title("Guides (Loomis / Grid)"))
+        self._r_loomis_chk = QCheckBox("3D Loomis")
+        self._r_loomis_chk.toggled.connect(lambda chk: self._emit_patch(self._patch_guides({"loomis_guides_enabled": chk})))
+        lay.addWidget(self._r_loomis_chk)
+
+        self._r_loomis_hint = QLabel("Heads, Sphere & custom models")
+        self._r_loomis_hint.setObjectName("MutedHint")
+        self._r_loomis_hint.setWordWrap(True)
+        self._r_loomis_hint.setVisible(False)
+        lay.addWidget(self._r_loomis_hint)
+
+        self._r_loomis_box = QWidget()
+        rl_lay = QVBoxLayout(self._r_loomis_box)
+        rl_lay.setContentsMargins(0, 0, 0, 0)
+        rl_lay.setSpacing(5)
+        self._r_loomis_off_y = ScrubSlider("Offset Y", -0.5, 0.5, 0.01, 0.0, decimals=2)
+        self._r_loomis_scale = ScrubSlider("Scale", 0.5, 1.6, 0.02, 1.0, decimals=2)
+        self._r_loomis_off_y.setMinimumWidth(0)
+        self._r_loomis_scale.setMinimumWidth(0)
+        self._wire_scalar_slider(self._r_loomis_off_y, FcParamId.LOOMIS_OFFSET_Y)
+        self._wire_scalar_slider(self._r_loomis_scale, FcParamId.LOOMIS_SCALE)
+        rl_lay.addWidget(self._r_loomis_off_y)
+        rl_lay.addWidget(self._r_loomis_scale)
+        self._r_loomis_box.setVisible(False)
+        lay.addWidget(self._r_loomis_box)
+
+        self._r_persp_seg = AtelierSegmented(PERSPECTIVE_GRID_MODES, "off", compact=True)
+        self._r_persp_seg.selection_changed.connect(lambda m: self._emit_patch(self._patch_guides({"perspective_grid_mode": m})))
+        lay.addWidget(self._r_persp_seg)
+
+        self._r_grid_opacity = ScrubSlider("Grid Opacity", 0.0, 100.0, 1.0, 28.0, unit="%", decimals=0)
+        self._r_grid_opacity.setMinimumWidth(0)
+        self._wire_scalar_slider(self._r_grid_opacity, FcParamId.GRID_OPACITY, 0.01)
+        self._r_grid_opacity.setVisible(False)
+        lay.addWidget(self._r_grid_opacity)
+
         lay.addStretch(1)
 
     # ------------------------------------------------------------------
@@ -1518,6 +1595,13 @@ class AtelierInspectorSheet(QFrame):
     def _patch_vs(patch: dict[str, Any]) -> Callable[[dict[str, Any]], dict[str, Any]]:
         def _fn(s: dict[str, Any]) -> dict[str, Any]:
             s.setdefault("value_study", {}).update(patch)
+            return s
+        return _fn
+
+    @staticmethod
+    def _patch_guides(patch: dict[str, Any]) -> Callable[[dict[str, Any]], dict[str, Any]]:
+        def _fn(s: dict[str, Any]) -> dict[str, Any]:
+            s.setdefault("guides", {}).update(patch)
             return s
         return _fn
 
@@ -1970,6 +2054,45 @@ class AtelierInspectorSheet(QFrame):
             self._r_hyaw.set_value(hy)
             self._r_hpitch.set_value(hp)
             self._r_hroll.set_value(hr)
+
+            # Simple + Adv Rig Guides Sync
+            guides = state.get("guides", {})
+            loomis_ok = supports_loomis_guides(asset_id)
+            loomis_on = bool(guides.get("loomis_guides_enabled", False))
+            l_off_y = float(guides.get("loomis_offset_y", 0.0))
+            l_scale = float(guides.get("loomis_scale", 1.0))
+            p_mode = str(guides.get("perspective_grid_mode", "off"))
+            g_op_pct = round(float(guides.get("grid_opacity", 0.28)) * 100.0)
+
+            for chk, hint_lbl, box, off_sl, sc_sl, p_seg, op_sl in (
+                (
+                    self._s_loomis_chk,
+                    self._s_loomis_hint,
+                    self._s_loomis_box,
+                    self._s_loomis_off_y,
+                    self._s_loomis_scale,
+                    self._s_persp_seg,
+                    self._s_grid_opacity,
+                ),
+                (
+                    self._r_loomis_chk,
+                    self._r_loomis_hint,
+                    self._r_loomis_box,
+                    self._r_loomis_off_y,
+                    self._r_loomis_scale,
+                    self._r_persp_seg,
+                    self._r_grid_opacity,
+                ),
+            ):
+                chk.setEnabled(loomis_ok)
+                chk.setChecked(loomis_on and loomis_ok)
+                hint_lbl.setVisible(not loomis_ok)
+                box.setVisible(loomis_on and loomis_ok)
+                off_sl.set_value(l_off_y)
+                sc_sl.set_value(l_scale)
+                p_seg.set_selected(p_mode)
+                op_sl.setVisible(p_mode != "off")
+                op_sl.set_value(g_op_pct)
 
             # Adv Presets Tab
             live_sync = bool(state.get("sync_meta", {}).get("live_sync_enabled", False))

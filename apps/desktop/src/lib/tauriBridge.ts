@@ -7,13 +7,16 @@ import {
   type HandFingerIndex,
   type HandPresetId,
   type HeliodonState,
+  type KeyAngleEstimate,
   type MeshOptimizationReport,
   type PresetFile,
   type ProjectedFingerCapsule,
   type ProjectedGizmoPoint,
+  type RefLightAnalysis,
   type ThumbIkDragResponse,
   type UserModelInfo,
 } from "../types/heliodon";
+import { dirToSpherical, getCameraBasis } from "./fallbackRenderer";
 
 export interface ImportedMeshPayload {
   assetId: string;
@@ -876,5 +879,377 @@ export async function solveThumbIkDrag(
     shiftHeld,
     depthOffset,
     anchorDepth,
+  });
+}
+
+export interface DecodedRefImage {
+  width: number;
+  height: number;
+  rgba: Uint8ClampedArray;
+  bitmapCanvas: HTMLCanvasElement;
+}
+
+export async function decodeImageFileToRgba8(
+  file: File,
+  maxDim = 2048
+): Promise<DecodedRefImage> {
+  if (file.size === 0 || file.size > MAX_PNG_FILE_BYTES) {
+    throw new Error("Reference image must be 1 byte..=32 MiB.");
+  }
+  const lower = file.name.toLowerCase();
+  const validExt = /\.(png|jpe?g|webp)$/.test(lower);
+  const validMime =
+    file.type === "image/png" || file.type === "image/jpeg" || file.type === "image/webp";
+  if (!validExt && !validMime) {
+    throw new Error("Supported reference formats: .png, .jpg, .jpeg, .webp");
+  }
+
+  let srcW = 0;
+  let srcH = 0;
+  let drawSource: CanvasImageSource;
+  let closeBitmap: (() => void) | null = null;
+  let revokeUrl: string | null = null;
+
+  if (typeof createImageBitmap === "function") {
+    let bitmap: ImageBitmap;
+    try {
+      bitmap = await createImageBitmap(file, { imageOrientation: "from-image" });
+    } catch {
+      bitmap = await createImageBitmap(file);
+    }
+    srcW = bitmap.width;
+    srcH = bitmap.height;
+    drawSource = bitmap;
+    closeBitmap = () => bitmap.close();
+  } else {
+    const url = URL.createObjectURL(file);
+    revokeUrl = url;
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error("Failed to decode reference image"));
+      el.src = url;
+    });
+    srcW = img.naturalWidth || img.width;
+    srcH = img.naturalHeight || img.height;
+    drawSource = img;
+  }
+
+  try {
+    const cap = Math.max(64, Math.min(2048, Math.round(maxDim)));
+    const maxSrc = Math.max(srcW, srcH, 1);
+    const scale = maxSrc > cap ? cap / maxSrc : 1.0;
+    const outW = Math.max(1, Math.round(srcW * scale));
+    const outH = Math.max(1, Math.round(srcH * scale));
+
+    const bitmapCanvas = document.createElement("canvas");
+    bitmapCanvas.width = outW;
+    bitmapCanvas.height = outH;
+    const bCtx = bitmapCanvas.getContext("2d");
+    if (!bCtx) {
+      throw new Error("Canvas 2D context unavailable for reference image decode");
+    }
+    bCtx.drawImage(drawSource, 0, 0, outW, outH);
+
+    let rgba: Uint8ClampedArray;
+    if (typeof OffscreenCanvas !== "undefined") {
+      const off = new OffscreenCanvas(outW, outH);
+      const oCtx = off.getContext("2d");
+      if (oCtx) {
+        oCtx.drawImage(bitmapCanvas, 0, 0);
+        rgba = oCtx.getImageData(0, 0, outW, outH).data;
+      } else {
+        rgba = bCtx.getImageData(0, 0, outW, outH).data;
+      }
+    } else {
+      rgba = bCtx.getImageData(0, 0, outW, outH).data;
+    }
+
+    return { width: outW, height: outH, rgba, bitmapCanvas };
+  } finally {
+    closeBitmap?.();
+    if (revokeUrl) URL.revokeObjectURL(revokeUrl);
+  }
+}
+
+export async function loadRefPhotoRgba8(
+  rgba: Uint8ClampedArray | Uint8Array,
+  width: number,
+  height: number
+): Promise<{ width: number; height: number }> {
+  if (!isTauriRuntime()) {
+    return { width, height };
+  }
+  const exactBytes = new Uint8Array(rgba.byteLength);
+  exactBytes.set(rgba);
+  return invoke<{ width: number; height: number }>("load_ref_photo_rgba8", exactBytes, {
+    headers: {
+      "x-ref-width": String(width),
+      "x-ref-height": String(height),
+    },
+  });
+}
+
+export async function clearRefPhoto(): Promise<void> {
+  if (!isTauriRuntime()) {
+    return;
+  }
+  await invoke<void>("clear_ref_photo");
+}
+
+function srgbByteToLinear(u8: number): number {
+  const c = u8 / 255;
+  return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+}
+
+function linearToOklab(r: number, g: number, b: number): [number, number, number] {
+  const l = 0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b;
+  const m = 0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b;
+  const s = 0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b;
+  const l_ = Math.cbrt(Math.max(0, l));
+  const m_ = Math.cbrt(Math.max(0, m));
+  const s_ = Math.cbrt(Math.max(0, s));
+  return [
+    0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_,
+    1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_,
+    0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_,
+  ];
+}
+
+function oklabToLinearRgb(lab: [number, number, number]): [number, number, number] {
+  const l_ = lab[0] + 0.3963377774 * lab[1] + 0.2158037573 * lab[2];
+  const m_ = lab[0] - 0.1055613458 * lab[1] - 0.0638541728 * lab[2];
+  const s_ = lab[0] - 0.0894841775 * lab[1] - 1.2914855480 * lab[2];
+  const l = l_ * l_ * l_;
+  const m = m_ * m_ * m_;
+  const s = s_ * s_ * s_;
+  return [
+    Math.max(0, 4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s),
+    Math.max(0, -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s),
+    Math.max(0, -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s),
+  ];
+}
+
+function linearToSrgbU8Triplet(rgb: [number, number, number]): [number, number, number] {
+  const conv = (v: number) => {
+    const c = Math.max(0, Math.min(1, v));
+    const s = c <= 0.0031308 ? c * 12.92 : 1.055 * Math.pow(c, 1 / 2.4) - 0.055;
+    return Math.round(Math.max(0, Math.min(255, s * 255)));
+  };
+  return [conv(rgb[0]), conv(rgb[1]), conv(rgb[2])];
+}
+
+function estimateKelvinFromLinear(rgb: [number, number, number]): number {
+  const [r, g, b] = rgb;
+  const maxC = Math.max(r, g, b, 1e-6);
+  const rn = r / maxC;
+  const gn = g / maxC;
+  const bn = b / maxC;
+  const x = 0.4124 * rn + 0.3576 * gn + 0.1805 * bn;
+  const y = 0.2126 * rn + 0.7152 * gn + 0.0722 * bn;
+  const z = 0.0193 * rn + 0.1192 * gn + 0.9505 * bn;
+  const sum = Math.max(x + y + z, 1e-6);
+  const cx = x / sum;
+  const cy = y / sum;
+  const n = (cx - 0.3320) / Math.max(1e-4, Math.abs(0.1858 - cy)) * Math.sign(0.1858 - cy || 1);
+  const cct = 449 * n * n * n + 3525 * n * n + 6823.3 * n + 5520.33;
+  return Math.round(Math.max(1800, Math.min(12000, Number.isFinite(cct) ? cct : 5500)));
+}
+
+export function analyzeRefPhotoRgba8Fallback(
+  rgba: Uint8ClampedArray | Uint8Array,
+  width: number,
+  height: number
+): RefLightAnalysis {
+  if (width <= 0 || height <= 0 || rgba.length < width * height * 4) {
+    throw new Error("Invalid reference photo buffer for analysis");
+  }
+  const maxSide = Math.max(width, height);
+  const step = Math.max(1, Math.floor(maxSide / 256));
+  const oklabAll: Array<[number, number, number]> = [];
+  const oklabFiltered: Array<[number, number, number]> = [];
+
+  for (let y = 0; y < height; y += step) {
+    for (let x = 0; x < width; x += step) {
+      const idx = (y * width + x) * 4;
+      if (rgba[idx + 3] < 128) continue;
+      const lab = linearToOklab(
+        srgbByteToLinear(rgba[idx]),
+        srgbByteToLinear(rgba[idx + 1]),
+        srgbByteToLinear(rgba[idx + 2])
+      );
+      oklabAll.push(lab);
+      const chroma = Math.hypot(lab[1], lab[2]);
+      const isWhitePaper = lab[0] > 0.92 && chroma < 0.045;
+      const isBlackLineart = lab[0] < 0.14 && chroma < 0.045;
+      if (!isWhitePaper && !isBlackLineart) {
+        oklabFiltered.push(lab);
+      }
+    }
+  }
+
+  if (oklabAll.length === 0) {
+    throw new Error("Reference photo contains no opaque pixels");
+  }
+
+  const filteredCount = oklabFiltered.length;
+  const allCount = oklabAll.length;
+  const pixels = filteredCount >= 4 ? oklabFiltered : oklabAll;
+  pixels.sort((a, b) => a[0] - b[0]);
+
+  const n = pixels.length;
+  const p10 = pixels[Math.floor((n * 10) / 100)][0];
+  const medianL = pixels[Math.floor(n / 2)][0];
+  const p90 = pixels[Math.min(n - 1, Math.floor((n * 90) / 100))][0];
+  const spread = Math.max(0, p90 - p10);
+
+  if (filteredCount < 4 || spread < 0.03) {
+    return {
+      key_color_srgb: [230, 230, 230],
+      key_kelvin: 5500,
+      key_intensity: 2.2,
+      fill_color_srgb: [128, 128, 128],
+      fill_kelvin: 5500,
+      fill_intensity: 0.45,
+      ambient_color_srgb: [64, 64, 64],
+      ambient_intensity: 0.35,
+      notan_threshold_bias: 0.0,
+      confidence: Math.max(0, Math.min(0.15, spread * 4)),
+    };
+  }
+
+  const avgSlice = (start: number, end: number): [number, number, number] => {
+    const s = Math.max(0, Math.min(n - 1, start));
+    const e = Math.max(s + 1, Math.min(n, end));
+    let l = 0;
+    let a = 0;
+    let b = 0;
+    for (let i = s; i < e; i++) {
+      l += pixels[i][0];
+      a += pixels[i][1];
+      b += pixels[i][2];
+    }
+    const inv = 1 / (e - s);
+    return [l * inv, a * inv, b * inv];
+  };
+
+  const q1 = Math.max(1, Math.floor(n / 4));
+  const f0 = Math.min(n - 1, Math.floor(n / 6));
+  const f1 = Math.min(n, Math.max(f0 + 1, Math.floor(n / 2)));
+  const q3 = Math.min(n - 1, Math.floor((3 * n) / 4));
+
+  const ambientLab = avgSlice(0, q1);
+  const fillLab = avgSlice(f0, f1);
+  const keyLab = avgSlice(q3, n);
+
+  const keyLin = oklabToLinearRgb(keyLab);
+  const fillLin = oklabToLinearRgb(fillLab);
+  const ambientLin = oklabToLinearRgb(ambientLab);
+
+  const contrastRatio = Math.max(0.05, Math.min(0.95, keyLab[0] - ambientLab[0]));
+  const keyIntensity = Math.max(0.8, Math.min(5.0, 1.6 + contrastRatio * 2.2));
+  const fillIntensity = Math.max(0.05, Math.min(2.0, 0.15 + fillLab[0] * 0.95));
+  const ambientIntensity = Math.max(0.05, Math.min(1.5, 0.12 + ambientLab[0] * 0.7));
+  const notanBias = Math.max(-0.35, Math.min(0.35, 0.52 - medianL));
+  const coverage = Math.max(0, Math.min(1, filteredCount / Math.max(1, allCount)));
+  const confidence = Math.max(
+    0.2,
+    Math.min(1.0, Math.max(0, Math.min(1, spread / 0.45)) * (0.4 + 0.6 * coverage))
+  );
+
+  return {
+    key_color_srgb: linearToSrgbU8Triplet(keyLin),
+    key_kelvin: estimateKelvinFromLinear(keyLin),
+    key_intensity: keyIntensity,
+    fill_color_srgb: linearToSrgbU8Triplet(fillLin),
+    fill_kelvin: estimateKelvinFromLinear(fillLin),
+    fill_intensity: fillIntensity,
+    ambient_color_srgb: linearToSrgbU8Triplet(ambientLin),
+    ambient_intensity: ambientIntensity,
+    notan_threshold_bias: notanBias,
+    confidence,
+  };
+}
+
+export async function analyzeRefPhotoLighting(
+  fallbackImage?: { rgba: Uint8ClampedArray; width: number; height: number } | null
+): Promise<RefLightAnalysis> {
+  if (isTauriRuntime()) {
+    return invoke<RefLightAnalysis>("analyze_ref_photo_lighting");
+  }
+  if (!fallbackImage) {
+    throw new Error("No reference photo loaded");
+  }
+  return analyzeRefPhotoRgba8Fallback(
+    fallbackImage.rgba,
+    fallbackImage.width,
+    fallbackImage.height
+  );
+}
+
+export function estimateKeyFromPinsFallback(
+  state: HeliodonState,
+  highlightU: number,
+  highlightV: number,
+  shadowU: number,
+  shadowV: number,
+  isRim: boolean
+): KeyAngleEstimate {
+  const valid =
+    Number.isFinite(highlightU) &&
+    Number.isFinite(highlightV) &&
+    Number.isFinite(shadowU) &&
+    Number.isFinite(shadowV) &&
+    Number.isFinite(state.camera.yaw_deg) &&
+    Number.isFinite(state.camera.pitch_deg);
+
+  const rawDx = highlightU - shadowU;
+  const dx = state.camera.flip_h ? -rawDx : rawDx;
+  const dy = -(highlightV - shadowV);
+  const len = Math.hypot(dx, dy);
+
+  let nx: number;
+  let ny: number;
+  let nz: number;
+  if (!valid || len < 1e-4) {
+    nx = 0.45;
+    ny = 0.45;
+    const fz = Math.sqrt(1.0 - nx * nx - ny * ny);
+    nz = isRim ? -fz : fz;
+  } else {
+    const r = Math.max(0.05, Math.min(0.92, len * 2.2));
+    nx = (dx / len) * r;
+    ny = (dy / len) * r;
+    const nzAbs = Math.sqrt(Math.max(0, 1.0 - r * r));
+    nz = isRim ? -nzAbs : nzAbs;
+  }
+
+  const { right, up, camDir } = getCameraBasis(state.camera.yaw_deg, state.camera.pitch_deg);
+  const worldDir = {
+    x: right.x * nx + up.x * ny + camDir.x * nz,
+    y: right.y * nx + up.y * ny + camDir.y * nz,
+    z: right.z * nx + up.z * ny + camDir.z * nz,
+  };
+  return dirToSpherical(worldDir, 0);
+}
+
+export async function estimateKeyFromRefPins(
+  state: HeliodonState,
+  highlightU: number,
+  highlightV: number,
+  shadowU: number,
+  shadowV: number,
+  isRim: boolean
+): Promise<KeyAngleEstimate> {
+  if (!isTauriRuntime()) {
+    return estimateKeyFromPinsFallback(state, highlightU, highlightV, shadowU, shadowV, isRim);
+  }
+  return invoke<KeyAngleEstimate>("estimate_key_from_ref_pins", {
+    stateJson: JSON.stringify(state),
+    highlightU,
+    highlightV,
+    shadowU,
+    shadowV,
+    isRim,
   });
 }

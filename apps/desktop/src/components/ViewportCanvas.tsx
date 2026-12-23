@@ -6,17 +6,22 @@ import {
 } from "../lib/colorUtils";
 import { middleTruncate } from "../lib/uiHelpers";
 import type { ShortcutAction } from "../lib/settings";
-import type {
-  GizmoHoverInfo,
-  HandFingerIndex,
-  HeliodonState,
-  LightEntry,
-  LightKind,
-  PickedPixel,
-  ProjectionMode,
-  UiMode,
-  UserModelInfo,
-  ValueMode,
+import {
+  supportsLoomisGuides,
+  type GizmoHoverInfo,
+  type GuidesState,
+  type HandFingerIndex,
+  type HeliodonState,
+  type LightEntry,
+  type LightKind,
+  type PerspectiveGridMode,
+  type PickedPixel,
+  type ProjectionMode,
+  type RefViewMode,
+  type ReferencePhotoState,
+  type UiMode,
+  type UserModelInfo,
+  type ValueMode,
 } from "../types/heliodon";
 import { ColorSwatchInput } from "./ColorSwatchInput";
 import {
@@ -32,6 +37,7 @@ import {
   IconFlipH,
   IconFrame,
   IconGizmo,
+  IconGuides,
   IconLens,
   IconLight,
   IconLock,
@@ -90,7 +96,7 @@ export interface FingerDragVisual {
 export type CameraAnglePreset = "front" | "three_quarter" | "left" | "right" | "top" | "low";
 
 export type ViewportPointerDownResult = {
-  mode: "gizmo" | "finger" | "camera" | "pan" | "zoom" | "locked";
+  mode: "gizmo" | "finger" | "camera" | "pan" | "zoom" | "ref_pan" | "locked";
   lightIdx?: number;
 };
 
@@ -106,6 +112,12 @@ interface ViewportCanvasProps {
   windowOpacity: number;
   eyedropperActive: boolean;
   pickedPixel: PickedPixel | null;
+  hasRefPhoto: boolean;
+  refPhotoName: string | null;
+  refLowConfidence: boolean;
+  pinModeActive: boolean;
+  pinHighlightUv: [number, number] | null;
+  pinShadowUv: [number, number] | null;
   canUndo: boolean;
   canRedo: boolean;
   abActive: boolean;
@@ -207,6 +219,17 @@ interface ViewportCanvasProps {
   onExportContactSheet: () => void;
   onImportPngCardFile: (file: File) => void;
   onDropFiles: (files: FileList) => void;
+  onUpdateGuides: (patch: Partial<GuidesState>, pushUndo?: boolean) => void;
+  onUpdateReference: (patch: Partial<ReferencePhotoState>, pushUndo?: boolean) => void;
+  onLoadRefPhotoFile: (file: File) => void;
+  onClearRefPhoto: () => void;
+  onResetRefPanZoom: () => void;
+  onMatchLightAndNotan: () => void;
+  onTogglePinMode: () => void;
+  onPlaceRefPin: (u: number, v: number) => void;
+  onToggleRefRim: (isRim: boolean) => void;
+  onPanRefPhoto: (dxPx: number, dyPx: number, panelW: number, panelH: number) => void;
+  onZoomRefPhoto: (deltaY: number) => void;
 }
 
 const VALUE_MODES_ADV: ReadonlyArray<{ id: ValueMode; label: string }> = [
@@ -240,7 +263,21 @@ const KIND_LABELS: Readonly<Record<number, string>> = {
   4: "Point",
 };
 
-type DragMode = "camera" | "pan" | "zoom" | "gizmo" | "finger" | null;
+type DragMode = "camera" | "pan" | "zoom" | "gizmo" | "finger" | "ref_pan" | null;
+
+const PERSPECTIVE_MODES: ReadonlyArray<{ id: PerspectiveGridMode; label: string }> = [
+  { id: "off", label: "Off" },
+  { id: "horizon", label: "Horizon" },
+  { id: "grid_1p", label: "1P" },
+  { id: "grid_2p", label: "2P" },
+];
+
+const REF_VIEW_MODES: ReadonlyArray<{ id: RefViewMode; label: string }> = [
+  { id: "off", label: "Off" },
+  { id: "underlay", label: "Underlay" },
+  { id: "overlay", label: "Overlay" },
+  { id: "diptych", label: "Diptych" },
+];
 
 const CAMERA_ANGLE_PRESETS: ReadonlyArray<{ id: CameraAnglePreset; label: string }> = [
   { id: "front", label: "Front" },
@@ -282,6 +319,12 @@ const ViewportCanvasInner: React.FC<ViewportCanvasProps> = ({
   windowOpacity,
   eyedropperActive,
   pickedPixel,
+  hasRefPhoto,
+  refPhotoName,
+  refLowConfidence,
+  pinModeActive,
+  pinHighlightUv,
+  pinShadowUv,
   canUndo,
   canRedo,
   abActive,
@@ -351,15 +394,28 @@ const ViewportCanvasInner: React.FC<ViewportCanvasProps> = ({
   onExportContactSheet,
   onImportPngCardFile,
   onDropFiles,
+  onUpdateGuides,
+  onUpdateReference,
+  onLoadRefPhotoFile,
+  onClearRefPhoto,
+  onResetRefPanZoom,
+  onMatchLightAndNotan,
+  onTogglePinMode,
+  onPlaceRefPin,
+  onToggleRefRim,
+  onPanRefPhoto,
+  onZoomRefPhoto,
 }) => {
   const stageRef = useRef<HTMLElement | null>(null);
   const modelPickerRef = useRef<HTMLDivElement | null>(null);
+  const guidesPickerRef = useRef<HTMLDivElement | null>(null);
   const anglePickerRef = useRef<HTMLDivElement | null>(null);
   const exportMenuRef = useRef<HTMLDivElement | null>(null);
   const compactDrawerRef = useRef<HTMLDivElement | null>(null);
   const studyPopoverRef = useRef<HTMLDivElement | null>(null);
   const topMeshInputRef = useRef<HTMLInputElement | null>(null);
   const topPngCardInputRef = useRef<HTMLInputElement | null>(null);
+  const refPhotoInputRef = useRef<HTMLInputElement | null>(null);
   const dragModeRef = useRef<DragMode>(null);
   const spaceHeldRef = useRef(false);
   const lastPosRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
@@ -371,6 +427,7 @@ const ViewportCanvasInner: React.FC<ViewportCanvasProps> = ({
   const [spaceGrabbing, setSpaceGrabbing] = useState(false);
   const [ctxMenu, setCtxMenu] = useState<ContextMenuState | null>(null);
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
+  const [guidesMenuOpen, setGuidesMenuOpen] = useState(false);
   const [modelSearch, setModelSearch] = useState("");
   const [angleMenuOpen, setAngleMenuOpen] = useState(false);
   const [exportMenuOpen, setExportMenuOpen] = useState(false);
@@ -379,9 +436,21 @@ const ViewportCanvasInner: React.FC<ViewportCanvasProps> = ({
 
   const isSimple = state.ui.mode === "simple";
   const isMatcap = state.material.preset === "matcap";
+  const loomisSupported = supportsLoomisGuides(state.asset.asset_id);
+  const guidesOrRefActive =
+    (state.guides.loomis_guides_enabled && loomisSupported) ||
+    state.guides.perspective_grid_mode !== "off" ||
+    (!isSimple && hasRefPhoto && state.reference.view_mode !== "off");
+  const refViewActive = !compactMode && hasRefPhoto && state.reference.view_mode !== "off";
+  const isDiptych = refViewActive && state.reference.view_mode === "diptych";
+  const refPannedOrZoomed =
+    Math.abs(state.reference.pan_xy[0]) > 1e-3 ||
+    Math.abs(state.reference.pan_xy[1]) > 1e-3 ||
+    Math.abs(state.reference.zoom - 1.0) > 1e-3;
   const grayActive =
     state.ui.calibrated_gray_backdrop || state.ui.theme === "editorial_light";
-  const assetLabel = middleTruncate(resolveAssetDisplayName(state.asset.asset_id, userModels), 22);
+  const fullAssetName = resolveAssetDisplayName(state.asset.asset_id, userModels);
+  const assetLabel = middleTruncate(fullAssetName, compactMode ? 16 : 34);
   const matLabel = MATERIAL_LABELS[state.material.preset] ?? state.material.preset;
 
   const activeCompactLight =
@@ -460,7 +529,14 @@ const ViewportCanvasInner: React.FC<ViewportCanvasProps> = ({
     !searchNeedle || label.toLowerCase().includes(searchNeedle);
 
   useEffect(() => {
-    if (!modelMenuOpen && !angleMenuOpen && !exportMenuOpen && !compactLightOpen && !compactStudyOpen)
+    if (
+      !modelMenuOpen &&
+      !guidesMenuOpen &&
+      !angleMenuOpen &&
+      !exportMenuOpen &&
+      !compactLightOpen &&
+      !compactStudyOpen
+    )
       return;
     const onPointerDownOutside = (e: PointerEvent) => {
       const target = e.target as Node | null;
@@ -468,6 +544,9 @@ const ViewportCanvasInner: React.FC<ViewportCanvasProps> = ({
       if (modelMenuOpen && modelPickerRef.current && !modelPickerRef.current.contains(target)) {
         setModelMenuOpen(false);
         setConfirmDeleteModelId(null);
+      }
+      if (guidesMenuOpen && guidesPickerRef.current && !guidesPickerRef.current.contains(target)) {
+        setGuidesMenuOpen(false);
       }
       if (angleMenuOpen && anglePickerRef.current && !anglePickerRef.current.contains(target)) {
         setAngleMenuOpen(false);
@@ -498,6 +577,7 @@ const ViewportCanvasInner: React.FC<ViewportCanvasProps> = ({
         setModelMenuOpen(false);
         setConfirmDeleteModelId(null);
       }
+      if (guidesMenuOpen) setGuidesMenuOpen(false);
       if (angleMenuOpen) setAngleMenuOpen(false);
       if (exportMenuOpen) setExportMenuOpen(false);
       if (compactStudyOpen) setCompactStudyOpen(false);
@@ -509,7 +589,15 @@ const ViewportCanvasInner: React.FC<ViewportCanvasProps> = ({
       window.removeEventListener("pointerdown", onPointerDownOutside, true);
       window.removeEventListener("keydown", onKeyDown, true);
     };
-  }, [modelMenuOpen, angleMenuOpen, exportMenuOpen, compactLightOpen, compactStudyOpen, onCloseCompactLight]);
+  }, [
+    modelMenuOpen,
+    guidesMenuOpen,
+    angleMenuOpen,
+    exportMenuOpen,
+    compactLightOpen,
+    compactStudyOpen,
+    onCloseCompactLight,
+  ]);
 
   useEffect(() => {
     if (!compactMode) {
@@ -554,12 +642,35 @@ const ViewportCanvasInner: React.FC<ViewportCanvasProps> = ({
       onDismissOnboarding();
     }
     setModelMenuOpen(false);
+    setGuidesMenuOpen(false);
     setAngleMenuOpen(false);
     setExportMenuOpen(false);
     const { x, y, w, h } = getLocalCoords(e);
 
     if (eyedropperActive && e.button === 0) {
       onCommitPickedPixel(x, y, w, h);
+      return;
+    }
+
+    const splitX = isDiptych ? w * Math.max(0.2, Math.min(0.8, state.reference.split_pos)) : w;
+    if (pinModeActive && refViewActive && e.button === 0) {
+      if (!isDiptych || x < splitX) {
+        const panelW = Math.max(1, isDiptych ? splitX : w);
+        const u = Math.max(0, Math.min(1, x / panelW));
+        const v = Math.max(0, Math.min(1, y / Math.max(1, h)));
+        onPlaceRefPin(u, v);
+        return;
+      }
+    }
+
+    if (isDiptych && x < splitX) {
+      if (e.button === 0 || e.button === 1) {
+        if (!state.reference.lock_pan_zoom) {
+          e.currentTarget.setPointerCapture(e.pointerId);
+          lastPosRef.current = { x: e.clientX, y: e.clientY };
+          dragModeRef.current = "ref_pan";
+        }
+      }
       return;
     }
 
@@ -609,6 +720,16 @@ const ViewportCanvasInner: React.FC<ViewportCanvasProps> = ({
       return;
     }
     const mode = dragModeRef.current;
+    if (mode === "ref_pan") {
+      const dx = e.clientX - lastPosRef.current.x;
+      const dy = e.clientY - lastPosRef.current.y;
+      lastPosRef.current = { x: e.clientX, y: e.clientY };
+      const panelW = isDiptych
+        ? w * Math.max(0.2, Math.min(0.8, state.reference.split_pos))
+        : w;
+      onPanRefPhoto(dx, dy, Math.max(1, panelW), Math.max(1, h));
+      return;
+    }
     if (mode === "finger") {
       const dx = e.clientX - lastPosRef.current.x;
       const dy = e.clientY - lastPosRef.current.y;
@@ -713,6 +834,17 @@ const ViewportCanvasInner: React.FC<ViewportCanvasProps> = ({
         onChange={(e) => {
           const f = e.target.files?.[0];
           if (f) onImportPngCardFile(f);
+          e.target.value = "";
+        }}
+      />
+      <input
+        ref={refPhotoInputRef}
+        type="file"
+        accept=".png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp"
+        className="sr-only"
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          if (f) onLoadRefPhotoFile(f);
           e.target.value = "";
         }}
       />
@@ -881,7 +1013,7 @@ const ViewportCanvasInner: React.FC<ViewportCanvasProps> = ({
       ) : (
         /* Full Studio Top Bar (Zero filler telemetry badges) */
         <div className="viewport-topbar">
-          <div className="topbar-group">
+          <div className="topbar-group topbar-group-left">
             <div className="brand-lockup">
               <IconBrand size={20} />
               <span className="brand-wordmark">Heliodon</span>
@@ -893,7 +1025,7 @@ const ViewportCanvasInner: React.FC<ViewportCanvasProps> = ({
                 className="model-switcher-btn"
                 aria-expanded={modelMenuOpen}
                 aria-haspopup="listbox"
-                title="Switch 3D Study Form or Import Mesh"
+                title={`${fullAssetName} — Switch 3D Study Form or Import Mesh`}
                 onClick={() => setModelMenuOpen((v) => !v)}
               >
                 <span className="model-switcher-name">{assetLabel}</span>
@@ -998,7 +1130,7 @@ const ViewportCanvasInner: React.FC<ViewportCanvasProps> = ({
                               }}
                             >
                               <span className="middle-truncate-label">
-                                {middleTruncate(m.filename, 24)}
+                                {middleTruncate(m.filename, 28)}
                               </span>
                             </button>
                           {confirmDeleteModelId === m.assetId ? (
@@ -1057,7 +1189,326 @@ const ViewportCanvasInner: React.FC<ViewportCanvasProps> = ({
             </div>
           </div>
 
-          <div className="topbar-group">
+          <div className="topbar-group topbar-group-right">
+            <div className="guides-picker" ref={guidesPickerRef}>
+              <button
+                type="button"
+                className={`topbar-text-btn ${guidesMenuOpen || guidesOrRefActive ? "is-active" : ""}`}
+                aria-expanded={guidesMenuOpen}
+                aria-haspopup="dialog"
+                title={
+                  isSimple
+                    ? "3D Loomis & Perspective Guides"
+                    : "3D Guides & Reference Photo"
+                }
+                onClick={() => {
+                  setModelMenuOpen(false);
+                  setAngleMenuOpen(false);
+                  setExportMenuOpen(false);
+                  setGuidesMenuOpen((v) => !v);
+                }}
+              >
+                <IconGuides size={13} />
+                <span>{isSimple ? "Guides" : "Guides · Ref"}</span>
+                <IconChevronDown size={11} />
+              </button>
+
+              {guidesMenuOpen && (
+                <div
+                  className="guides-popover"
+                  role="dialog"
+                  aria-label={isSimple ? "Guides Controls" : "Guides and Reference Controls"}
+                  onPointerDown={(e) => e.stopPropagation()}
+                >
+                  <div className="guides-section">
+                    <div className="section-row-between">
+                      <span className="popover-heading">Guides</span>
+                    </div>
+
+                    <div className="guides-toggle-row">
+                      <button
+                        type="button"
+                        disabled={!loomisSupported}
+                        aria-pressed={state.guides.loomis_guides_enabled && loomisSupported}
+                        className={`option-btn ${
+                          state.guides.loomis_guides_enabled && loomisSupported ? "is-active" : ""
+                        }`}
+                        title={
+                          loomisSupported
+                            ? "Toggle 3D Loomis cranial proportions"
+                            : "Heads, Sphere & custom models"
+                        }
+                        onClick={() =>
+                          onUpdateGuides({
+                            loomis_guides_enabled: !state.guides.loomis_guides_enabled,
+                          })
+                        }
+                      >
+                        3D Loomis
+                      </button>
+                      {!loomisSupported && (
+                        <span className="guides-hint-muted">Heads, Sphere &amp; custom models</span>
+                      )}
+                    </div>
+
+                    {state.guides.loomis_guides_enabled && loomisSupported && (
+                      <div className="guides-slider-stack">
+                        <ScrubSlider
+                          compact
+                          label="Offset Y"
+                          value={state.guides.loomis_offset_y}
+                          min={-0.5}
+                          max={0.5}
+                          step={0.01}
+                          defaultValue={0}
+                          decimals={2}
+                          onDragStart={onSliderDragStart}
+                          onDragEnd={onSliderDragEnd}
+                          onChange={(v) => onUpdateGuides({ loomis_offset_y: v }, false)}
+                        />
+                        <ScrubSlider
+                          compact
+                          label="Scale"
+                          value={state.guides.loomis_scale}
+                          min={0.5}
+                          max={1.6}
+                          step={0.02}
+                          defaultValue={1.0}
+                          decimals={2}
+                          onDragStart={onSliderDragStart}
+                          onDragEnd={onSliderDragEnd}
+                          onChange={(v) => onUpdateGuides({ loomis_scale: v }, false)}
+                        />
+                      </div>
+                    )}
+
+                    <div className="guides-persp-row">
+                      <span className="control-label">Perspective</span>
+                      <div className="seg-group" role="group" aria-label="Perspective Grid Mode">
+                        {PERSPECTIVE_MODES.map((m) => (
+                          <button
+                            key={m.id}
+                            type="button"
+                            className={`seg-btn ${
+                              state.guides.perspective_grid_mode === m.id ? "is-active" : ""
+                            }`}
+                            onClick={() => onUpdateGuides({ perspective_grid_mode: m.id })}
+                          >
+                            {m.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    {state.guides.perspective_grid_mode !== "off" && (
+                      <ScrubSlider
+                        compact
+                        label="Opacity"
+                        value={Math.round(state.guides.grid_opacity * 100)}
+                        min={0}
+                        max={100}
+                        step={1}
+                        defaultValue={28}
+                        unit="%"
+                        onDragStart={onSliderDragStart}
+                        onDragEnd={onSliderDragEnd}
+                        onChange={(pct) => onUpdateGuides({ grid_opacity: pct / 100 }, false)}
+                      />
+                    )}
+                  </div>
+
+                  {!isSimple && (
+                    <>
+                      <div className="popover-divider" />
+                      <div className="guides-section">
+                        <div className="section-row-between">
+                          <span className="popover-heading">Ref Photo</span>
+                          <div className="row gap-xs">
+                            <button
+                              type="button"
+                              className="btn-xs btn-secondary"
+                              onClick={() => refPhotoInputRef.current?.click()}
+                            >
+                              Load Ref…
+                            </button>
+                            {hasRefPhoto && (
+                              <button
+                                type="button"
+                                className="btn-xs btn-secondary"
+                                onClick={onClearRefPhoto}
+                              >
+                                Clear
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        {refPhotoName && (
+                          <div className="guides-ref-filename" title={refPhotoName}>
+                            {middleTruncate(refPhotoName, 26)}
+                          </div>
+                        )}
+
+                        <div
+                          className="seg-group ref-mode-seg"
+                          role="group"
+                          aria-label="Reference View Mode"
+                        >
+                          {REF_VIEW_MODES.map((m) => (
+                            <button
+                              key={m.id}
+                              type="button"
+                              disabled={!hasRefPhoto && m.id !== "off"}
+                              className={`seg-btn ${
+                                (hasRefPhoto ? state.reference.view_mode : "off") === m.id
+                                  ? "is-active"
+                                  : ""
+                              }`}
+                              onClick={() => onUpdateReference({ view_mode: m.id })}
+                            >
+                              {m.label}
+                            </button>
+                          ))}
+                        </div>
+
+                        {hasRefPhoto && state.reference.view_mode !== "off" && (
+                          <>
+                            {(state.reference.view_mode === "underlay" ||
+                              state.reference.view_mode === "overlay") && (
+                              <ScrubSlider
+                                compact
+                                label="Opacity"
+                                value={Math.round(state.reference.opacity * 100)}
+                                min={5}
+                                max={100}
+                                step={1}
+                                defaultValue={50}
+                                unit="%"
+                                onDragStart={onSliderDragStart}
+                                onDragEnd={onSliderDragEnd}
+                                onChange={(pct) => onUpdateReference({ opacity: pct / 100 }, false)}
+                              />
+                            )}
+
+                            <div className="guides-ref-actions">
+                              <button
+                                type="button"
+                                aria-pressed={state.reference.filter_enabled}
+                                className={`option-btn ${
+                                  state.reference.filter_enabled ? "is-active" : ""
+                                }`}
+                                title="Apply Value / Notan / Squint filter to reference photo"
+                                onClick={() =>
+                                  onUpdateReference({
+                                    filter_enabled: !state.reference.filter_enabled,
+                                  })
+                                }
+                              >
+                                Filter Ref Too
+                              </button>
+                              <button
+                                type="button"
+                                aria-pressed={state.reference.lock_pan_zoom}
+                                className={`option-btn ${
+                                  state.reference.lock_pan_zoom ? "is-active" : ""
+                                }`}
+                                title="Lock or unlock reference photo pan and zoom"
+                                onClick={() =>
+                                  onUpdateReference({
+                                    lock_pan_zoom: !state.reference.lock_pan_zoom,
+                                  })
+                                }
+                              >
+                                {state.reference.lock_pan_zoom ? (
+                                  <IconLock size={12} />
+                                ) : (
+                                  <IconUnlock size={12} />
+                                )}
+                                <span>Lock Pan/Zoom</span>
+                              </button>
+                              {refPannedOrZoomed && (
+                                <button
+                                  type="button"
+                                  className="topbar-icon-btn"
+                                  title="Reset reference pan & zoom"
+                                  aria-label="Reset reference pan and zoom"
+                                  onClick={onResetRefPanZoom}
+                                >
+                                  <IconReset size={12} />
+                                </button>
+                              )}
+                            </div>
+
+                            <div className="guides-match-block">
+                              <button
+                                type="button"
+                                className="btn-xs btn-secondary guides-match-btn"
+                                onClick={onMatchLightAndNotan}
+                              >
+                                Match Light &amp; Notan
+                              </button>
+
+                              {refLowConfidence && (
+                                <div className="guides-inline-note">
+                                  Low tonal contrast — try Pin H / S for direction
+                                </div>
+                              )}
+
+                              <div className="section-row-between">
+                                <button
+                                  type="button"
+                                  aria-pressed={pinModeActive}
+                                  className={`option-btn ${pinModeActive ? "is-active" : ""}`}
+                                  title="Click Highlight then Shadow on reference photo to estimate Key angle"
+                                  onClick={onTogglePinMode}
+                                >
+                                  Pin H / S
+                                </button>
+                                <div
+                                  className="seg-group"
+                                  role="group"
+                                  aria-label="Light Hemisphere Side"
+                                >
+                                  <button
+                                    type="button"
+                                    className={`seg-btn ${
+                                      !state.reference.light_is_rim ? "is-active" : ""
+                                    }`}
+                                    onClick={() => onToggleRefRim(false)}
+                                  >
+                                    Front
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className={`seg-btn ${
+                                      state.reference.light_is_rim ? "is-active" : ""
+                                    }`}
+                                    onClick={() => onToggleRefRim(true)}
+                                  >
+                                    Rim
+                                  </button>
+                                </div>
+                              </div>
+
+                              {pinModeActive && (
+                                <div className="guides-inline-note tnum">
+                                  {!pinHighlightUv
+                                    ? "1/2 · Click Highlight on ref photo"
+                                    : !pinShadowUv
+                                      ? "2/2 · Click Shadow on ref photo"
+                                      : "Key direction synced · Click again to re-pin"}
+                                </div>
+                              )}
+                            </div>
+                          </>
+                        )}
+                      </div>
+                    </>
+                  )}
+                </div>
+              )}
+            </div>
+
             <div className="cam-slot-group" role="group" aria-label="Camera Slots">
               {[0, 1, 2].map((idx) => {
                 const hasSlot = state.camera.slots[idx] !== null;
@@ -1328,9 +1779,93 @@ const ViewportCanvasInner: React.FC<ViewportCanvasProps> = ({
         onContextMenu={(e) => e.preventDefault()}
         onWheel={(e) => {
           const { x, y, w, h } = getLocalCoords(e);
+          if (isDiptych && x < w * Math.max(0.2, Math.min(0.8, state.reference.split_pos))) {
+            if (!state.reference.lock_pan_zoom) {
+              onZoomRefPhoto(e.deltaY);
+            }
+            return;
+          }
           onViewportWheel(e.deltaY, x, y, w, h);
         }}
       />
+
+      {isDiptych && (
+        <div
+          className="diptych-divider-hit"
+          style={{
+            left: `${Math.max(0.2, Math.min(0.8, state.reference.split_pos)) * 100}%`,
+          }}
+          role="slider"
+          aria-label="Diptych Split Divider"
+          aria-valuemin={20}
+          aria-valuemax={80}
+          aria-valuenow={Math.round(state.reference.split_pos * 100)}
+          tabIndex={0}
+          onPointerDown={(e) => {
+            if (e.button !== 0) return;
+            e.stopPropagation();
+            e.currentTarget.setPointerCapture(e.pointerId);
+            onSliderDragStart();
+          }}
+          onPointerMove={(e) => {
+            if (!e.currentTarget.hasPointerCapture(e.pointerId)) return;
+            const rect = stageRef.current?.getBoundingClientRect();
+            if (!rect || rect.width <= 0) return;
+            const split = Math.max(0.2, Math.min(0.8, (e.clientX - rect.left) / rect.width));
+            onUpdateReference({ split_pos: split }, false);
+          }}
+          onPointerUp={(e) => {
+            if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+              e.currentTarget.releasePointerCapture(e.pointerId);
+              onSliderDragEnd();
+            }
+          }}
+          onPointerCancel={(e) => {
+            if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+              e.currentTarget.releasePointerCapture(e.pointerId);
+              onSliderDragEnd();
+            }
+          }}
+        >
+          <span className="diptych-divider-line" />
+          <span className="diptych-divider-grip" />
+        </div>
+      )}
+
+      {refViewActive && pinModeActive && (pinHighlightUv || pinShadowUv) && (
+        <div className="ref-pin-layer" aria-hidden="true">
+          {pinHighlightUv && (
+            <span
+              className="ref-pin-badge is-highlight tnum"
+              style={{
+                left: `${
+                  pinHighlightUv[0] *
+                  (isDiptych ? Math.max(0.2, Math.min(0.8, state.reference.split_pos)) : 1) *
+                  100
+                }%`,
+                top: `${pinHighlightUv[1] * 100}%`,
+              }}
+            >
+              H
+            </span>
+          )}
+          {pinShadowUv && (
+            <span
+              className="ref-pin-badge is-shadow tnum"
+              style={{
+                left: `${
+                  pinShadowUv[0] *
+                  (isDiptych ? Math.max(0.2, Math.min(0.8, state.reference.split_pos)) : 1) *
+                  100
+                }%`,
+                top: `${pinShadowUv[1] * 100}%`,
+              }}
+            >
+              S
+            </span>
+          )}
+        </div>
+      )}
 
       {showHoverTooltip && hoverInfo && (
         <div
@@ -1709,6 +2244,33 @@ const ViewportCanvasInner: React.FC<ViewportCanvasProps> = ({
                 onClick={onTogglePlanar}
               >
                 Planar Facets
+              </button>
+              <button
+                type="button"
+                disabled={!loomisSupported}
+                className={`compact-study-item ${
+                  state.guides.loomis_guides_enabled && loomisSupported ? "is-active" : ""
+                }`}
+                title={loomisSupported ? "Toggle 3D Loomis Guides" : "Heads, Sphere & custom models"}
+                onClick={() =>
+                  onUpdateGuides({ loomis_guides_enabled: !state.guides.loomis_guides_enabled })
+                }
+              >
+                3D Loomis
+              </button>
+              <button
+                type="button"
+                className={`compact-study-item ${
+                  state.guides.perspective_grid_mode !== "off" ? "is-active" : ""
+                }`}
+                onClick={() =>
+                  onUpdateGuides({
+                    perspective_grid_mode:
+                      state.guides.perspective_grid_mode === "off" ? "grid_2p" : "off",
+                  })
+                }
+              >
+                2P Grid
               </button>
             </div>
           )}

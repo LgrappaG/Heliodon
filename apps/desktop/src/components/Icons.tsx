@@ -288,3 +288,12 @@ export const IconCheck: React.FC<IconProps> = ({ size = 14, className }) => (
     <path d="M20 6L9 17l-5-5" />
   </svg>
 );
+
+export const IconGuides: React.FC<IconProps> = ({ size = 14, className }) => (
+  <svg {...svgBase(size, className)}>
+    <circle cx="12" cy="11" r="7" />
+    <path d="M5 11c2.5 1.8 11.5 1.8 14 0" />
+    <path d="M12 4c2 2.4 2 11.6 0 14" />
+    <path d="M3 20h18" />
+  </svg>
+);

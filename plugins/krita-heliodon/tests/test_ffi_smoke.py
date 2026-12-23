@@ -143,6 +143,34 @@ def test_headless_347x513_and_wave2_ergonomics() -> None:
             assert (sw, sh) == (288, 96)
             assert len(srgba) == 288 * 96 * 4
 
+            # Wave 1B: 3D Loomis & Perspective Grid params + GPU Ref Photo + Zero-ML analysis + Pin Key
+            bridge.set_param_u32(FcParamId.LOOMIS_GUIDES_ENABLED, 1)
+            bridge.set_param_f32(FcParamId.LOOMIS_OFFSET_Y, 0.05)
+            bridge.set_param_f32(FcParamId.LOOMIS_SCALE, 1.1)
+            bridge.set_param_u32(FcParamId.PERSPECTIVE_GRID_MODE, 3)
+            bridge.set_param_f32(FcParamId.GRID_OPACITY, 0.35)
+
+            ref_rgba = bytearray()
+            for y in range(64):
+                for x in range(64):
+                    if x < 32:
+                        ref_rgba.extend((240, 190, 140, 255))
+                    else:
+                        ref_rgba.extend((45, 65, 105, 255))
+            bridge.load_ref_photo_rgba(bytes(ref_rgba), 64, 64)
+            analysis = bridge.analyze_ref_photo()
+            assert analysis["key_kelvin"] < 5500
+            assert "notan_threshold_bias" in analysis
+
+            bridge.load_ref_photo_png(card_png)
+            bridge.set_param_u32(FcParamId.REF_VIEW_MODE, 3)
+            bridge.set_param_f32(FcParamId.REF_SPLIT_POS, 0.5)
+            bridge.set_param_u32(FcParamId.REF_FILTER_ENABLED, 1)
+            az_f, el_f = bridge.estimate_key_from_pins(0.65, 0.35, 0.35, 0.65, is_rim=False)
+            az_r, _el_r = bridge.estimate_key_from_pins(0.65, 0.35, 0.35, 0.65, is_rim=True)
+            assert abs(az_f - az_r) > 60.0
+            bridge.clear_ref_photo()
+
 
 if __name__ == "__main__":
     test_header_symbol_parity()

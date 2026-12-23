@@ -10,7 +10,7 @@
 use glam::{EulerRot, Mat4, Quat, Vec3, Vec4};
 
 use crate::mesh::FormMesh;
-use crate::state::{spherical_to_dir, HeliodonState, StateController};
+use crate::state::{spherical_to_dir, viewport_3d_rect, HeliodonState, StateController};
 use crate::uniforms::{
     GizmoLightGpu, GizmoUniforms, GIZMO_STATE_DRAGGING, GIZMO_STATE_HOVERED, GIZMO_STATE_MUTED,
     GIZMO_STATE_SELECTED, GIZMO_STATE_SHOW_GAUGE, GIZMO_STATE_SOLO, MAX_LIGHTS,
@@ -564,7 +564,17 @@ impl GizmoController {
         if !state.ui.gizmos_visible || view_w <= 1.0 || view_h <= 1.0 {
             return Vec::new();
         }
-        let cam_u = StateController::build_camera_uniforms_from(state, view_w as u32, view_h as u32, 1.0);
+        let vp_3d = viewport_3d_rect(
+            view_w.round().max(1.0) as u32,
+            view_h.round().max(1.0) as u32,
+            state.reference.view_mode,
+            state.reference.split_pos,
+        );
+        let rx = vp_3d.x as f32;
+        let ry = vp_3d.y as f32;
+        let rw = vp_3d.w as f32;
+        let rh = vp_3d.h as f32;
+        let cam_u = StateController::build_camera_uniforms_from(state, vp_3d.w, vp_3d.h, 1.0);
         let view_proj = Mat4::from_cols_array_2d(&cam_u.view_proj);
         let orbit_r = effective_orbit_radius(state);
 
@@ -574,11 +584,11 @@ impl GizmoController {
             if let Some((sx, sy, depth)) = project_world_to_logical(
                 world_pos,
                 view_proj,
-                view_w,
-                view_h,
+                rw,
+                rh,
                 state.camera.flip_h,
             ) {
-                pts.push((i, sx, sy, depth));
+                pts.push((i, rx + sx, ry + sy, depth));
             }
         }
         pts
@@ -593,6 +603,15 @@ impl GizmoController {
         view_w: f32,
         view_h: f32,
     ) -> Option<usize> {
+        let vp_3d = viewport_3d_rect(
+            view_w.round().max(1.0) as u32,
+            view_h.round().max(1.0) as u32,
+            state.reference.view_mode,
+            state.reference.split_pos,
+        );
+        if x_logical < vp_3d.x as f32 || x_logical > (vp_3d.x + vp_3d.w) as f32 {
+            return None;
+        }
         let mut best: Option<(usize, f32)> = None;
         for (i, sx, sy, depth) in self.projected_gizmo_points(state, view_w, view_h) {
             let dist = (x_logical - sx).hypot(y_logical - sy);
@@ -618,25 +637,35 @@ impl GizmoController {
         if view_w <= 1.0 || view_h <= 1.0 {
             return None;
         }
+        let vp_3d = viewport_3d_rect(
+            view_w.round().max(1.0) as u32,
+            view_h.round().max(1.0) as u32,
+            state.reference.view_mode,
+            state.reference.split_pos,
+        );
+        let local_x = x_logical - vp_3d.x as f32;
+        let local_y = y_logical - vp_3d.y as f32;
+        let rw = vp_3d.w as f32;
+        let rh = vp_3d.h as f32;
         let orbit_r = effective_orbit_radius(state);
         let (right, up, cam_dir) = camera_basis(state.camera.yaw_deg, state.camera.pitch_deg);
-        let cam_u = StateController::build_camera_uniforms_from(state, view_w as u32, view_h as u32, 1.0);
+        let cam_u = StateController::build_camera_uniforms_from(state, vp_3d.w, vp_3d.h, 1.0);
         let view_proj = Mat4::from_cols_array_2d(&cam_u.view_proj);
         let flip_h = state.camera.flip_h;
 
-        let (cx, cy, _) = project_world_to_logical(Vec3::ZERO, view_proj, view_w, view_h, flip_h)?;
+        let (cx, cy, _) = project_world_to_logical(Vec3::ZERO, view_proj, rw, rh, flip_h)?;
         let (rx, ry, _) =
-            project_world_to_logical(right * orbit_r, view_proj, view_w, view_h, flip_h)?;
+            project_world_to_logical(right * orbit_r, view_proj, rw, rh, flip_h)?;
         let (ux, uy, _) =
-            project_world_to_logical(up * orbit_r, view_proj, view_w, view_h, flip_h)?;
+            project_world_to_logical(up * orbit_r, view_proj, rw, rh, flip_h)?;
         let r_px = ((rx - cx).hypot(ry - cy) + (ux - cx).hypot(uy - cy)) * 0.5;
         if r_px < 8.0 {
             return None;
         }
 
-        let raw_nx = (x_logical - cx) / r_px;
+        let raw_nx = (local_x - cx) / r_px;
         let nx = if flip_h { -raw_nx } else { raw_nx };
-        let ny = -(y_logical - cy) / r_px;
+        let ny = -(local_y - cy) / r_px;
         let rr = nx.hypot(ny);
         let (u, v) = if rr > 1e-5 { (nx / rr, ny / rr) } else { (1.0, 0.0) };
 
@@ -923,7 +952,23 @@ impl GizmoController {
         if view_w <= 1.0 || view_h <= 1.0 {
             return false;
         }
-        let cam_u = StateController::build_camera_uniforms_from(controller.state(), view_w as u32, view_h as u32, 1.0);
+        let vp_3d = viewport_3d_rect(
+            view_w.round().max(1.0) as u32,
+            view_h.round().max(1.0) as u32,
+            controller.state().reference.view_mode,
+            controller.state().reference.split_pos,
+        );
+        if x_logical < vp_3d.x as f32 || x_logical > (vp_3d.x + vp_3d.w) as f32 {
+            return false;
+        }
+        let local_x = x_logical - vp_3d.x as f32;
+        let local_y = y_logical - vp_3d.y as f32;
+        let cam_u = StateController::build_camera_uniforms_from(
+            controller.state(),
+            vp_3d.w,
+            vp_3d.h,
+            1.0,
+        );
         let inv_vp = Mat4::from_cols_array_2d(&cam_u.inv_view_proj);
         let cam_pos = Vec3::new(
             cam_u.camera_pos_fov[0],
@@ -931,10 +976,10 @@ impl GizmoController {
             cam_u.camera_pos_fov[2],
         );
         let (ray_orig, ray_dir) = ray_from_logical(
-            x_logical,
-            y_logical,
-            view_w,
-            view_h,
+            local_x,
+            local_y,
+            vp_3d.w as f32,
+            vp_3d.h as f32,
             controller.state().camera.flip_h,
             inv_vp,
         );
@@ -1078,10 +1123,16 @@ impl GizmoController {
         info.kelvin = light.kelvin;
         info.intensity_pct = (light.intensity * 50.0).round().max(0.0) as u32;
 
+        let vp_3d = viewport_3d_rect(
+            view_w.max(1.0).round() as u32,
+            view_h.max(1.0).round() as u32,
+            state.reference.view_mode,
+            state.reference.split_pos,
+        );
         let cam_u = StateController::build_camera_uniforms_from(
             state,
-            view_w.max(1.0) as u32,
-            view_h.max(1.0) as u32,
+            vp_3d.w,
+            vp_3d.h,
             1.0,
         );
         let view_proj = Mat4::from_cols_array_2d(&cam_u.view_proj);
@@ -1090,12 +1141,12 @@ impl GizmoController {
         if let Some((sx, sy, _)) = project_world_to_logical(
             world_pos,
             view_proj,
-            view_w.max(1.0),
-            view_h.max(1.0),
+            vp_3d.w as f32,
+            vp_3d.h as f32,
             state.camera.flip_h,
         ) {
-            info.screen_x = sx;
-            info.screen_y = sy;
+            info.screen_x = vp_3d.x as f32 + sx;
+            info.screen_y = vp_3d.y as f32 + sy;
         }
         info.occluded = mesh_depth_probe(world_pos);
         info

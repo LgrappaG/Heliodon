@@ -26,6 +26,52 @@ export type ValueMode =
   | "notan_3t"
   | "notan_5t"
   | "silhouette";
+export type PerspectiveGridMode = "off" | "horizon" | "grid_1p" | "grid_2p";
+export type RefViewMode = "off" | "underlay" | "overlay" | "diptych";
+
+export interface GuidesState {
+  loomis_guides_enabled: boolean;
+  loomis_offset_y: number;
+  loomis_scale: number;
+  perspective_grid_mode: PerspectiveGridMode;
+  grid_opacity: number;
+}
+
+export interface ReferencePhotoState {
+  view_mode: RefViewMode;
+  opacity: number;
+  split_pos: number;
+  filter_enabled: boolean;
+  lock_pan_zoom: boolean;
+  pan_xy: [number, number];
+  zoom: number;
+  light_is_rim: boolean;
+}
+
+export interface RefLightAnalysis {
+  key_color_srgb: [number, number, number];
+  key_kelvin: number;
+  key_intensity: number;
+  fill_color_srgb: [number, number, number];
+  fill_kelvin: number;
+  fill_intensity: number;
+  ambient_color_srgb: [number, number, number];
+  ambient_intensity: number;
+  notan_threshold_bias: number;
+  confidence: number;
+}
+
+export interface KeyAngleEstimate {
+  azimuthDeg: number;
+  elevationDeg: number;
+}
+
+export interface ViewportRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
 
 export interface Euler3 {
   yaw: number;
@@ -225,6 +271,8 @@ export interface HeliodonState {
     shadow_hex: string;
     estimated_kelvin: number;
   };
+  guides: GuidesState;
+  reference: ReferencePhotoState;
 }
 
 export interface PickedPixel {
@@ -314,6 +362,66 @@ export const HAND_PRESETS: ReadonlyArray<{ id: HandPresetId; label: string }> = 
 
 export function isHandAsset(assetId: string): boolean {
   return assetId === "hand_right" || assetId.startsWith("hand_");
+}
+
+const NON_HEAD_LOOMIS_IDS = new Set([
+  "hand_right",
+  "proc_box",
+  "proc_cylinder",
+  "proc_cone",
+  "proc_torus",
+  "proc_cluster",
+]);
+
+export function supportsLoomisGuides(assetId: string): boolean {
+  return !NON_HEAD_LOOMIS_IDS.has(assetId) && !assetId.startsWith("hand_");
+}
+
+export function computeViewport3dRect(
+  viewW: number,
+  viewH: number,
+  refViewMode: RefViewMode,
+  splitPos: number,
+  hasRefPhoto = true
+): ViewportRect {
+  const w = Math.max(1, Math.round(viewW));
+  const h = Math.max(1, Math.round(viewH));
+  if (hasRefPhoto && refViewMode === "diptych" && w >= 2) {
+    const clampedSplit = Number.isFinite(splitPos)
+      ? Math.max(0.2, Math.min(0.8, splitPos))
+      : 0.5;
+    const x0 = Math.max(1, Math.min(w - 1, Math.round(clampedSplit * w)));
+    return {
+      x: x0,
+      y: 0,
+      w: Math.max(1, w - x0),
+      h,
+    };
+  }
+  return { x: 0, y: 0, w, h };
+}
+
+export function createDefaultGuidesState(): GuidesState {
+  return {
+    loomis_guides_enabled: false,
+    loomis_offset_y: 0.0,
+    loomis_scale: 1.0,
+    perspective_grid_mode: "off",
+    grid_opacity: 0.28,
+  };
+}
+
+export function createDefaultReferenceState(): ReferencePhotoState {
+  return {
+    view_mode: "off",
+    opacity: 0.5,
+    split_pos: 0.5,
+    filter_enabled: false,
+    lock_pan_zoom: true,
+    pan_xy: [0.0, 0.0],
+    zoom: 1.0,
+    light_is_rim: false,
+  };
 }
 
 export function createDefaultFingerOverride(): FingerPoseOverride {
@@ -610,11 +718,21 @@ export function createDefaultState(): HeliodonState {
       shadow_hex: "#2B2C33",
       estimated_kelvin: 5500,
     },
+    guides: createDefaultGuidesState(),
+    reference: createDefaultReferenceState(),
   };
 }
 
 export function normalizeLegacyState(raw: HeliodonState): HeliodonState {
   const def = createDefaultState();
+  const rawPan = (raw as Partial<HeliodonState>).reference?.pan_xy;
+  const panXy: [number, number] =
+    Array.isArray(rawPan) &&
+    rawPan.length === 2 &&
+    Number.isFinite(rawPan[0]) &&
+    Number.isFinite(rawPan[1])
+      ? [rawPan[0], rawPan[1]]
+      : [...def.reference.pan_xy];
   return {
     ...def,
     ...raw,
@@ -666,6 +784,15 @@ export function normalizeLegacyState(raw: HeliodonState): HeliodonState {
         raw.value_study?.form_vs_cast_shadow_mode ?? def.value_study.form_vs_cast_shadow_mode,
     },
     canvas_sample: { ...def.canvas_sample, ...raw.canvas_sample },
+    guides: {
+      ...def.guides,
+      ...(raw as Partial<HeliodonState>).guides,
+    },
+    reference: {
+      ...def.reference,
+      ...(raw as Partial<HeliodonState>).reference,
+      pan_xy: panXy,
+    },
   };
 }
 

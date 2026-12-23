@@ -72,6 +72,14 @@ class FcParamId:
     HAIR_ANISOTROPY = 26
     CLOTH_SHEEN = 27
     CERAMIC_CLEARCOAT = 28
+    LOOMIS_OFFSET_Y = 29
+    LOOMIS_SCALE = 30
+    GRID_OPACITY = 31
+    REF_OPACITY = 32
+    REF_SPLIT_POS = 33
+    REF_PAN_X = 34
+    REF_PAN_Y = 35
+    REF_ZOOM = 36
 
     VALUE_MODE = 100
     MATERIAL_PRESET = 101
@@ -95,6 +103,12 @@ class FcParamId:
     FORM_VS_CAST_SHADOW = 119
     TOON_STEPS = 120
     MATCAP_PRESET = 121
+    LOOMIS_GUIDES_ENABLED = 122
+    PERSPECTIVE_GRID_MODE = 123
+    REF_VIEW_MODE = 124
+    REF_FILTER_ENABLED = 125
+    REF_LOCK_PAN_ZOOM = 126
+    REF_LIGHT_IS_RIM = 127
 
 
 class FcRigRegion:
@@ -274,6 +288,11 @@ ALL_CONTRACT_SYMBOLS = (
     "fc_render_contact_sheet_rgba",
     "fc_parse_png_state_json",
     "fc_export_png_with_state",
+    "fc_load_ref_photo_png",
+    "fc_load_ref_photo_rgba",
+    "fc_clear_ref_photo",
+    "fc_analyze_ref_photo",
+    "fc_estimate_key_from_pins",
 )
 
 
@@ -593,6 +612,40 @@ def _bind_library(lib: ctypes.CDLL) -> None:
         POINTER(c_size_t),
     ]
     lib.fc_export_png_with_state.restype = c_int
+
+    lib.fc_load_ref_photo_png.argtypes = [c_void_p, POINTER(c_uint8), c_size_t]
+    lib.fc_load_ref_photo_png.restype = c_int
+
+    lib.fc_load_ref_photo_rgba.argtypes = [
+        c_void_p,
+        POINTER(c_uint8),
+        c_uint32,
+        c_uint32,
+    ]
+    lib.fc_load_ref_photo_rgba.restype = c_int
+
+    lib.fc_clear_ref_photo.argtypes = [c_void_p]
+    lib.fc_clear_ref_photo.restype = c_int
+
+    lib.fc_analyze_ref_photo.argtypes = [
+        c_void_p,
+        POINTER(c_char),
+        c_size_t,
+        POINTER(c_size_t),
+    ]
+    lib.fc_analyze_ref_photo.restype = c_int
+
+    lib.fc_estimate_key_from_pins.argtypes = [
+        c_void_p,
+        c_float,
+        c_float,
+        c_float,
+        c_float,
+        c_bool,
+        POINTER(c_float),
+        POINTER(c_float),
+    ]
+    lib.fc_estimate_key_from_pins.restype = c_int
 
 
 _DLL_DIR_HANDLES: list[object] = []
@@ -1264,3 +1317,61 @@ class FormCoreBridge:
                 return None
             return json.loads(buf.value.decode("utf-8"))
         raise FormCoreError(FcStatus.ERR_BUFFER_TOO_SMALL, "parsed PNG state JSON exceeded buffer")
+
+    def load_ref_photo_png(self, png_bytes: bytes) -> None:
+        if not png_bytes:
+            raise ValueError("png_bytes cannot be empty")
+        arr = (c_uint8 * len(png_bytes)).from_buffer_copy(png_bytes)
+        self._check(self._lib.fc_load_ref_photo_png(self._ctx, arr, len(png_bytes)))
+
+    def load_ref_photo_rgba(self, rgba8: bytes, width: int, height: int) -> None:
+        w, h = int(width), int(height)
+        if w <= 0 or h <= 0:
+            raise ValueError("width and height must be > 0")
+        expected = w * h * 4
+        if len(rgba8) < expected:
+            raise ValueError(f"rgba8 length {len(rgba8)} < expected {expected}")
+        arr = (c_uint8 * expected).from_buffer_copy(rgba8[:expected])
+        self._check(self._lib.fc_load_ref_photo_rgba(self._ctx, arr, w, h))
+
+    def clear_ref_photo(self) -> None:
+        self._check(self._lib.fc_clear_ref_photo(self._ctx))
+
+    def analyze_ref_photo(self) -> dict[str, Any]:
+        cap = 4096
+        for _ in range(3):
+            buf = create_string_buffer(cap)
+            written = c_size_t(0)
+            status = self._lib.fc_analyze_ref_photo(
+                self._ctx, buf, cap, ctypes.byref(written)
+            )
+            if status == FcStatus.ERR_BUFFER_TOO_SMALL:
+                cap = max(cap * 2, int(written.value) + 16)
+                continue
+            self._check(status)
+            return json.loads(buf.value.decode("utf-8"))
+        raise FormCoreError(FcStatus.ERR_BUFFER_TOO_SMALL, "ref analysis JSON exceeded buffer")
+
+    def estimate_key_from_pins(
+        self,
+        highlight_u: float,
+        highlight_v: float,
+        shadow_u: float,
+        shadow_v: float,
+        is_rim: bool = False,
+    ) -> tuple[float, float]:
+        out_az = c_float(0.0)
+        out_el = c_float(0.0)
+        self._check(
+            self._lib.fc_estimate_key_from_pins(
+                self._ctx,
+                float(highlight_u),
+                float(highlight_v),
+                float(shadow_u),
+                float(shadow_v),
+                bool(is_rim),
+                ctypes.byref(out_az),
+                ctypes.byref(out_el),
+            )
+        )
+        return (float(out_az.value), float(out_el.value))

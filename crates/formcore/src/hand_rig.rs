@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::state::{HeliodonState, StateController, StateError, TurntableDeg};
+use crate::state::{viewport_3d_rect, HeliodonState, StateController, StateError, TurntableDeg};
 use crate::uniforms::{
     DualQuat, SkinningUniforms, IDENTITY_DUAL_QUAT, MAX_JOINTS, RIG_TIER_SKINNED_64,
     SKIN_FLAG_MIRROR_X,
@@ -961,9 +961,17 @@ pub fn project_hand_finger_capsules(
     view_w: f32,
     view_h: f32,
 ) -> Vec<ProjectedFingerCapsule> {
-    let w = view_w.max(1.0);
-    let h = view_h.max(1.0);
-    let cam_u = StateController::build_camera_uniforms_from(state, w.round() as u32, h.round() as u32, 1.0);
+    let vp_3d = viewport_3d_rect(
+        view_w.max(1.0).round() as u32,
+        view_h.max(1.0).round() as u32,
+        state.reference.view_mode,
+        state.reference.split_pos,
+    );
+    let rx = vp_3d.x as f32;
+    let ry = vp_3d.y as f32;
+    let w = vp_3d.w as f32;
+    let h = vp_3d.h as f32;
+    let cam_u = StateController::build_camera_uniforms_from(state, vp_3d.w, vp_3d.h, 1.0);
     let view_proj = Mat4::from_cols_array_2d(&cam_u.view_proj);
     let view = Mat4::from_cols_array_2d(&cam_u.view);
     let flip_h = state.camera.flip_h;
@@ -980,7 +988,7 @@ pub fn project_hand_finger_capsules(
         }
         let sy = (0.5 - ndc.y * 0.5) * h;
         let view_z = (view * Vec4::new(wp.x, wp.y, wp.z, 1.0)).z;
-        Some(([sx, sy], -view_z))
+        Some(([rx + sx, ry + sy], -view_z))
     };
 
     let mut capsules = Vec::with_capacity(5);
@@ -1562,9 +1570,19 @@ pub fn solve_thumb_ik_screen_drag(
     depth_offset: f32,
     anchor_depth: Option<f32>,
 ) -> ThumbIkSolveInfo {
-    let w = view_w.max(1.0);
-    let h = view_h.max(1.0);
-    let cam_u = StateController::build_camera_uniforms_from(state, w.round() as u32, h.round() as u32, 1.0);
+    let vp_3d = viewport_3d_rect(
+        view_w.max(1.0).round() as u32,
+        view_h.max(1.0).round() as u32,
+        state.reference.view_mode,
+        state.reference.split_pos,
+    );
+    let rx = vp_3d.x as f32;
+    let ry = vp_3d.y as f32;
+    let w = vp_3d.w as f32;
+    let h = vp_3d.h as f32;
+    let local_cursor_x = cursor_x - rx;
+    let local_cursor_y = cursor_y - ry;
+    let cam_u = StateController::build_camera_uniforms_from(state, vp_3d.w, vp_3d.h, 1.0);
     let view = Mat4::from_cols_array_2d(&cam_u.view);
     let view_inv = view.inverse();
     let view_proj = Mat4::from_cols_array_2d(&cam_u.view_proj);
@@ -1583,7 +1601,7 @@ pub fn solve_thumb_ik_screen_drag(
         }
         let sy = (0.5 - ndc.y * 0.5) * h;
         let view_z = (view * Vec4::new(wp.x, wp.y, wp.z, 1.0)).z;
-        Some(([sx, sy], -view_z))
+        Some(([rx + sx, ry + sy], -view_z))
     };
 
     let eval_before = evaluate_hand_rig(skeleton, &state.asset.hand_pose, &state.asset.turntable_deg);
@@ -1606,9 +1624,9 @@ pub fn solve_thumb_ik_screen_drag(
     let target_depth = (anchor_depth.unwrap_or(cur_depth) + depth_offset).clamp(0.15, 25.0);
 
     // Unproject cursor ray onto view-space plane z_view = -target_depth.
-    let unflip_x = if flip_h { w - cursor_x } else { cursor_x };
+    let unflip_x = if flip_h { w - local_cursor_x } else { local_cursor_x };
     let ndc_x = (unflip_x / w) * 2.0 - 1.0;
-    let ndc_y = 1.0 - (cursor_y / h) * 2.0;
+    let ndc_y = 1.0 - (local_cursor_y / h) * 2.0;
     let near_c = inv_view_proj * Vec4::new(ndc_x, ndc_y, 0.0, 1.0);
     let far_c = inv_view_proj * Vec4::new(ndc_x, ndc_y, 1.0, 1.0);
     let near_w = if near_c.w.abs() > 1e-6 {

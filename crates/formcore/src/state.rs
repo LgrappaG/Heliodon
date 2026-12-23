@@ -20,9 +20,11 @@ use crate::uniforms::{
     MATERIAL_PRESET_MATCAP, MATERIAL_PRESET_MATTE_CLAY, MATERIAL_PRESET_METALLIC,
     MATERIAL_PRESET_SKIN_SSS, MATERIAL_PRESET_TOON, MAX_LIGHTS, POST_OVERLAY_CALIBRATED_GRAY_BG,
     POST_OVERLAY_CALIBRATED_GRAY_FRAME, POST_OVERLAY_FLIP_H, POST_OVERLAY_FORM_VS_CAST_SHADOW,
-    POST_OVERLAY_TERMINATOR, RIG_TIER_STATIC_TURNTABLE, TONEMAP_AGX, TONEMAP_NEUTRAL,
-    VALUE_MODE_NOTAN_2T, VALUE_MODE_NOTAN_3T, VALUE_MODE_NOTAN_5T, VALUE_MODE_OFF,
-    VALUE_MODE_OKLAB_L, VALUE_MODE_REC709, VALUE_MODE_SILHOUETTE,
+    POST_OVERLAY_TERMINATOR, REF_FLAG_FILTER_TOO, REF_FLAG_FLIP_H, REF_FLAG_HAS_TEX,
+    REF_VIEW_DIPTYCH, REF_VIEW_OFF, REF_VIEW_OVERLAY, REF_VIEW_UNDERLAY,
+    RIG_TIER_STATIC_TURNTABLE, TONEMAP_AGX, TONEMAP_NEUTRAL, VALUE_MODE_NOTAN_2T,
+    VALUE_MODE_NOTAN_3T, VALUE_MODE_NOTAN_5T, VALUE_MODE_OFF, VALUE_MODE_OKLAB_L,
+    VALUE_MODE_REC709, VALUE_MODE_SILHOUETTE,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -280,6 +282,108 @@ impl ValueMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PerspectiveGridMode {
+    #[default]
+    Off,
+    Horizon,
+    #[serde(rename = "grid_1p", alias = "grid1p")]
+    Grid1p,
+    #[serde(rename = "grid_2p", alias = "grid2p")]
+    Grid2p,
+}
+
+impl PerspectiveGridMode {
+    pub fn gpu_code(self) -> u32 {
+        match self {
+            Self::Off => 0,
+            Self::Horizon => 1,
+            Self::Grid1p => 2,
+            Self::Grid2p => 3,
+        }
+    }
+
+    pub fn from_u32(v: u32) -> Option<Self> {
+        match v {
+            0 => Some(Self::Off),
+            1 => Some(Self::Horizon),
+            2 => Some(Self::Grid1p),
+            3 => Some(Self::Grid2p),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RefViewMode {
+    #[default]
+    Off,
+    Underlay,
+    Overlay,
+    Diptych,
+}
+
+impl RefViewMode {
+    pub fn gpu_code(self) -> u32 {
+        match self {
+            Self::Off => REF_VIEW_OFF,
+            Self::Underlay => REF_VIEW_UNDERLAY,
+            Self::Overlay => REF_VIEW_OVERLAY,
+            Self::Diptych => REF_VIEW_DIPTYCH,
+        }
+    }
+
+    pub fn from_u32(v: u32) -> Option<Self> {
+        match v {
+            0 => Some(Self::Off),
+            1 => Some(Self::Underlay),
+            2 => Some(Self::Overlay),
+            3 => Some(Self::Diptych),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ViewportRect {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+/// Computes the 3D scene viewport rectangle inside `(view_w, view_h)`.
+///
+/// In `RefViewMode::Diptych`, the 3D scene renders into the right half
+/// `[round(split_pos * view_w) .. view_w]` with a minimum 1px width guard on both halves.
+pub fn viewport_3d_rect(
+    view_w: u32,
+    view_h: u32,
+    ref_view_mode: RefViewMode,
+    split_pos: f32,
+) -> ViewportRect {
+    let w = view_w.max(1);
+    let h = view_h.max(1);
+    if ref_view_mode == RefViewMode::Diptych && w >= 2 {
+        let clamped_split = if split_pos.is_finite() {
+            split_pos.clamp(0.20, 0.80)
+        } else {
+            0.5
+        };
+        let x0 = ((clamped_split * w as f32).round() as u32).clamp(1, w - 1);
+        ViewportRect {
+            x: x0,
+            y: 0,
+            w: (w - x0).max(1),
+            h,
+        }
+    } else {
+        ViewportRect { x: 0, y: 0, w, h }
+    }
+}
+
 fn default_false() -> bool {
     false
 }
@@ -342,6 +446,87 @@ fn default_cloth_sheen() -> f32 {
 
 fn default_ceramic_clearcoat() -> f32 {
     0.85
+}
+
+fn default_loomis_scale() -> f32 {
+    1.0
+}
+
+fn default_grid_opacity() -> f32 {
+    0.28
+}
+
+fn default_ref_opacity() -> f32 {
+    0.5
+}
+
+fn default_ref_split_pos() -> f32 {
+    0.5
+}
+
+fn default_ref_zoom() -> f32 {
+    1.0
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GuidesState {
+    #[serde(default)]
+    pub loomis_guides_enabled: bool,
+    #[serde(default)]
+    pub loomis_offset_y: f32,
+    #[serde(default = "default_loomis_scale")]
+    pub loomis_scale: f32,
+    #[serde(default)]
+    pub perspective_grid_mode: PerspectiveGridMode,
+    #[serde(default = "default_grid_opacity")]
+    pub grid_opacity: f32,
+}
+
+impl Default for GuidesState {
+    fn default() -> Self {
+        Self {
+            loomis_guides_enabled: false,
+            loomis_offset_y: 0.0,
+            loomis_scale: default_loomis_scale(),
+            perspective_grid_mode: PerspectiveGridMode::Off,
+            grid_opacity: default_grid_opacity(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReferencePhotoState {
+    #[serde(default)]
+    pub view_mode: RefViewMode,
+    #[serde(default = "default_ref_opacity")]
+    pub opacity: f32,
+    #[serde(default = "default_ref_split_pos")]
+    pub split_pos: f32,
+    #[serde(default)]
+    pub filter_enabled: bool,
+    #[serde(default = "default_true")]
+    pub lock_pan_zoom: bool,
+    #[serde(default)]
+    pub pan_xy: [f32; 2],
+    #[serde(default = "default_ref_zoom")]
+    pub zoom: f32,
+    #[serde(default)]
+    pub light_is_rim: bool,
+}
+
+impl Default for ReferencePhotoState {
+    fn default() -> Self {
+        Self {
+            view_mode: RefViewMode::Off,
+            opacity: default_ref_opacity(),
+            split_pos: default_ref_split_pos(),
+            filter_enabled: false,
+            lock_pan_zoom: true,
+            pan_xy: [0.0, 0.0],
+            zoom: default_ref_zoom(),
+            light_is_rim: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -610,6 +795,10 @@ pub struct HeliodonState {
     pub material: MaterialState,
     pub value_study: ValueStudyState,
     pub canvas_sample: CanvasSampleState,
+    #[serde(default)]
+    pub guides: GuidesState,
+    #[serde(default)]
+    pub reference: ReferencePhotoState,
 }
 
 impl Default for HeliodonState {
@@ -718,6 +907,8 @@ impl Default for HeliodonState {
                 shadow_hex: "#2B2C33".to_string(),
                 estimated_kelvin: 5500,
             },
+            guides: GuidesState::default(),
+            reference: ReferencePhotoState::default(),
         }
     }
 }
@@ -1017,6 +1208,26 @@ impl ValueStudyState {
     }
 }
 
+impl GuidesState {
+    pub fn validate(&self) -> Result<(), StateError> {
+        check_range(self.loomis_offset_y, -0.5, 0.5, "guides.loomis_offset_y")?;
+        check_range(self.loomis_scale, 0.5, 1.6, "guides.loomis_scale")?;
+        check_range(self.grid_opacity, 0.0, 1.0, "guides.grid_opacity")?;
+        Ok(())
+    }
+}
+
+impl ReferencePhotoState {
+    pub fn validate(&self) -> Result<(), StateError> {
+        check_range(self.opacity, 0.0, 1.0, "reference.opacity")?;
+        check_range(self.split_pos, 0.20, 0.80, "reference.split_pos")?;
+        check_range(self.pan_xy[0], -2.0, 2.0, "reference.pan_xy[0]")?;
+        check_range(self.pan_xy[1], -2.0, 2.0, "reference.pan_xy[1]")?;
+        check_range(self.zoom, 0.25, 4.0, "reference.zoom")?;
+        Ok(())
+    }
+}
+
 impl HeliodonState {
     pub fn from_json_str(json: &str) -> Result<Self, StateError> {
         let state: Self =
@@ -1072,6 +1283,8 @@ impl HeliodonState {
         self.lighting.validate()?;
         self.material.validate()?;
         self.value_study.validate()?;
+        self.guides.validate()?;
+        self.reference.validate()?;
 
         validate_hex_6(&self.canvas_sample.key_hex, "canvas_sample.key_hex")?;
         validate_hex_6(&self.canvas_sample.mid_hex, "canvas_sample.mid_hex")?;
@@ -1731,11 +1944,44 @@ impl StateController {
         transparent_bg: bool,
         output_needs_srgb_encode: bool,
     ) -> PostProcessUniforms {
+        let effective_ref_mode = if transparent_bg {
+            RefViewMode::Off
+        } else {
+            state.reference.view_mode
+        };
+        let vp_3d = viewport_3d_rect(width, height, effective_ref_mode, state.reference.split_pos);
+        let actual_split = vp_3d.x as f32 / width.max(1) as f32;
+        Self::build_post_process_uniforms_with_ref(
+            state,
+            width,
+            height,
+            transparent_bg,
+            output_needs_srgb_encode,
+            false,
+            1.0,
+            effective_ref_mode,
+            actual_split,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_post_process_uniforms_with_ref(
+        state: &HeliodonState,
+        width: u32,
+        height: u32,
+        transparent_bg: bool,
+        output_needs_srgb_encode: bool,
+        has_ref_tex: bool,
+        ref_tex_aspect: f32,
+        effective_ref_mode: RefViewMode,
+        actual_split_pos: f32,
+    ) -> PostProcessUniforms {
         const CALIBRATED_GRAY_LINEAR: [f32; 3] = [0.215_860_5, 0.215_860_5, 0.215_860_5];
         const DARK_STUDIO_LINEAR: [f32; 3] = [0.012_286_487, 0.013_702_083, 0.017_641_955];
 
         let ui = &state.ui;
         let vs = &state.value_study;
+        let rp = &state.reference;
 
         let use_calibrated_gray =
             ui.calibrated_gray_backdrop || matches!(ui.theme, Theme::EditorialLight);
@@ -1765,9 +2011,25 @@ impl StateController {
             overlay_flags |= POST_OVERLAY_FORM_VS_CAST_SHADOW;
         }
 
+        let mut ref_flags = 0_u32;
+        if rp.filter_enabled {
+            ref_flags |= REF_FLAG_FILTER_TOO;
+        }
+        if has_ref_tex {
+            ref_flags |= REF_FLAG_HAS_TEX;
+        }
+        if state.camera.flip_h {
+            ref_flags |= REF_FLAG_FLIP_H;
+        }
+
         let w = width.max(1) as f32;
         let h = height.max(1) as f32;
         let squint = if vs.squint_enabled { vs.squint_amount } else { 0.0 };
+        let clean_aspect = if ref_tex_aspect.is_finite() && ref_tex_aspect > 1e-4 {
+            ref_tex_aspect
+        } else {
+            1.0
+        };
 
         PostProcessUniforms {
             backdrop_color_alpha: [
@@ -1785,6 +2047,19 @@ impl StateController {
                 if output_needs_srgb_encode { 1 } else { 0 },
             ],
             resolution_info: [w, h, 1.0 / w, 1.0 / h],
+            ref_params0: [
+                rp.opacity.clamp(0.0, 1.0),
+                actual_split_pos.clamp(0.20, 0.80),
+                rp.zoom.clamp(0.25, 4.0),
+                clean_aspect,
+            ],
+            ref_params1: [
+                rp.pan_xy[0].clamp(-2.0, 2.0),
+                rp.pan_xy[1].clamp(-2.0, 2.0),
+                w / h,
+                0.0,
+            ],
+            ref_modes: [effective_ref_mode.gpu_code(), ref_flags, 0, 0],
         }
     }
 

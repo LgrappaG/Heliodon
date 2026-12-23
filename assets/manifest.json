@@ -8,31 +8,72 @@
       "asset_id": "model1",
       "label": "Model 01 · Sculpted Head",
       "relative_path": "builtin/model1.glb",
-      "rig_tier": "static_turntable"
+      "rig_tier": "static_turntable",
+      "loomis_landmarks": {
+        "cranium_center_xyz": [0.000, 0.200, -0.022],
+        "sphere_radius_ratio": 0.292,
+        "brow_ratio": 0.000,
+        "nose_ratio": -0.623,
+        "chin_ratio": -1.315,
+        "center_axis_offset": [0.000, 0.000]
+      }
     },
     {
       "asset_id": "model2",
       "label": "Model 02 · Planar Bust Detail",
       "relative_path": "builtin/model2.glb",
-      "rig_tier": "static_turntable"
+      "rig_tier": "static_turntable",
+      "loomis_landmarks": {
+        "cranium_center_xyz": [0.000, 0.180, 0.024],
+        "sphere_radius_ratio": 0.157,
+        "brow_ratio": 0.000,
+        "nose_ratio": -0.688,
+        "chin_ratio": -1.350,
+        "center_axis_offset": [0.000, 0.000]
+      }
     },
     {
       "asset_id": "model3",
       "label": "Model 03 · Planar Bust Basic",
       "relative_path": "builtin/model3.glb",
-      "rig_tier": "static_turntable"
+      "rig_tier": "static_turntable",
+      "loomis_landmarks": {
+        "cranium_center_xyz": [0.000, 0.179, 0.022],
+        "sphere_radius_ratio": 0.157,
+        "brow_ratio": 0.000,
+        "nose_ratio": -0.682,
+        "chin_ratio": -1.338,
+        "center_axis_offset": [0.000, 0.000]
+      }
     },
     {
       "asset_id": "model4",
       "label": "Model 04 · Portrait Bust",
       "relative_path": "builtin/model4.glb",
-      "rig_tier": "static_turntable"
+      "rig_tier": "static_turntable",
+      "loomis_landmarks": {
+        "cranium_center_xyz": [0.024, 0.155, 0.011],
+        "sphere_radius_ratio": 0.246,
+        "brow_ratio": 0.100,
+        "nose_ratio": -0.390,
+        "chin_ratio": -1.120,
+        "center_axis_offset": [0.000, 0.000],
+        "facing_yaw_deg": -90.0
+      }
     },
     {
       "asset_id": "model5",
       "label": "Model 05 · Sculpted Head B",
       "relative_path": "builtin/model5.glb",
-      "rig_tier": "static_turntable"
+      "rig_tier": "static_turntable",
+      "loomis_landmarks": {
+        "cranium_center_xyz": [0.000, 0.185, -0.036],
+        "sphere_radius_ratio": 0.302,
+        "brow_ratio": 0.000,
+        "nose_ratio": -0.613,
+        "chin_ratio": -1.288,
+        "center_axis_offset": [0.000, 0.000]
+      }
     },
     {
       "asset_id": "hand_right",

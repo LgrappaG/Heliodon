@@ -1,5 +1,23 @@
-import type { HdriSource, HeliodonState, LightEntry, PickedPixel } from "../types/heliodon";
+import {
+  computeViewport3dRect,
+  supportsLoomisGuides,
+  type HdriSource,
+  type HeliodonState,
+  type LightEntry,
+  type PickedPixel,
+  type ViewportRect,
+} from "../types/heliodon";
 import { linearChannelToSrgb } from "./colorUtils";
+
+export interface FallbackRefPhotoSource {
+  canvas: HTMLCanvasElement;
+  width: number;
+  height: number;
+}
+
+export interface FallbackRenderOptions {
+  suppressOverlays?: boolean;
+}
 
 export interface ProjectedGizmo {
   id: string;
@@ -332,17 +350,18 @@ export function pickPixelFromCanvas(
 function drawDiegeticGlyphs(
   ctx: CanvasRenderingContext2D,
   state: HeliodonState,
-  w: number,
-  h: number,
+  vp3d: ViewportRect,
   gizmos?: FallbackGizmoVisual
 ): void {
   if (!state.ui.gizmos_visible || state.material.preset === "matcap") {
     return;
   }
-  const cx = w * 0.5;
-  const cy = h * 0.5;
+  const cx = vp3d.x + vp3d.w * 0.5;
+  const cy = vp3d.y + vp3d.h * 0.5;
   const orbitR =
-    Math.min(w, h) * 0.32 * effectiveOrbitRadius(state.camera.distance, state.camera.focal_length_mm);
+    Math.min(vp3d.w, vp3d.h) *
+    0.32 *
+    effectiveOrbitRadius(state.camera.distance, state.camera.focal_length_mm);
   const vis = gizmos ?? {
     cursorInside: true,
     hoveredLightIdx: -1,
@@ -401,10 +420,421 @@ function drawDiegeticGlyphs(
   }
 }
 
+function applyValueFilterToImageData(
+  img: ImageData,
+  state: HeliodonState
+): void {
+  const vm = state.value_study.value_mode;
+  if (vm === "off") return;
+  const bias = state.value_study.notan_threshold_bias;
+  const d = img.data;
+  for (let i = 0; i < d.length; i += 4) {
+    const a = d[i + 3];
+    if (a < 8) continue;
+    const toLin = (u8: number) => {
+      const c = u8 / 255;
+      return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+    };
+    const lr = toLin(d[i]);
+    const lg = toLin(d[i + 1]);
+    const lb = toLin(d[i + 2]);
+    let g = 128;
+    if (vm === "oklab") {
+      g = Math.round(Math.max(0, Math.min(1, linearChannelToSrgb(okLabLuminance(lr, lg, lb)))) * 255);
+    } else if (vm === "rec709") {
+      g = Math.round(Math.max(0, Math.min(1, linearChannelToSrgb(rec709Luminance(lr, lg, lb)))) * 255);
+    } else if (vm === "notan_2t") {
+      const lum = Math.max(0, Math.min(1, okLabLuminance(lr, lg, lb) + bias));
+      g = Math.round((lum < 0.5 ? 0.14 : 0.88) * 255);
+    } else if (vm === "notan_3t") {
+      const lum = Math.max(0, Math.min(1, okLabLuminance(lr, lg, lb) + bias));
+      const v = lum < 0.36 ? 0.14 : lum < 0.68 ? 0.5 : 0.88;
+      g = Math.round(v * 255);
+    } else if (vm === "notan_5t") {
+      const lum = Math.max(0, Math.min(1, okLabLuminance(lr, lg, lb) + bias));
+      const v =
+        lum < 0.22 ? 0.1 : lum < 0.4 ? 0.3 : lum < 0.58 ? 0.5 : lum < 0.76 ? 0.72 : 0.9;
+      g = Math.round(v * 255);
+    } else if (vm === "silhouette") {
+      g = 232;
+    }
+    d[i] = g;
+    d[i + 1] = g;
+    d[i + 2] = g;
+  }
+}
+
+function drawRefPhotoRegion(
+  ctx: CanvasRenderingContext2D,
+  refPhoto: FallbackRefPhotoSource,
+  dst: ViewportRect,
+  state: HeliodonState,
+  alpha: number
+): void {
+  if (dst.w <= 1 || dst.h <= 1 || refPhoto.width <= 0 || refPhoto.height <= 0 || alpha <= 0.005) {
+    return;
+  }
+  const off = document.createElement("canvas");
+  off.width = dst.w;
+  off.height = dst.h;
+  const octx = off.getContext("2d");
+  if (!octx) return;
+
+  const panelAspect = dst.w / dst.h;
+  const refAspect = refPhoto.width / refPhoto.height;
+  const scaleX = refAspect < panelAspect ? refAspect / panelAspect : 1.0;
+  const scaleY = refAspect < panelAspect ? 1.0 : panelAspect / refAspect;
+  const z = Math.max(0.25, Math.min(4.0, state.reference.zoom || 1.0));
+  const panX = state.reference.pan_xy[0] || 0;
+  const panY = state.reference.pan_xy[1] || 0;
+
+  const drawW = dst.w * scaleX * z;
+  const drawH = dst.h * scaleY * z;
+  const centerX = dst.w * (0.5 + panX);
+  const centerY = dst.h * (0.5 + panY);
+
+  octx.save();
+  if (state.camera.flip_h) {
+    octx.translate(dst.w, 0);
+    octx.scale(-1, 1);
+  }
+  octx.drawImage(
+    refPhoto.canvas,
+    centerX - drawW * 0.5,
+    centerY - drawH * 0.5,
+    drawW,
+    drawH
+  );
+  octx.restore();
+
+  if (state.reference.filter_enabled) {
+    if (state.value_study.value_mode !== "off") {
+      const img = octx.getImageData(0, 0, dst.w, dst.h);
+      applyValueFilterToImageData(img, state);
+      octx.putImageData(img, 0, 0);
+    }
+    if (state.value_study.squint_enabled) {
+      const blurOff = document.createElement("canvas");
+      blurOff.width = dst.w;
+      blurOff.height = dst.h;
+      const bctx = blurOff.getContext("2d");
+      if (bctx) {
+        bctx.drawImage(off, 0, 0);
+        octx.clearRect(0, 0, dst.w, dst.h);
+        octx.save();
+        octx.filter = `blur(${(state.value_study.squint_amount * 7).toFixed(1)}px)`;
+        octx.drawImage(blurOff, 0, 0);
+        octx.restore();
+      }
+    }
+  }
+
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(dst.x, dst.y, dst.w, dst.h);
+  ctx.clip();
+  ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
+  ctx.drawImage(off, dst.x, dst.y);
+  ctx.restore();
+}
+
+interface FallbackLandmarkSpec {
+  cx: number;
+  cy: number;
+  cz: number;
+  r: number;
+  browRatio: number;
+  noseRatio: number;
+  chinRatio: number;
+  axX: number;
+  axZ: number;
+  facingYawDeg: number;
+}
+
+function getFallbackLandmarks(assetId: string): FallbackLandmarkSpec | null {
+  if (!supportsLoomisGuides(assetId)) return null;
+  if (assetId === "proc_sphere") {
+    return { cx: 0, cy: 0, cz: 0, r: 0.5, browRatio: 0, noseRatio: -0.667, chinRatio: -1.333, axX: 0, axZ: 0, facingYawDeg: 0 };
+  }
+  if (assetId === "model1" || assetId === "asaro_head") {
+    return { cx: 0, cy: 0.2, cz: -0.022, r: 0.292, browRatio: 0, noseRatio: -0.623, chinRatio: -1.315, axX: 0, axZ: 0, facingYawDeg: 0 };
+  }
+  if (assetId === "model2" || assetId === "proc_bust_proxy") {
+    return { cx: 0, cy: 0.18, cz: 0.024, r: 0.157, browRatio: 0, noseRatio: -0.688, chinRatio: -1.35, axX: 0, axZ: 0, facingYawDeg: 0 };
+  }
+  if (assetId === "model3" || assetId === "proc_planar_head") {
+    return { cx: 0, cy: 0.179, cz: 0.022, r: 0.157, browRatio: 0, noseRatio: -0.682, chinRatio: -1.338, axX: 0, axZ: 0, facingYawDeg: 0 };
+  }
+  if (assetId === "model4") {
+    return { cx: 0.024, cy: 0.155, cz: 0.011, r: 0.246, browRatio: 0.1, noseRatio: -0.39, chinRatio: -1.12, axX: 0, axZ: 0, facingYawDeg: -90 };
+  }
+  if (assetId === "model5") {
+    return { cx: 0, cy: 0.185, cz: -0.036, r: 0.302, browRatio: 0, noseRatio: -0.613, chinRatio: -1.288, axX: 0, axZ: 0, facingYawDeg: 0 };
+  }
+  return { cx: 0, cy: 0.16, cz: 0, r: 0.28, browRatio: 0, noseRatio: -0.66, chinRatio: -1.32, axX: 0, axZ: 0, facingYawDeg: 0 };
+}
+
+function projectFallbackPoint(
+  p: Vec3,
+  state: HeliodonState,
+  vp3d: ViewportRect,
+  fovRad: number
+): { sx: number; sy: number; camDepth: number } | null {
+  const { right, up, camDir } = getCameraBasis(state.camera.yaw_deg, state.camera.pitch_deg);
+  const tgt = {
+    x: state.camera.target[0] || 0,
+    y: state.camera.target[1] || 0,
+    z: state.camera.target[2] || 0,
+  };
+  const eye = {
+    x: tgt.x + camDir.x * state.camera.distance,
+    y: tgt.y + camDir.y * state.camera.distance,
+    z: tgt.z + camDir.z * state.camera.distance,
+  };
+  const rel = { x: p.x - eye.x, y: p.y - eye.y, z: p.z - eye.z };
+  const xCam = dot(rel, right);
+  const yCam = dot(rel, up);
+  const zForward = -dot(rel, camDir);
+  const aspect = Math.max(0.25, vp3d.w / Math.max(1, vp3d.h));
+
+  let ndcX: number;
+  let ndcY: number;
+  if (state.camera.projection === "ortho") {
+    const halfH = Math.max(0.35, state.camera.distance * Math.tan(0.5 * fovRad));
+    ndcX = xCam / (halfH * aspect);
+    ndcY = yCam / halfH;
+  } else {
+    if (zForward <= 0.08) return null;
+    const f = 1 / Math.tan(0.5 * fovRad);
+    ndcX = (xCam * (f / aspect)) / zForward;
+    ndcY = (yCam * f) / zForward;
+  }
+  const signedNdcX = state.camera.flip_h ? -ndcX : ndcX;
+  return {
+    sx: vp3d.x + (signedNdcX * 0.5 + 0.5) * vp3d.w,
+    sy: vp3d.y + (0.5 - ndcY * 0.5) * vp3d.h,
+    camDepth: dot({ x: p.x - tgt.x, y: p.y - tgt.y, z: p.z - tgt.z }, camDir),
+  };
+}
+
+function drawFallbackGuides(
+  ctx: CanvasRenderingContext2D,
+  state: HeliodonState,
+  vp3d: ViewportRect
+): void {
+  const { perspective_grid_mode, grid_opacity, loomis_guides_enabled, loomis_offset_y, loomis_scale } =
+    state.guides;
+  if (!loomis_guides_enabled && perspective_grid_mode === "off") return;
+
+  const focalMm = Math.max(16, Math.min(200, state.camera.focal_length_mm));
+  const fovRad = 2 * Math.atan(12 / focalMm);
+  const { right, camDir } = getCameraBasis(state.camera.yaw_deg, state.camera.pitch_deg);
+
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(vp3d.x, vp3d.y, vp3d.w, vp3d.h);
+  ctx.clip();
+  ctx.setLineDash([]);
+
+  // 1. Continuous Horizon & 1P/2P Perspective Grid (ZERO dashed lines)
+  if (perspective_grid_mode !== "off" && grid_opacity > 0.001) {
+    const op = Math.max(0, Math.min(1, grid_opacity));
+    const horizY =
+      state.camera.projection === "ortho"
+        ? vp3d.y + vp3d.h * 0.5
+        : vp3d.y +
+          (0.5 -
+            0.5 *
+              (Math.tan(degToRad(Math.max(-89, Math.min(89, state.camera.pitch_deg)))) /
+                Math.max(1e-4, Math.tan(0.5 * fovRad)))) *
+            vp3d.h;
+
+    if (horizY >= vp3d.y - 2 && horizY <= vp3d.y + vp3d.h + 2) {
+      ctx.strokeStyle = `rgba(218, 224, 232, ${Math.min(0.95, op * 1.15).toFixed(3)})`;
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.moveTo(vp3d.x, horizY);
+      ctx.lineTo(vp3d.x + vp3d.w, horizY);
+      ctx.stroke();
+    }
+
+    if (perspective_grid_mode === "grid_1p" || perspective_grid_mode === "grid_2p") {
+      const groundY = -0.502;
+      const angle = perspective_grid_mode === "grid_2p" ? Math.PI / 4 : 0;
+      const dirU = { x: Math.cos(angle), y: 0, z: Math.sin(angle) };
+      const dirV = { x: -Math.sin(angle), y: 0, z: Math.cos(angle) };
+      const linesHalf = 8;
+      const spacing = 0.35;
+      const extent = linesHalf * spacing;
+      for (let i = -linesHalf; i <= linesHalf; i++) {
+        const off = i * spacing;
+        const isMajor = i === 0;
+        ctx.strokeStyle = `rgba(198, 206, 218, ${(op * (isMajor ? 0.95 : 0.65)).toFixed(3)})`;
+        ctx.lineWidth = isMajor ? 1.2 : 1.0;
+
+        for (const [aDir, bDir] of [
+          [dirU, dirV],
+          [dirV, dirU],
+        ] as const) {
+          ctx.beginPath();
+          let started = false;
+          for (let s = 0; s <= 12; s++) {
+            const t = (s / 12) * 2 - 1;
+            const pt = {
+              x: aDir.x * off + bDir.x * t * extent,
+              y: groundY,
+              z: aDir.z * off + bDir.z * t * extent,
+            };
+            const proj = projectFallbackPoint(pt, state, vp3d, fovRad);
+            if (!proj) {
+              started = false;
+              continue;
+            }
+            if (!started) {
+              ctx.moveTo(proj.sx, proj.sy);
+              started = true;
+            } else {
+              ctx.lineTo(proj.sx, proj.sy);
+            }
+          }
+          ctx.stroke();
+        }
+      }
+    }
+  }
+
+  // 2. Continuous 3D Loomis Guides (matching asset manifest landmarks)
+  const lm = loomis_guides_enabled ? getFallbackLandmarks(state.asset.asset_id) : null;
+  if (lm) {
+    const offY = Math.max(-0.5, Math.min(0.5, loomis_offset_y || 0));
+    const scale = Math.max(0.5, Math.min(1.6, loomis_scale || 1));
+    const r = Math.max(0.05, lm.r * scale);
+    const rRing = r * 1.03;
+    const facingRad = degToRad(lm.facingYawDeg);
+    const ttYaw = degToRad(state.asset.turntable_deg.yaw);
+    const ttPitch = degToRad(state.asset.turntable_deg.pitch);
+    const ttRoll = degToRad(state.asset.turntable_deg.roll);
+
+    const rotY = (v: Vec3, a: number): Vec3 => ({
+      x: v.x * Math.cos(a) + v.z * Math.sin(a),
+      y: v.y,
+      z: -v.x * Math.sin(a) + v.z * Math.cos(a),
+    });
+    const rotX = (v: Vec3, a: number): Vec3 => ({
+      x: v.x,
+      y: v.y * Math.cos(a) - v.z * Math.sin(a),
+      z: v.y * Math.sin(a) + v.z * Math.cos(a),
+    });
+    const rotZ = (v: Vec3, a: number): Vec3 => ({
+      x: v.x * Math.cos(a) - v.y * Math.sin(a),
+      y: v.x * Math.sin(a) + v.y * Math.cos(a),
+      z: v.z,
+    });
+
+    const toWorld = (localOff: Vec3): Vec3 => {
+      const faced = rotY(localOff, facingRad);
+      const centered = {
+        x: lm.cx + faced.x,
+        y: lm.cy + offY + faced.y,
+        z: lm.cz + faced.z,
+      };
+      return rotY(rotX(rotZ(centered, ttRoll), ttPitch), ttYaw);
+    };
+
+    const drawWorldCurve = (pts: Vec3[], closed: boolean, alphaMul = 1.0) => {
+      const count = closed ? pts.length : pts.length - 1;
+      for (let i = 0; i < count; i++) {
+        const p0 = pts[i];
+        const p1 = pts[(i + 1) % pts.length];
+        const aProj = projectFallbackPoint(p0, state, vp3d, fovRad);
+        const bProj = projectFallbackPoint(p1, state, vp3d, fovRad);
+        if (!aProj || !bProj) continue;
+        const avgDepth = 0.5 * (aProj.camDepth + bProj.camDepth);
+        const alpha = (avgDepth >= -0.02 ? 0.72 : 0.18) * alphaMul;
+        ctx.strokeStyle = `rgba(226, 230, 238, ${alpha.toFixed(3)})`;
+        ctx.lineWidth = avgDepth >= -0.02 ? 1.35 : 1.0;
+        ctx.beginPath();
+        ctx.moveTo(aProj.sx, aProj.sy);
+        ctx.lineTo(bProj.sx, bProj.sy);
+        ctx.stroke();
+      }
+    };
+
+    const yBrow = lm.browRatio * r;
+    const yNose = lm.noseRatio * r;
+    const yChin = lm.chinRatio * r;
+
+    const browRing: Vec3[] = [];
+    const meridianRing: Vec3[] = [];
+    for (let i = 0; i < 40; i++) {
+      const th = (i / 40) * Math.PI * 2;
+      browRing.push(toWorld({ x: lm.axX + Math.sin(th) * rRing, y: yBrow, z: lm.axZ + Math.cos(th) * rRing }));
+      meridianRing.push(toWorld({ x: lm.axX, y: Math.cos(th) * rRing, z: lm.axZ + Math.sin(th) * rRing }));
+    }
+    drawWorldCurve(browRing, true);
+    drawWorldCurve(meridianRing, true);
+
+    drawWorldCurve(
+      [
+        toWorld({ x: lm.axX, y: yBrow, z: lm.axZ + rRing }),
+        toWorld({ x: lm.axX, y: yNose, z: lm.axZ + r * 1.07 }),
+        toWorld({ x: lm.axX, y: yChin, z: lm.axZ + r * 0.96 }),
+      ],
+      false
+    );
+
+    const sideXOff = r * 0.82;
+    const sideR = r * 0.62;
+    for (const sign of [-1, 1]) {
+      const sxOff = lm.axX + sign * sideXOff;
+      const sideOval: Vec3[] = [];
+      for (let i = 0; i < 32; i++) {
+        const th = (i / 32) * Math.PI * 2;
+        sideOval.push(toWorld({ x: sxOff, y: yBrow + Math.cos(th) * sideR, z: lm.axZ + Math.sin(th) * sideR }));
+      }
+      drawWorldCurve(sideOval, true);
+      drawWorldCurve(
+        [
+          toWorld({ x: sxOff, y: yBrow, z: lm.axZ - sideR }),
+          toWorld({ x: sxOff, y: yBrow, z: lm.axZ + sideR }),
+        ],
+        false,
+        0.85
+      );
+      drawWorldCurve(
+        [
+          toWorld({ x: sxOff, y: yBrow - sideR, z: lm.axZ }),
+          toWorld({ x: sxOff, y: yBrow + sideR, z: lm.axZ }),
+        ],
+        false,
+        0.85
+      );
+    }
+
+    const emitArc = (yOff: number, rad: number, span: number, segs: number, aMul: number) => {
+      const pts: Vec3[] = [];
+      for (let i = 0; i <= segs; i++) {
+        const ang = ((i / segs) * 2 - 1) * span;
+        pts.push(toWorld({ x: lm.axX + Math.sin(ang) * rad, y: yOff, z: lm.axZ + Math.cos(ang) * rad }));
+      }
+      drawWorldCurve(pts, false, aMul);
+    };
+    emitArc(0.65 * r, rRing * 0.78, 0.78, 12, 0.85);
+    emitArc(yNose, r * 1.08, 0.62, 12, 0.9);
+    emitArc(yChin, r * 0.96, 0.38, 8, 0.95);
+    void right;
+    void camDir;
+  }
+
+  ctx.restore();
+}
+
 export function drawAnalyticalFallback(
   canvas: HTMLCanvasElement,
   state: HeliodonState,
-  gizmos?: FallbackGizmoVisual
+  gizmos?: FallbackGizmoVisual,
+  refPhoto?: FallbackRefPhotoSource | null,
+  options?: FallbackRenderOptions
 ): void {
   const ctx = canvas.getContext("2d");
   if (!ctx) {
@@ -414,29 +844,32 @@ export function drawAnalyticalFallback(
   const h = canvas.height;
   ctx.clearRect(0, 0, w, h);
 
+  const suppressOverlays = Boolean(options?.suppressOverlays);
+  const hasRef = !suppressOverlays && Boolean(refPhoto) && state.reference.view_mode !== "off";
+  const viewMode = hasRef ? state.reference.view_mode : "off";
+  const vp3d = computeViewport3dRect(w, h, viewMode, state.reference.split_pos, hasRef);
+
   const grayBg = state.ui.calibrated_gray_backdrop || state.ui.theme === "editorial_light";
   ctx.fillStyle = grayBg ? "#808080" : "#1D1F24";
   ctx.fillRect(0, 0, w, h);
 
-  if (state.ui.calibrated_gray_frame) {
-    ctx.strokeStyle = "#808080";
-    ctx.lineWidth = Math.max(10, Math.round(Math.min(w, h) * 0.03));
-    ctx.strokeRect(
-      ctx.lineWidth * 0.5,
-      ctx.lineWidth * 0.5,
-      w - ctx.lineWidth,
-      h - ctx.lineWidth
-    );
+  if (hasRef && refPhoto && viewMode === "underlay") {
+    drawRefPhotoRegion(ctx, refPhoto, { x: 0, y: 0, w, h }, state, state.reference.opacity);
   }
 
-  const cx = Math.floor(w * 0.5);
-  const cy = Math.floor(h * 0.5);
-  const fovScale =
-    state.camera.projection === "ortho"
-      ? 1.05
-      : 0.7 + (85 / Math.max(24, state.camera.focal_length_mm)) * 0.25;
-  const distScale = Math.max(0.45, Math.min(1.6, 5.2 / Math.max(1.5, state.camera.distance)));
-  const r = Math.max(44, Math.floor((Math.min(w, h) * 0.24 * distScale) / fovScale));
+  const focalMm = Math.max(16, Math.min(200, state.camera.focal_length_mm));
+  const fovRad = 2 * Math.atan(12 / focalMm);
+  const halfH = Math.max(0.35, state.camera.distance * Math.tan(0.5 * fovRad));
+  const pxPerWorld = (vp3d.h * 0.5) / halfH;
+  const r = Math.max(24, Math.min(Math.max(vp3d.w, vp3d.h) * 2, Math.round(0.5 * pxPerWorld)));
+  const originProj = projectFallbackPoint({ x: 0, y: 0, z: 0 }, state, vp3d, fovRad);
+  const cx = Math.floor(originProj ? originProj.sx : vp3d.x + vp3d.w * 0.5);
+  const cy = Math.floor(originProj ? originProj.sy : vp3d.y + vp3d.h * 0.5);
+
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(vp3d.x, vp3d.y, vp3d.w, vp3d.h);
+  ctx.clip();
 
   if (state.asset.ground_plane_enabled) {
     ctx.save();
@@ -450,10 +883,14 @@ export function drawAnalyticalFallback(
     ctx.restore();
   }
 
-  const left = Math.max(0, cx - r);
-  const top = Math.max(0, cy - r);
-  const size = Math.min(w - left, h - top, r * 2);
-  if (size <= 4) {
+  const left = Math.max(vp3d.x, Math.floor(cx - r));
+  const top = Math.max(vp3d.y, Math.floor(cy - r));
+  const rightEdge = Math.min(vp3d.x + vp3d.w, Math.ceil(cx + r));
+  const bottomEdge = Math.min(vp3d.y + vp3d.h, Math.ceil(cy + r));
+  const drawW = rightEdge - left;
+  const drawH = bottomEdge - top;
+  if (drawW <= 4 || drawH <= 4) {
+    ctx.restore();
     return;
   }
 
@@ -587,14 +1024,14 @@ export function drawAnalyticalFallback(
     return [b * 0.86, b * 0.84, b * 0.8];
   };
 
-  const img = ctx.getImageData(left, top, size, size);
+  const img = ctx.getImageData(left, top, drawW, drawH);
   const data = img.data;
 
-  for (let py = 0; py < size; py++) {
-    for (let px = 0; px < size; px++) {
-      const rawU = (px - r + 0.5) / r;
+  for (let py = 0; py < drawH; py++) {
+    for (let px = 0; px < drawW; px++) {
+      const rawU = (left + px - cx + 0.5) / r;
       const u = state.camera.flip_h ? -rawU : rawU;
-      const v = -(py - r + 0.5) / r;
+      const v = -(top + py - cy + 0.5) / r;
 
       let nx = u;
       let ny = v;
@@ -651,23 +1088,63 @@ export function drawAnalyticalFallback(
           ny = (dRing / 0.27) * (v / rad);
           nz = Math.sqrt(Math.max(0.04, 1 - (dRing / 0.27) * (dRing / 0.27)));
         }
-      } else {
-        const ovalScale =
-          assetId === "proc_planar_head" ||
-          assetId === "asaro_head" ||
-          assetId === "proc_bust_proxy"
-            ? 1.16
-            : 1.0;
-        const rx = u * ovalScale;
-        const ry = v;
+      } else if (assetId === "model2" || assetId === "model3" || assetId === "proc_bust_proxy") {
+        const rx = u / 0.3;
+        const ry = (v - 0.36) / 0.32;
         const rr = rx * rx + ry * ry;
         if (rr <= 1) {
           inside = true;
-          if (
-            state.material.planar_shading ||
-            assetId === "proc_planar_head" ||
-            assetId === "asaro_head"
-          ) {
+          nx = Math.round(rx * 3) / 3;
+          ny = Math.round(ry * 3) / 3;
+          nz = Math.sqrt(Math.max(0.05, 1 - Math.min(0.95, nx * nx + ny * ny)));
+        } else if (v >= -0.08 && v < 0.36 && Math.abs(u) <= 0.24 * Math.max(0.55, (v + 0.14) / 0.5)) {
+          inside = true;
+          nx = (u / 0.24) * 0.85;
+          ny = -0.15;
+          nz = Math.sqrt(Math.max(0.08, 1 - Math.min(0.92, nx * nx)));
+        } else if (v >= -0.26 && v < -0.04 && Math.abs(u) < 0.16) {
+          inside = true;
+          nx = (u / 0.16) * 0.85;
+          ny = 0.0;
+          nz = Math.sqrt(Math.max(0.08, 1 - Math.min(0.92, nx * nx)));
+        } else if (v >= -0.74 && v < -0.22 && Math.abs(u) < 0.78 - Math.max(0, v + 0.22) * 0.5) {
+          inside = true;
+          nx = Math.round(u * 3) / 3;
+          ny = 0.32;
+          nz = Math.sqrt(Math.max(0.08, 1 - Math.min(0.92, nx * nx + ny * ny)));
+        }
+      } else if (assetId === "model4") {
+        const rx = (u - 0.048) / 0.44;
+        const ry = (v - 0.31) / 0.49;
+        const rr = rx * rx + ry * ry;
+        if (rr <= 1) {
+          inside = true;
+          nx = rx;
+          ny = ry;
+          nz = Math.sqrt(Math.max(0, 1 - rr));
+        } else if (v >= -0.24 && v < 0.25 && Math.abs(u - 0.03) <= 0.34 * Math.max(0.5, (v + 0.3) / 0.55)) {
+          inside = true;
+          nx = ((u - 0.03) / 0.34) * 0.85;
+          ny = -0.12;
+          nz = Math.sqrt(Math.max(0.08, 1 - Math.min(0.92, nx * nx)));
+        } else if (v >= -0.78 && v < -0.2 && Math.abs(u - 0.03) < 0.24) {
+          inside = true;
+          nx = ((u - 0.03) / 0.24) * 0.85;
+          ny = 0.02;
+          nz = Math.sqrt(Math.max(0.08, 1 - Math.min(0.92, nx * nx)));
+        }
+      } else if (
+        assetId === "model1" ||
+        assetId === "model5" ||
+        assetId === "asaro_head" ||
+        assetId === "proc_planar_head"
+      ) {
+        const rx = u / 0.52;
+        const ry = (v - 0.38) / 0.58;
+        const rr = rx * rx + ry * ry;
+        if (rr <= 1) {
+          inside = true;
+          if (state.material.planar_shading || assetId === "asaro_head" || assetId === "proc_planar_head") {
             nx = Math.round(rx * 3) / 3;
             ny = Math.round(ry * 3) / 3;
             nz = Math.sqrt(Math.max(0.05, 1 - Math.min(0.95, nx * nx + ny * ny)));
@@ -676,11 +1153,32 @@ export function drawAnalyticalFallback(
             ny = ry;
             nz = Math.sqrt(Math.max(0, 1 - rr));
           }
-        } else if (assetId === "proc_bust_proxy" && v < -0.55 && v > -0.98 && Math.abs(u) < 0.92) {
+        } else if (v >= -0.36 && v < 0.3 && Math.abs(u) <= 0.42 * Math.max(0.52, (v + 0.44) / 0.74)) {
           inside = true;
-          nx = u * 0.7;
-          ny = 0.35;
-          nz = Math.sqrt(Math.max(0.08, 1 - nx * nx - ny * ny));
+          nx = (u / 0.42) * 0.85;
+          ny = -0.15;
+          nz = Math.sqrt(Math.max(0.08, 1 - Math.min(0.92, nx * nx)));
+        } else if (v >= -0.88 && v < -0.26 && Math.abs(u) < 0.26) {
+          inside = true;
+          nx = (u / 0.26) * 0.85;
+          ny = 0.04;
+          nz = Math.sqrt(Math.max(0.08, 1 - Math.min(0.92, nx * nx)));
+        }
+      } else {
+        const rx = u;
+        const ry = v;
+        const rr = rx * rx + ry * ry;
+        if (rr <= 1) {
+          inside = true;
+          if (state.material.planar_shading) {
+            nx = Math.round(rx * 3) / 3;
+            ny = Math.round(ry * 3) / 3;
+            nz = Math.sqrt(Math.max(0.05, 1 - Math.min(0.95, nx * nx + ny * ny)));
+          } else {
+            nx = rx;
+            ny = ry;
+            nz = Math.sqrt(Math.max(0, 1 - rr));
+          }
         }
       }
 
@@ -711,7 +1209,10 @@ export function drawAnalyticalFallback(
           lb += (gndRgb[2] * (1 - ht) + skyRgb[2] * ht) * baseAlbedo[2] * hi;
         }
 
-        const goboMult = sampleFallbackGobo((px - r) / Math.max(1, r), -(py - r) / Math.max(1, r));
+        const goboMult = sampleFallbackGobo(
+          (left + px - cx) / Math.max(1, r),
+          -(top + py - cy) / Math.max(1, r)
+        );
 
         for (let li = 0; li < lights.length; li++) {
           const l = lights[li];
@@ -798,10 +1299,16 @@ export function drawAnalyticalFallback(
         outG = g;
         outB = g;
       } else if (vm === "notan_2t" || vm === "notan_3t" || vm === "notan_5t") {
-        const levels = vm === "notan_2t" ? 2 : vm === "notan_3t" ? 3 : 5;
-        const shifted = Math.max(0, Math.min(0.999, okLabLuminance(lr, lg, lb) + bias));
-        const q = Math.floor(shifted * levels) / (levels - 1);
-        const g = Math.round(q * 238);
+        const lum = Math.max(0, Math.min(1, okLabLuminance(lr, lg, lb) + bias));
+        let q = 0.5;
+        if (vm === "notan_2t") {
+          q = lum < 0.5 ? 0.14 : 0.88;
+        } else if (vm === "notan_3t") {
+          q = lum < 0.36 ? 0.14 : lum < 0.68 ? 0.5 : 0.88;
+        } else {
+          q = lum < 0.22 ? 0.1 : lum < 0.4 ? 0.3 : lum < 0.58 ? 0.5 : lum < 0.76 ? 0.72 : 0.9;
+        }
+        const g = Math.round(q * 255);
         outR = g;
         outG = g;
         outB = g;
@@ -822,7 +1329,7 @@ export function drawAnalyticalFallback(
         outB = outB * 0.35 + tCol[2] * 255 * 0.65;
       }
 
-      const idx = (py * size + px) * 4;
+      const idx = (py * drawW + px) * 4;
       data[idx] = Math.round(outR);
       data[idx + 1] = Math.round(outG);
       data[idx + 2] = Math.round(outB);
@@ -834,16 +1341,42 @@ export function drawAnalyticalFallback(
   if (state.value_study.squint_enabled) {
     ctx.save();
     const off = document.createElement("canvas");
-    off.width = w;
-    off.height = h;
+    off.width = vp3d.w;
+    off.height = vp3d.h;
     const octx = off.getContext("2d");
     if (octx) {
-      octx.drawImage(canvas, 0, 0);
+      octx.drawImage(canvas, vp3d.x, vp3d.y, vp3d.w, vp3d.h, 0, 0, vp3d.w, vp3d.h);
       ctx.filter = `blur(${(state.value_study.squint_amount * 7).toFixed(1)}px)`;
-      ctx.drawImage(off, 0, 0);
+      ctx.drawImage(off, vp3d.x, vp3d.y);
     }
     ctx.restore();
   }
+  ctx.restore();
 
-  drawDiegeticGlyphs(ctx, state, w, h, gizmos);
+  if (!suppressOverlays) {
+    drawFallbackGuides(ctx, state, vp3d);
+  }
+
+  if (hasRef && refPhoto && viewMode === "overlay") {
+    drawRefPhotoRegion(ctx, refPhoto, { x: 0, y: 0, w, h }, state, state.reference.opacity);
+  } else if (hasRef && refPhoto && viewMode === "diptych") {
+    drawRefPhotoRegion(ctx, refPhoto, { x: 0, y: 0, w: vp3d.x, h }, state, 1.0);
+    ctx.save();
+    ctx.fillStyle = grayBg ? "rgba(26, 29, 34, 0.28)" : "rgba(236, 238, 240, 0.24)";
+    ctx.fillRect(vp3d.x, 0, 1, h);
+    ctx.restore();
+  }
+
+  if (state.ui.calibrated_gray_frame) {
+    ctx.strokeStyle = "#808080";
+    ctx.lineWidth = Math.max(10, Math.round(Math.min(w, h) * 0.03));
+    ctx.strokeRect(
+      ctx.lineWidth * 0.5,
+      ctx.lineWidth * 0.5,
+      w - ctx.lineWidth,
+      h - ctx.lineWidth
+    );
+  }
+
+  drawDiegeticGlyphs(ctx, state, vp3d, gizmos);
 }

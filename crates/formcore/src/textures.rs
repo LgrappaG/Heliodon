@@ -11,6 +11,8 @@ use crate::state::GoboMode;
 
 const MAX_PNG_INPUT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_TEXTURE_DIM: u32 = 4096;
+pub const MAX_REF_PHOTO_DIM: u32 = 2048;
+const MAX_REF_DECODE_DIM: u32 = 8192;
 
 #[derive(Debug, Clone)]
 pub struct CpuMipLevel {
@@ -100,6 +102,14 @@ pub fn build_rgba8_mip_chain(
 
 /// Decodes arbitrary 8/16-bit PNG bytes (Gray, GrayAlpha, RGB, RGBA, Indexed) into tightly packed RGBA8.
 pub fn decode_png_to_rgba8(png_bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    decode_png_to_rgba8_limit(png_bytes, MAX_TEXTURE_DIM)
+}
+
+/// Decodes arbitrary 8/16-bit PNG bytes up to `max_dim` per side into tightly packed RGBA8.
+pub fn decode_png_to_rgba8_limit(
+    png_bytes: &[u8],
+    max_dim: u32,
+) -> Result<(u32, u32, Vec<u8>), String> {
     if png_bytes.is_empty() || png_bytes.len() > MAX_PNG_INPUT_BYTES {
         return Err("PNG byte buffer empty or exceeds 32 MB limit".to_string());
     }
@@ -111,11 +121,12 @@ pub fn decode_png_to_rgba8(png_bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), Stri
     let info = reader.info();
     if info.width == 0
         || info.height == 0
-        || info.width > MAX_TEXTURE_DIM
-        || info.height > MAX_TEXTURE_DIM
+        || info.width > max_dim
+        || info.height > max_dim
+        || (info.width as u64) * (info.height as u64) > 64 * 1024 * 1024
     {
         return Err(format!(
-            "PNG dimensions {}x{} out of bounds (1..={MAX_TEXTURE_DIM})",
+            "PNG dimensions {}x{} out of bounds (1..={max_dim})",
             info.width, info.height
         ));
     }
@@ -216,6 +227,134 @@ pub fn build_gobo_mip_chain_from_png(png_bytes: &[u8]) -> Result<CpuTextureMipCh
 pub fn build_matcap_mip_chain_from_png(png_bytes: &[u8]) -> Result<CpuTextureMipChain, String> {
     let (w, h, rgba) = decode_png_to_rgba8(png_bytes)?;
     build_rgba8_mip_chain(w, h, rgba, true)
+}
+
+/// Downscales an sRGB RGBA8 image so `max(width, height) <= max_dim`, preserving aspect ratio.
+/// Uses iterative linear-space 2x2 box reductions followed by a final linear-space bilinear pass.
+pub fn downscale_rgba8_max_dim(
+    rgba8: &[u8],
+    width: u32,
+    height: u32,
+    max_dim: u32,
+) -> Result<(u32, u32, Vec<u8>), String> {
+    if width == 0 || height == 0 || max_dim == 0 {
+        return Err(format!("invalid dimensions {width}x{height} (max_dim={max_dim})"));
+    }
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| "reference photo byte size overflow".to_string())?;
+    if rgba8.len() != expected {
+        return Err(format!(
+            "reference photo byte length {} != expected {expected}",
+            rgba8.len()
+        ));
+    }
+    if width <= max_dim && height <= max_dim {
+        return Ok((width, height, rgba8.to_vec()));
+    }
+
+    let mut cur_w = width;
+    let mut cur_h = height;
+    let mut cur_buf = rgba8.to_vec();
+
+    // Halve iteratively while image is >= 2x target bound so bilinear pass has minimal aliasing.
+    while cur_w > max_dim * 2 || cur_h > max_dim * 2 {
+        let next_w = (cur_w / 2).max(1);
+        let next_h = (cur_h / 2).max(1);
+        let mut next = Vec::with_capacity((next_w as usize) * (next_h as usize) * 4);
+        let pw = cur_w as usize;
+        let ph = cur_h as usize;
+        for y in 0..next_h as usize {
+            let y0 = (y * 2).min(ph - 1);
+            let y1 = (y * 2 + 1).min(ph - 1);
+            for x in 0..next_w as usize {
+                let x0 = (x * 2).min(pw - 1);
+                let x1 = (x * 2 + 1).min(pw - 1);
+                let coords = [(x0, y0), (x1, y0), (x0, y1), (x1, y1)];
+                let mut acc = [0.0_f32; 4];
+                for &(sx, sy) in &coords {
+                    let off = (sy * pw + sx) * 4;
+                    acc[0] += srgb_to_linear(cur_buf[off] as f32 / 255.0);
+                    acc[1] += srgb_to_linear(cur_buf[off + 1] as f32 / 255.0);
+                    acc[2] += srgb_to_linear(cur_buf[off + 2] as f32 / 255.0);
+                    acc[3] += cur_buf[off + 3] as f32 / 255.0;
+                }
+                next.push((linear_to_srgb(acc[0] * 0.25) * 255.0).round().clamp(0.0, 255.0) as u8);
+                next.push((linear_to_srgb(acc[1] * 0.25) * 255.0).round().clamp(0.0, 255.0) as u8);
+                next.push((linear_to_srgb(acc[2] * 0.25) * 255.0).round().clamp(0.0, 255.0) as u8);
+                next.push(((acc[3] * 0.25) * 255.0).round().clamp(0.0, 255.0) as u8);
+            }
+        }
+        cur_w = next_w;
+        cur_h = next_h;
+        cur_buf = next;
+    }
+
+    if cur_w <= max_dim && cur_h <= max_dim {
+        return Ok((cur_w, cur_h, cur_buf));
+    }
+
+    let scale = (max_dim as f32 / cur_w as f32).min(max_dim as f32 / cur_h as f32);
+    let dst_w = ((cur_w as f32 * scale).round() as u32).clamp(1, max_dim);
+    let dst_h = ((cur_h as f32 * scale).round() as u32).clamp(1, max_dim);
+    let mut dst = Vec::with_capacity((dst_w as usize) * (dst_h as usize) * 4);
+    let sw = cur_w as usize;
+    let sh = cur_h as usize;
+
+    for dy in 0..dst_h {
+        let fy = ((dy as f32 + 0.5) / dst_h as f32) * cur_h as f32 - 0.5;
+        let y0 = (fy.floor() as isize).clamp(0, sh as isize - 1) as usize;
+        let y1 = (y0 + 1).min(sh - 1);
+        let wy = (fy - y0 as f32).clamp(0.0, 1.0);
+        for dx in 0..dst_w {
+            let fx = ((dx as f32 + 0.5) / dst_w as f32) * cur_w as f32 - 0.5;
+            let x0 = (fx.floor() as isize).clamp(0, sw as isize - 1) as usize;
+            let x1 = (x0 + 1).min(sw - 1);
+            let wx = (fx - x0 as f32).clamp(0.0, 1.0);
+
+            let idx00 = (y0 * sw + x0) * 4;
+            let idx10 = (y0 * sw + x1) * 4;
+            let idx01 = (y1 * sw + x0) * 4;
+            let idx11 = (y1 * sw + x1) * 4;
+
+            let w00 = (1.0 - wx) * (1.0 - wy);
+            let w10 = wx * (1.0 - wy);
+            let w01 = (1.0 - wx) * wy;
+            let w11 = wx * wy;
+
+            for c in 0..3 {
+                let v = srgb_to_linear(cur_buf[idx00 + c] as f32 / 255.0) * w00
+                    + srgb_to_linear(cur_buf[idx10 + c] as f32 / 255.0) * w10
+                    + srgb_to_linear(cur_buf[idx01 + c] as f32 / 255.0) * w01
+                    + srgb_to_linear(cur_buf[idx11 + c] as f32 / 255.0) * w11;
+                dst.push((linear_to_srgb(v) * 255.0).round().clamp(0.0, 255.0) as u8);
+            }
+            let a = (cur_buf[idx00 + 3] as f32 * w00
+                + cur_buf[idx10 + 3] as f32 * w10
+                + cur_buf[idx01 + 3] as f32 * w01
+                + cur_buf[idx11 + 3] as f32 * w11)
+                / 255.0;
+            dst.push((a * 255.0).round().clamp(0.0, 255.0) as u8);
+        }
+    }
+
+    Ok((dst_w, dst_h, dst))
+}
+
+/// Validates and downscales an sRGB RGBA8 reference photo to `<= 2048px` per side.
+pub fn prepare_ref_photo_rgba8(
+    width: u32,
+    height: u32,
+    rgba8: &[u8],
+) -> Result<(u32, u32, Vec<u8>), String> {
+    downscale_rgba8_max_dim(rgba8, width, height, MAX_REF_PHOTO_DIM)
+}
+
+/// Decodes a PNG reference photo and downscales to `<= 2048px` per side if larger.
+pub fn decode_ref_photo_png(png_bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    let (w, h, rgba) = decode_png_to_rgba8_limit(png_bytes, MAX_REF_DECODE_DIM)?;
+    downscale_rgba8_max_dim(&rgba, w, h, MAX_REF_PHOTO_DIM)
 }
 
 fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
