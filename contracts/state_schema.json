@@ -271,6 +271,23 @@
         "zoom": { "type": "number", "minimum": 0.25, "maximum": 4.0, "default": 1.0 },
         "light_is_rim": { "type": "boolean", "default": false }
       }
+    },
+    "scene_slots": {
+      "type": "array",
+      "maxItems": 4,
+      "items": { "$ref": "#/$defs/sceneSlot" },
+      "default": []
+    },
+    "active_slot": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 3,
+      "default": 0
+    },
+    "transform_mode": {
+      "type": "string",
+      "enum": ["none", "move", "rotate", "scale"],
+      "default": "none"
     }
   },
   "$defs": {
@@ -361,6 +378,33 @@
           "maxItems": 5,
           "items": { "$ref": "#/$defs/fingerPoseOverride" }
         }
+      }
+    },
+    "sceneSlot": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "slot_index": { "type": "integer", "minimum": 0, "maximum": 3, "default": 0 },
+        "enabled": { "type": "boolean", "default": false },
+        "asset_id": { "type": "string", "default": "" },
+        "label": { "type": "string", "default": "" },
+        "position": {
+          "type": "array",
+          "items": { "type": "number" },
+          "minItems": 3,
+          "maxItems": 3,
+          "default": [0.0, 0.0, 0.0]
+        },
+        "rotation_deg": {
+          "type": "array",
+          "items": { "type": "number" },
+          "minItems": 3,
+          "maxItems": 3,
+          "default": [0.0, 0.0, 0.0]
+        },
+        "scale": { "type": "number", "minimum": 0.1, "maximum": 4.0, "default": 1.0 },
+        "attach_socket": { "type": "string", "enum": ["none", "palm", "pinch"], "default": "none" },
+        "socket_host_slot": { "type": ["integer", "null"], "minimum": 0, "maximum": 3, "default": null }
       }
     }
   }

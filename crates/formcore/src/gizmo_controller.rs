@@ -10,7 +10,10 @@
 use glam::{EulerRot, Mat4, Quat, Vec3, Vec4};
 
 use crate::mesh::FormMesh;
-use crate::state::{spherical_to_dir, viewport_3d_rect, HeliodonState, StateController};
+use crate::state::{
+    spherical_to_dir, viewport_3d_rect, HeliodonState, StateController, TransformToolMode,
+    MAX_SCENE_SLOTS,
+};
 use crate::uniforms::{
     GizmoLightGpu, GizmoUniforms, GIZMO_STATE_DRAGGING, GIZMO_STATE_HOVERED, GIZMO_STATE_MUTED,
     GIZMO_STATE_SELECTED, GIZMO_STATE_SHOW_GAUGE, GIZMO_STATE_SOLO, MAX_LIGHTS,
@@ -18,7 +21,26 @@ use crate::uniforms::{
 
 pub const GIZMO_ORBIT_RADIUS: f32 = 1.08;
 const GIZMO_HIT_RADIUS_PX: f32 = 24.0;
+const TRANSFORM_HIT_RADIUS_PX: f32 = 14.0;
 const FADE_DURATION_MS: f32 = 120.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum TransformAxis {
+    X = 0,
+    Y = 1,
+    Z = 2,
+}
+
+impl TransformAxis {
+    pub fn unit_vec(self) -> Vec3 {
+        match self {
+            Self::X => Vec3::X,
+            Self::Y => Vec3::Y,
+            Self::Z => Vec3::Z,
+        }
+    }
+}
 
 /// Computes camera-adaptive gizmo orbit radius so orbs never clip off-screen at 85mm/135mm
 /// while staying outside the normalized 0.5-radius subject sphere.
@@ -303,6 +325,11 @@ pub struct GizmoController {
     anim_elapsed_ms: f32,
     animating: bool,
     cached_bvh: Option<MeshBvh>,
+    transform_dragging_axis: Option<TransformAxis>,
+    transform_drag_start_px: Option<(f32, f32)>,
+    transform_drag_start_pos: [f32; 3],
+    transform_drag_start_rot: [f32; 3],
+    transform_drag_start_scale: f32,
 }
 
 impl Default for GizmoController {
@@ -323,6 +350,11 @@ impl Default for GizmoController {
             anim_elapsed_ms: FADE_DURATION_MS,
             animating: false,
             cached_bvh: None,
+            transform_dragging_axis: None,
+            transform_drag_start_px: None,
+            transform_drag_start_pos: [0.0; 3],
+            transform_drag_start_rot: [0.0; 3],
+            transform_drag_start_scale: 1.0,
         }
     }
 }
@@ -470,6 +502,95 @@ fn ray_sphere_intersect(orig: Vec3, dir: Vec3, radius: f32) -> Option<(f32, Vec3
     }
     let hit = orig + dir * t_hit;
     Some((t_hit, hit.normalize_or_zero()))
+}
+
+fn dist_point_to_segment_2d(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
+    let abx = b[0] - a[0];
+    let aby = b[1] - a[1];
+    let len_sq = abx * abx + aby * aby;
+    if len_sq <= 1e-6 {
+        return (p[0] - a[0]).hypot(p[1] - a[1]);
+    }
+    let t = (((p[0] - a[0]) * abx + (p[1] - a[1]) * aby) / len_sq).clamp(0.0, 1.0);
+    let qx = a[0] + abx * t;
+    let qy = a[1] + aby * t;
+    (p[0] - qx).hypot(p[1] - qy)
+}
+
+/// Raycasts active 4-slot scene meshes in logical viewport coordinates (`Diptych` + `Flip H` aware)
+/// and returns the closest hit slot index `0..=3`.
+pub fn pick_scene_slot(
+    x_logical: f32,
+    y_logical: f32,
+    view_w: f32,
+    view_h: f32,
+    state: &HeliodonState,
+    slot_meshes: &[Option<&FormMesh>; MAX_SCENE_SLOTS],
+    slot_worlds: &[Option<Mat4>; MAX_SCENE_SLOTS],
+) -> Option<u8> {
+    if view_w <= 1.0 || view_h <= 1.0 {
+        return None;
+    }
+    let vp_3d = viewport_3d_rect(
+        view_w.round().max(1.0) as u32,
+        view_h.round().max(1.0) as u32,
+        state.reference.view_mode,
+        state.reference.split_pos,
+    );
+    if x_logical < vp_3d.x as f32 || x_logical > (vp_3d.x + vp_3d.w) as f32 {
+        return None;
+    }
+    let local_x = x_logical - vp_3d.x as f32;
+    let local_y = y_logical - vp_3d.y as f32;
+    let cam_u = StateController::build_camera_uniforms_from(state, vp_3d.w, vp_3d.h, 1.0);
+    let inv_vp = Mat4::from_cols_array_2d(&cam_u.inv_view_proj);
+    let (ray_orig, ray_dir) = ray_from_logical(
+        local_x,
+        local_y,
+        vp_3d.w as f32,
+        vp_3d.h as f32,
+        state.camera.flip_h,
+        inv_vp,
+    );
+
+    let slots = state.resolved_scene_slots();
+    let mut best: Option<(u8, f32)> = None;
+    for i in 0..MAX_SCENE_SLOTS {
+        if !slots[i].enabled {
+            continue;
+        }
+        let Some(world) = slot_worlds[i] else {
+            continue;
+        };
+        if world.determinant().abs() < 1e-8 {
+            continue;
+        }
+        let inv_world = world.inverse();
+        let local_orig = inv_world.transform_point3(ray_orig);
+        let local_dir_raw = inv_world.transform_vector3(ray_dir);
+        let dir_scale = local_dir_raw.length();
+        if dir_scale <= 1e-6 {
+            continue;
+        }
+        let local_dir = local_dir_raw / dir_scale;
+
+        if ray_sphere_intersect(local_orig, local_dir, 0.62).is_none() {
+            continue;
+        }
+        let local_t = if let Some(mesh) = slot_meshes[i] {
+            let bvh = MeshBvh::build(mesh);
+            bvh.raycast(mesh, local_orig, local_dir).map(|(t, _)| t)
+        } else {
+            ray_sphere_intersect(local_orig, local_dir, 0.50).map(|(t, _)| t)
+        };
+        if let Some(t_loc) = local_t {
+            let world_t = t_loc / dir_scale;
+            if world_t.is_finite() && best.is_none_or(|(_, bt)| world_t < bt) {
+                best = Some((i as u8, world_t));
+            }
+        }
+    }
+    best.map(|(idx, _)| idx)
 }
 
 impl GizmoController {
@@ -1150,6 +1271,259 @@ impl GizmoController {
         }
         info.occluded = mesh_depth_probe(world_pos);
         info
+    }
+
+    pub fn active_transform_axis(&self) -> Option<TransformAxis> {
+        self.transform_dragging_axis
+    }
+
+    /// Hit-tests the diegetic `Move / Rotate / Scale` axis handles for the active slot.
+    /// Returns `None` on empty viewport space so normal pointer dragging stays Camera Orbit.
+    #[allow(clippy::too_many_arguments)]
+    pub fn begin_transform_drag(
+        &mut self,
+        controller: &mut StateController,
+        x_logical: f32,
+        y_logical: f32,
+        view_w: f32,
+        view_h: f32,
+        slot_world: Mat4,
+    ) -> Option<TransformAxis> {
+        let mode = controller.state().transform_mode;
+        if mode == TransformToolMode::None || view_w <= 1.0 || view_h <= 1.0 {
+            return None;
+        }
+        let vp_3d = viewport_3d_rect(
+            view_w.round().max(1.0) as u32,
+            view_h.round().max(1.0) as u32,
+            controller.state().reference.view_mode,
+            controller.state().reference.split_pos,
+        );
+        if x_logical < vp_3d.x as f32 || x_logical > (vp_3d.x + vp_3d.w) as f32 {
+            return None;
+        }
+        let cam_u = StateController::build_camera_uniforms_from(
+            controller.state(),
+            vp_3d.w,
+            vp_3d.h,
+            1.0,
+        );
+        let vp = Mat4::from_cols_array_2d(&cam_u.view_proj);
+        let flip_h = controller.state().camera.flip_h;
+        let rx = vp_3d.x as f32;
+        let ry = vp_3d.y as f32;
+        let rw = vp_3d.w as f32;
+        let rh = vp_3d.h as f32;
+
+        let center = slot_world.w_axis.truncate();
+        let mut best: Option<(TransformAxis, f32)> = None;
+        let axes = [TransformAxis::X, TransformAxis::Y, TransformAxis::Z];
+
+        match mode {
+            TransformToolMode::None => return None,
+            TransformToolMode::Move | TransformToolMode::Scale => {
+                let (cx, cy, _) = project_world_to_logical(center, vp, rw, rh, flip_h)?;
+                for ax in axes {
+                    let tip = center + ax.unit_vec() * 0.62;
+                    if let Some((tx, ty, _)) = project_world_to_logical(tip, vp, rw, rh, flip_h) {
+                        let d = dist_point_to_segment_2d(
+                            [x_logical, y_logical],
+                            [rx + cx, ry + cy],
+                            [rx + tx, ry + ty],
+                        );
+                        if d <= TRANSFORM_HIT_RADIUS_PX && best.is_none_or(|(_, bd)| d < bd) {
+                            best = Some((ax, d));
+                        }
+                    }
+                }
+            }
+            TransformToolMode::Rotate => {
+                let ring_r = 0.56_f32;
+                let segs = 48_usize;
+                for ax in axes {
+                    let n = ax.unit_vec();
+                    let u = if n.x.abs() > 0.8 { Vec3::Y } else { Vec3::X };
+                    let v = n.cross(u).normalize_or_zero();
+                    let u = v.cross(n).normalize_or_zero();
+                    let mut pts = Vec::with_capacity(segs + 1);
+                    for s in 0..=segs {
+                        let th = (s as f32 / segs as f32) * std::f32::consts::TAU;
+                        let wp = center + (u * th.cos() + v * th.sin()) * ring_r;
+                        if let Some((sx, sy, _)) = project_world_to_logical(wp, vp, rw, rh, flip_h) {
+                            pts.push([rx + sx, ry + sy]);
+                        }
+                    }
+                    for w in pts.windows(2) {
+                        let d = dist_point_to_segment_2d([x_logical, y_logical], w[0], w[1]);
+                        if d <= TRANSFORM_HIT_RADIUS_PX && best.is_none_or(|(_, bd)| d < bd) {
+                            best = Some((ax, d));
+                        }
+                    }
+                }
+            }
+        }
+
+        let (axis, _) = best?;
+        let active_idx = (controller.state().active_slot as usize).min(MAX_SCENE_SLOTS - 1);
+        let slots = controller.state().resolved_scene_slots();
+        controller.begin_gesture();
+        self.transform_dragging_axis = Some(axis);
+        self.transform_drag_start_px = Some((x_logical, y_logical));
+        self.transform_drag_start_pos = slots[active_idx].position;
+        self.transform_drag_start_rot = slots[active_idx].rotation_deg;
+        self.transform_drag_start_scale = slots[active_idx].scale;
+        Some(axis)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_transform_drag(
+        &mut self,
+        controller: &mut StateController,
+        x_logical: f32,
+        y_logical: f32,
+        view_w: f32,
+        view_h: f32,
+        slot_world: Mat4,
+        shift_held: bool,
+    ) -> bool {
+        let Some(axis) = self.transform_dragging_axis else {
+            return false;
+        };
+        let Some((sx0, sy0)) = self.transform_drag_start_px else {
+            return false;
+        };
+        let mode = controller.state().transform_mode;
+        if mode == TransformToolMode::None || view_w <= 1.0 || view_h <= 1.0 {
+            return false;
+        }
+        let vp_3d = viewport_3d_rect(
+            view_w.round().max(1.0) as u32,
+            view_h.round().max(1.0) as u32,
+            controller.state().reference.view_mode,
+            controller.state().reference.split_pos,
+        );
+        let cam_u = StateController::build_camera_uniforms_from(
+            controller.state(),
+            vp_3d.w,
+            vp_3d.h,
+            1.0,
+        );
+        let vp = Mat4::from_cols_array_2d(&cam_u.view_proj);
+        let flip_h = controller.state().camera.flip_h;
+        let rw = vp_3d.w as f32;
+        let rh = vp_3d.h as f32;
+
+        let center = slot_world.w_axis.truncate();
+        let Some((cx, cy, _)) = project_world_to_logical(center, vp, rw, rh, flip_h) else {
+            return false;
+        };
+        let ax_v = axis.unit_vec();
+        let Some((tx, ty, _)) = project_world_to_logical(center + ax_v * 0.62, vp, rw, rh, flip_h)
+        else {
+            return false;
+        };
+
+        let dx = x_logical - sx0;
+        let dy = y_logical - sy0;
+        let dir_px = [tx - cx, ty - cy];
+        let dir_len = dir_px[0].hypot(dir_px[1]);
+        let signed_units = if dir_len > 4.0 {
+            (dx * dir_px[0] + dy * dir_px[1]) / dir_len
+        } else {
+            dx - dy
+        };
+
+        let active_idx = (controller.state().active_slot as usize).min(MAX_SCENE_SLOTS - 1);
+        let ax_idx = axis as usize;
+        let scale_norm = (vp_3d.h as f32 * 0.25).max(32.0);
+        let slots = controller.state_mut().ensure_scene_slots();
+        let slot = &mut slots[active_idx];
+
+        match mode {
+            TransformToolMode::None => return false,
+            TransformToolMode::Move => {
+                let mut delta = signed_units / scale_norm;
+                if shift_held {
+                    delta = (delta * 10.0).round() / 10.0;
+                }
+                let mut next = self.transform_drag_start_pos[ax_idx] + delta;
+                if shift_held {
+                    next = (next * 10.0).round() / 10.0;
+                }
+                slot.position[ax_idx] = next.clamp(-20.0, 20.0);
+            }
+            TransformToolMode::Rotate => {
+                let tang_px = [-dir_px[1], dir_px[0]];
+                let tang_len = tang_px[0].hypot(tang_px[1]);
+                let rot_px = if tang_len > 4.0 {
+                    (dx * tang_px[0] + dy * tang_px[1]) / tang_len
+                } else {
+                    dx
+                };
+                let mut next = self.transform_drag_start_rot[ax_idx] + rot_px * 0.6;
+                if shift_held {
+                    next = (next / 15.0).round() * 15.0;
+                }
+                slot.rotation_deg[ax_idx] = next.clamp(-360.0, 360.0);
+            }
+            TransformToolMode::Scale => {
+                let mut next = self.transform_drag_start_scale + signed_units / scale_norm;
+                if shift_held {
+                    next = (next * 10.0).round() / 10.0;
+                }
+                slot.scale = next.clamp(0.1, 4.0);
+            }
+        }
+        true
+    }
+
+    pub fn end_transform_drag(&mut self, controller: &mut StateController) -> bool {
+        let was = self.transform_dragging_axis.is_some();
+        self.transform_dragging_axis = None;
+        self.transform_drag_start_px = None;
+        if was {
+            controller.commit_gesture();
+        }
+        was
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn begin_transform_drag_in_slots(
+        &mut self,
+        controller: &mut StateController,
+        x_logical: f32,
+        y_logical: f32,
+        view_w: f32,
+        view_h: f32,
+        slot_worlds: &[Option<Mat4>; MAX_SCENE_SLOTS],
+    ) -> Option<TransformAxis> {
+        let active_idx = (controller.state().active_slot as usize).min(MAX_SCENE_SLOTS - 1);
+        let active_world = slot_worlds[active_idx].unwrap_or(Mat4::IDENTITY);
+        self.begin_transform_drag(controller, x_logical, y_logical, view_w, view_h, active_world)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_transform_drag_in_slots(
+        &mut self,
+        controller: &mut StateController,
+        x_logical: f32,
+        y_logical: f32,
+        view_w: f32,
+        view_h: f32,
+        slot_worlds: &[Option<Mat4>; MAX_SCENE_SLOTS],
+        shift_held: bool,
+    ) -> bool {
+        let active_idx = (controller.state().active_slot as usize).min(MAX_SCENE_SLOTS - 1);
+        let active_world = slot_worlds[active_idx].unwrap_or(Mat4::IDENTITY);
+        self.update_transform_drag(
+            controller,
+            x_logical,
+            y_logical,
+            view_w,
+            view_h,
+            active_world,
+            shift_held,
+        )
     }
 }
 

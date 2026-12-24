@@ -475,6 +475,100 @@ FC_API FcStatus fc_estimate_key_from_pins(
     float* out_elevation_deg
 );
 
+/* --- Wave 2: 4-Slot Scene, Hand Socket Props, Diegetic Transform & Hand Rig Parity --- */
+FC_API FcStatus fc_load_slot_mesh_bytes(
+    FcContext* ctx,
+    uint32_t slot_idx,
+    const char* ext_utf8,
+    const uint8_t* bytes,
+    size_t bytes_len,
+    const char* asset_id_utf8
+);
+FC_API FcStatus fc_load_slot_builtin_asset(
+    FcContext* ctx,
+    uint32_t slot_idx,
+    const char* asset_id_utf8
+);
+FC_API FcStatus fc_clear_slot(FcContext* ctx, uint32_t slot_idx);
+FC_API FcStatus fc_set_slot_transform(
+    FcContext* ctx,
+    uint32_t slot_idx,
+    float pos_x,
+    float pos_y,
+    float pos_z,
+    float rot_x_deg,
+    float rot_y_deg,
+    float rot_z_deg,
+    float scale
+);
+FC_API FcStatus fc_set_slot_socket(
+    FcContext* ctx,
+    uint32_t slot_idx,
+    uint32_t socket_kind,
+    int32_t host_slot_idx
+);
+FC_API FcStatus fc_set_active_slot(FcContext* ctx, uint32_t slot_idx);
+FC_API FcStatus fc_set_transform_mode(FcContext* ctx, uint32_t mode);
+
+FC_API FcStatus fc_pick_scene_slot(
+    FcContext* ctx,
+    float x_logical,
+    float y_logical,
+    float view_w,
+    float view_h,
+    int32_t* out_slot_idx
+);
+FC_API FcStatus fc_transform_drag_begin(
+    FcContext* ctx,
+    float x_logical,
+    float y_logical,
+    float view_w,
+    float view_h,
+    int32_t* out_axis
+);
+FC_API FcStatus fc_transform_drag_move(
+    FcContext* ctx,
+    float x_logical,
+    float y_logical,
+    float view_w,
+    float view_h,
+    bool shift_held,
+    bool* out_changed
+);
+FC_API FcStatus fc_transform_drag_end(FcContext* ctx, bool* out_committed);
+
+FC_API FcStatus fc_set_hand_pose_json(
+    FcContext* ctx,
+    const char* json_utf8,
+    size_t json_len
+);
+FC_API FcStatus fc_get_hand_pose_json(
+    const FcContext* ctx,
+    char* out_buf,
+    size_t buf_len,
+    size_t* out_written
+);
+FC_API FcStatus fc_apply_hand_preset(FcContext* ctx, const char* preset_id_utf8);
+FC_API FcStatus fc_hand_finger_drag(
+    FcContext* ctx,
+    uint32_t finger_idx,
+    float delta_y,
+    bool shift_held
+);
+FC_API FcStatus fc_save_custom_hand_pose(
+    FcContext* ctx,
+    const char* name_utf8,
+    char* out_id_buf,
+    size_t out_cap
+);
+FC_API FcStatus fc_list_custom_hand_poses_json(
+    const FcContext* ctx,
+    char* out_buf,
+    size_t buf_len,
+    size_t* out_written
+);
+FC_API FcStatus fc_delete_custom_hand_pose(FcContext* ctx, const char* pose_id_utf8);
+
 #ifdef __cplusplus
 }
 #endif

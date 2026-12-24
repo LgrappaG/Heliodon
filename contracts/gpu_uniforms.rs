@@ -9,7 +9,13 @@ use std::mem::{align_of, offset_of, size_of};
 
 pub const MAX_LIGHTS: usize = 4;
 pub const MAX_JOINTS: usize = 64;
+pub const MAX_SCENE_SLOTS: usize = 4;
 pub const WEBGPU_MIN_UNIFORM_SIZE_LIMIT: usize = 16_384;
+
+pub const SLOT_FLAG_SKINNED: u32 = 1 << 0;
+pub const SLOT_FLAG_MIRROR_X: u32 = 1 << 1;
+pub const SLOT_FLAG_SELECTED: u32 = 1 << 2;
+pub const SLOT_FLAG_MULTI_ACTIVE: u32 = 1 << 3;
 
 pub const LIGHT_KIND_KEY: u32 = 0;
 pub const LIGHT_KIND_FILL: u32 = 1;
@@ -258,6 +264,26 @@ pub struct GuideUniforms {
     pub guide_params: [f32; 4],
 }
 
+/// Mirror of WGSL `SlotTransformUniforms` (144 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "bytemuck", derive(bytemuck::Pod, bytemuck::Zeroable))]
+pub struct SlotTransformUniforms {
+    pub model_matrix: [[f32; 4]; 4],
+    pub normal_matrix: [[f32; 4]; 4],
+    pub slot_flags: [u32; 4],
+}
+
+impl Default for SlotTransformUniforms {
+    fn default() -> Self {
+        Self {
+            model_matrix: IDENTITY_MAT4,
+            normal_matrix: IDENTITY_MAT4,
+            slot_flags: [0; 4],
+        }
+    }
+}
+
 impl Default for LightGpu {
     fn default() -> Self {
         Self {
@@ -386,6 +412,13 @@ const _: () = {
     assert!(size_of::<GuideUniforms>() <= WEBGPU_MIN_UNIFORM_SIZE_LIMIT);
     assert!(offset_of!(GuideUniforms, guide_meta) == 0);
     assert!(offset_of!(GuideUniforms, guide_params) == 16);
+
+    assert!(size_of::<SlotTransformUniforms>() == 144);
+    assert!(size_of::<SlotTransformUniforms>() % 16 == 0);
+    assert!(size_of::<SlotTransformUniforms>() <= WEBGPU_MIN_UNIFORM_SIZE_LIMIT);
+    assert!(offset_of!(SlotTransformUniforms, model_matrix) == 0);
+    assert!(offset_of!(SlotTransformUniforms, normal_matrix) == 64);
+    assert!(offset_of!(SlotTransformUniforms, slot_flags) == 128);
 };
 
 #[cfg(test)]
@@ -404,6 +437,7 @@ mod tests {
         assert_eq!(size_of::<GizmoLightGpu>(), 64);
         assert_eq!(size_of::<GizmoUniforms>(), 272);
         assert_eq!(size_of::<GuideUniforms>(), 32);
+        assert_eq!(size_of::<SlotTransformUniforms>(), 144);
 
         assert_eq!(offset_of!(LightRigUniforms, lights), 64);
         assert_eq!(offset_of!(LightRigUniforms, hdri_params), 320);
@@ -424,6 +458,9 @@ mod tests {
         assert_eq!(offset_of!(GizmoUniforms, gizmo_meta), 256);
         assert_eq!(offset_of!(GuideUniforms, guide_meta), 0);
         assert_eq!(offset_of!(GuideUniforms, guide_params), 16);
+        assert_eq!(offset_of!(SlotTransformUniforms, model_matrix), 0);
+        assert_eq!(offset_of!(SlotTransformUniforms, normal_matrix), 64);
+        assert_eq!(offset_of!(SlotTransformUniforms, slot_flags), 128);
     }
 
     #[test]

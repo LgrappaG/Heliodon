@@ -4,6 +4,12 @@
 
 const MAX_LIGHTS: u32 = 4u;
 const MAX_JOINTS: u32 = 64u;
+const MAX_SCENE_SLOTS: u32 = 4u;
+
+const SLOT_FLAG_SKINNED: u32      = 1u;
+const SLOT_FLAG_MIRROR_X: u32     = 2u;
+const SLOT_FLAG_SELECTED: u32     = 4u;
+const SLOT_FLAG_MULTI_ACTIVE: u32 = 8u;
 
 // Light kind enums (LightGpu.flags_and_meta.x)
 const LIGHT_KIND_KEY: u32   = 0u;
@@ -182,10 +188,18 @@ struct GuideUniforms {
     guide_params: vec4<f32>, // offset 16 (16B): x=front_alpha_scale, y=back_alpha_scale, z=depth_bias, w=reserved
 };
 
+// Total size: 144 bytes (9 * 16)
+struct SlotTransformUniforms {
+    model_matrix: mat4x4<f32>,  // offset 0   (64B)
+    normal_matrix: mat4x4<f32>, // offset 64  (64B): upper 3x3 inverse-transpose padded to vec4 cols
+    slot_flags: vec4<u32>,      // offset 128 (16B): x=flags(SLOT_FLAG_*), y=slot_index(0..3), z=reserved0, w=reserved1
+};
+
 // --- Stage 1: Key Light Depth Shadow Pass ---
 
 @group(0) @binding(1) var<uniform> light_rig: LightRigUniforms;
 @group(0) @binding(3) var<uniform> skinning: SkinningUniforms;
+@group(0) @binding(4) var<uniform> slot_xform: SlotTransformUniforms;
 
 struct VertexInput {
     @location(0) position: vec3<f32>,
@@ -273,5 +287,6 @@ fn skin_dual_quat(
 @vertex
 fn vs_shadow(in: VertexInput) -> @builtin(position) vec4<f32> {
     let skinned = skin_dual_quat(in.position, in.normal, in.tangent, in.joint_indices, in.joint_weights);
-    return light_rig.key_light_view_proj * vec4<f32>(skinned.pos, 1.0);
+    let world_pos = (slot_xform.model_matrix * vec4<f32>(skinned.pos, 1.0)).xyz;
+    return light_rig.key_light_view_proj * vec4<f32>(world_pos, 1.0);
 }

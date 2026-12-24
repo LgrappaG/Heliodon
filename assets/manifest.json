@@ -124,6 +124,39 @@
       "generator": "form_cluster",
       "rig_tier": "static_turntable",
       "params": { "forms": ["sphere", "box", "cylinder", "cone"] }
+    },
+    {
+      "asset_id": "prop_pen",
+      "label": "Artist Stylus / Pen",
+      "generator": "prop_pen",
+      "rig_tier": "static_turntable",
+      "is_prop": true,
+      "default_socket": "pinch",
+      "recommended_hand_preset": "pinch",
+      "socket_local_offset": [0.0, 0.04, 0.0],
+      "socket_local_rotation_deg": [-18.0, 0.0, -12.0]
+    },
+    {
+      "asset_id": "prop_sphere",
+      "label": "Palm Study Sphere",
+      "generator": "prop_sphere",
+      "rig_tier": "static_turntable",
+      "is_prop": true,
+      "default_socket": "palm",
+      "recommended_hand_preset": "grasp",
+      "socket_local_offset": [0.0, 0.0, 0.045],
+      "socket_local_rotation_deg": [0.0, 0.0, 0.0]
+    },
+    {
+      "asset_id": "prop_cup",
+      "label": "Studio Cup / Mug",
+      "generator": "prop_cup",
+      "rig_tier": "static_turntable",
+      "is_prop": true,
+      "default_socket": "palm",
+      "recommended_hand_preset": "cup",
+      "socket_local_offset": [0.0, 0.015, 0.045],
+      "socket_local_rotation_deg": [0.0, 0.0, 0.0]
     }
   ],
   "user_supplied_assets": [

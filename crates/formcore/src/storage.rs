@@ -12,10 +12,12 @@ use uuid::Uuid;
 
 use crate::hand_rig::HandPoseState;
 use crate::state::{
-    is_valid_logical_asset_id, CameraState, HeliodonState, LightingState, MaterialState, SourceApp,
-    StateError, ValueStudyState,
+    is_valid_logical_asset_id, CameraState, HeliodonState, LightingState, MaterialState,
+    SceneSlotState, SourceApp, StateError, ValueStudyState, MAX_SCENE_SLOTS,
 };
 pub use crate::state::resolve_asset_id_with_fallback;
+
+const MAX_CUSTOM_HAND_POSE_JSON_BYTES: usize = 64 * 1024;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -107,6 +109,8 @@ pub struct PresetFile {
     pub value_study: Option<ValueStudyState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hand_pose: Option<HandPoseState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scene_slots: Option<Vec<SceneSlotState>>,
 }
 
 impl PresetFile {
@@ -139,10 +143,20 @@ impl PresetFile {
             material: state.material.clone(),
             camera: Some(state.camera.clone()),
             value_study: Some(state.value_study.clone()),
-            hand_pose: if state.asset.asset_id == "hand_right" {
+            hand_pose: if state.asset.asset_id == "hand_right"
+                || state
+                    .scene_slots
+                    .iter()
+                    .any(|s| s.enabled && s.asset_id == "hand_right")
+            {
                 Some(state.asset.hand_pose.clone())
             } else {
                 None
+            },
+            scene_slots: if state.scene_slots.is_empty() {
+                None
+            } else {
+                Some(state.scene_slots.clone())
             },
         };
         preset.validate()?;
@@ -189,6 +203,13 @@ impl PresetFile {
         }
         if let Some(ref hp) = self.hand_pose {
             hp.validate()?;
+        }
+        if let Some(ref slots) = self.scene_slots {
+            if slots.len() > MAX_SCENE_SLOTS {
+                return Err(StorageError::Validation(format!(
+                    "preset scene_slots length must be <= {MAX_SCENE_SLOTS}"
+                )));
+            }
         }
         Ok(())
     }
@@ -451,7 +472,193 @@ pub fn apply_preset_to_state(
     if let Some(ref hp) = preset.hand_pose {
         state.asset.hand_pose = hp.clone();
     }
+    if let Some(ref slots) = preset.scene_slots {
+        let mut resolved_slots = slots.clone();
+        for s in &mut resolved_slots {
+            if s.enabled && !s.asset_id.is_empty() {
+                s.asset_id = resolve_asset_id_with_fallback(&s.asset_id, available_user_assets);
+            }
+        }
+        state.scene_slots = resolved_slots;
+        state.sync_slot0_to_legacy_asset();
+    } else {
+        state.scene_slots.clear();
+    }
     Ok(())
+}
+
+fn validate_hand_pose_name(raw: &str) -> Result<String, StorageError> {
+    let trimmed = raw.trim();
+    let count = trimmed.chars().count();
+    if count == 0 || count > 80 {
+        return Err(StorageError::Validation(
+            "hand pose name must be 1..=80 characters".into(),
+        ));
+    }
+    if trimmed.contains("..")
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.chars().any(|c| c.is_control())
+    {
+        return Err(StorageError::Validation(
+            "hand pose name contains forbidden path or control characters".into(),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn is_safe_pose_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && !id.contains("..")
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CustomHandPoseFile {
+    pub schema_version: u32,
+    pub id: String,
+    pub name: String,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+    pub pose: HandPoseState,
+}
+
+impl CustomHandPoseFile {
+    pub fn validate(&self) -> Result<(), StorageError> {
+        if self.schema_version != 1 {
+            return Err(StorageError::Validation(format!(
+                "hand pose schema_version must be 1, got {}",
+                self.schema_version
+            )));
+        }
+        if !is_safe_pose_id(&self.id) {
+            return Err(StorageError::Validation(format!(
+                "invalid hand pose id '{}'",
+                self.id
+            )));
+        }
+        let _ = validate_hand_pose_name(&self.name)?;
+        self.pose.validate()?;
+        Ok(())
+    }
+}
+
+/// Atomic custom hand pose store rooted at `<data_dir>/hand_poses/`.
+#[derive(Debug, Clone)]
+pub struct HandPoseStore {
+    root_dir: PathBuf,
+}
+
+impl HandPoseStore {
+    pub fn new(data_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            root_dir: data_dir.into(),
+        }
+    }
+
+    pub fn hand_poses_dir(&self) -> PathBuf {
+        self.root_dir.join("hand_poses")
+    }
+
+    fn pose_path(&self, id: &str) -> Result<PathBuf, StorageError> {
+        if !is_safe_pose_id(id) {
+            return Err(StorageError::Validation(format!(
+                "invalid hand pose id '{id}'"
+            )));
+        }
+        Ok(self.hand_poses_dir().join(format!("{id}.json")))
+    }
+
+    pub fn save_atomic(
+        &self,
+        name: &str,
+        pose: &HandPoseState,
+    ) -> Result<CustomHandPoseFile, StorageError> {
+        let clean_name = validate_hand_pose_name(name)?;
+        pose.validate()?;
+        let now = now_epoch_ms();
+        let entry = CustomHandPoseFile {
+            schema_version: 1,
+            id: Uuid::new_v4().to_string(),
+            name: clean_name,
+            created_at_ms: now,
+            updated_at_ms: now,
+            pose: pose.clone(),
+        };
+        entry.validate()?;
+        let json = serde_json::to_string_pretty(&entry)?;
+        if json.len() > MAX_CUSTOM_HAND_POSE_JSON_BYTES {
+            return Err(StorageError::Validation(format!(
+                "hand pose JSON size {} exceeds {} byte limit",
+                json.len(),
+                MAX_CUSTOM_HAND_POSE_JSON_BYTES
+            )));
+        }
+        let path = self.pose_path(&entry.id)?;
+        write_atomic_json(&path, &json)?;
+        Ok(entry)
+    }
+
+    pub fn load(&self, id: &str) -> Result<CustomHandPoseFile, StorageError> {
+        let path = self.pose_path(id)?;
+        if !path.exists() {
+            return Err(StorageError::NotFound(id.to_string()));
+        }
+        let text = fs::read_to_string(&path)?;
+        if text.len() > MAX_CUSTOM_HAND_POSE_JSON_BYTES {
+            return Err(StorageError::Validation(
+                "hand pose file exceeds 64 KB size limit".into(),
+            ));
+        }
+        let entry: CustomHandPoseFile = serde_json::from_str(&text)?;
+        entry.validate()?;
+        Ok(entry)
+    }
+
+    pub fn delete(&self, id: &str) -> Result<(), StorageError> {
+        let path = self.pose_path(id)?;
+        if !path.exists() {
+            return Err(StorageError::NotFound(id.to_string()));
+        }
+        fs::remove_file(path)?;
+        Ok(())
+    }
+
+    pub fn list(&self) -> Result<Vec<CustomHandPoseFile>, StorageError> {
+        let dir = self.hand_poses_dir();
+        if !dir.exists() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let is_json = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
+            if !is_json || !path.is_file() {
+                continue;
+            }
+            if let Ok(meta) = fs::metadata(&path) {
+                if meta.len() > MAX_CUSTOM_HAND_POSE_JSON_BYTES as u64 {
+                    continue;
+                }
+            }
+            if let Ok(text) = fs::read_to_string(&path) {
+                if let Ok(pose_file) = serde_json::from_str::<CustomHandPoseFile>(&text) {
+                    if pose_file.validate().is_ok() {
+                        out.push(pose_file);
+                    }
+                }
+            }
+        }
+        out.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+        Ok(out)
+    }
 }
 
 /// Loop-free opt-in live session sync backed by `<data_dir>/session.json`.

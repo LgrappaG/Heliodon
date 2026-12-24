@@ -1,7 +1,7 @@
 //! Cross-platform Heliodon state schema (`contracts/state_schema.json`) and GPU uniform builders.
 
 use glam::camera::rh::{proj::directx, view::look_at_mat4};
-use glam::{EulerRot, Vec3};
+use glam::{EulerRot, Mat4, Quat, Vec3};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -26,6 +26,8 @@ use crate::uniforms::{
     VALUE_MODE_NOTAN_3T, VALUE_MODE_NOTAN_5T, VALUE_MODE_OFF, VALUE_MODE_OKLAB_L,
     VALUE_MODE_REC709, VALUE_MODE_SILHOUETTE,
 };
+
+pub const MAX_SCENE_SLOTS: usize = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StateError {
@@ -312,6 +314,134 @@ impl PerspectiveGridMode {
             3 => Some(Self::Grid2p),
             _ => None,
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum HandSocketKind {
+    #[default]
+    None,
+    Palm,
+    Pinch,
+}
+
+impl HandSocketKind {
+    pub fn to_u32(self) -> u32 {
+        match self {
+            Self::None => 0,
+            Self::Palm => 1,
+            Self::Pinch => 2,
+        }
+    }
+
+    pub fn from_u32(v: u32) -> Option<Self> {
+        match v {
+            0 => Some(Self::None),
+            1 => Some(Self::Palm),
+            2 => Some(Self::Pinch),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TransformToolMode {
+    #[default]
+    None,
+    Move,
+    Rotate,
+    Scale,
+}
+
+impl TransformToolMode {
+    pub fn to_u32(self) -> u32 {
+        match self {
+            Self::None => 0,
+            Self::Move => 1,
+            Self::Rotate => 2,
+            Self::Scale => 3,
+        }
+    }
+
+    pub fn from_u32(v: u32) -> Option<Self> {
+        match v {
+            0 => Some(Self::None),
+            1 => Some(Self::Move),
+            2 => Some(Self::Rotate),
+            3 => Some(Self::Scale),
+            _ => None,
+        }
+    }
+}
+
+fn default_slot_scale() -> f32 {
+    1.0
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SceneSlotState {
+    #[serde(default)]
+    pub slot_index: u8,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub asset_id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub position: [f32; 3],
+    #[serde(default)]
+    pub rotation_deg: [f32; 3],
+    #[serde(default = "default_slot_scale")]
+    pub scale: f32,
+    #[serde(default)]
+    pub attach_socket: HandSocketKind,
+    #[serde(default)]
+    pub socket_host_slot: Option<u8>,
+}
+
+impl Default for SceneSlotState {
+    fn default() -> Self {
+        Self {
+            slot_index: 0,
+            enabled: false,
+            asset_id: String::new(),
+            label: String::new(),
+            position: [0.0, 0.0, 0.0],
+            rotation_deg: [0.0, 0.0, 0.0],
+            scale: 1.0,
+            attach_socket: HandSocketKind::None,
+            socket_host_slot: None,
+        }
+    }
+}
+
+impl SceneSlotState {
+    /// Local `T * R * S` matrix (`YXZ` Euler order) for this scene slot.
+    pub fn local_trs_matrix(&self) -> Mat4 {
+        let s = if self.scale.is_finite() {
+            self.scale.clamp(0.1, 4.0)
+        } else {
+            1.0
+        };
+        let rot = Quat::from_euler(
+            EulerRot::YXZ,
+            self.rotation_deg[1].to_radians(),
+            self.rotation_deg[0].to_radians(),
+            self.rotation_deg[2].to_radians(),
+        )
+        .normalize();
+        let pos = Vec3::from_array(self.position);
+        let safe_pos = if pos.is_finite() { pos } else { Vec3::ZERO };
+        Mat4::from_scale_rotation_translation(Vec3::splat(s), rot, safe_pos)
+    }
+
+    pub fn is_identity_trs(&self) -> bool {
+        self.position.iter().all(|v| v.abs() < 1e-5)
+            && self.rotation_deg.iter().all(|v| v.abs() < 1e-4)
+            && (self.scale - 1.0).abs() < 1e-5
     }
 }
 
@@ -799,6 +929,12 @@ pub struct HeliodonState {
     pub guides: GuidesState,
     #[serde(default)]
     pub reference: ReferencePhotoState,
+    #[serde(default)]
+    pub scene_slots: Vec<SceneSlotState>,
+    #[serde(default)]
+    pub active_slot: u8,
+    #[serde(default)]
+    pub transform_mode: TransformToolMode,
 }
 
 impl Default for HeliodonState {
@@ -909,6 +1045,9 @@ impl Default for HeliodonState {
             },
             guides: GuidesState::default(),
             reference: ReferencePhotoState::default(),
+            scene_slots: Vec::new(),
+            active_slot: 0,
+            transform_mode: TransformToolMode::None,
         }
     }
 }
@@ -930,6 +1069,9 @@ pub fn resolve_asset_id_with_fallback(
             | "proc_cone"
             | "proc_torus"
             | "proc_cluster"
+            | "prop_pen"
+            | "prop_sphere"
+            | "prop_cup"
             | "hand_right"
             | "model1"
             | "model2"
@@ -1294,7 +1436,137 @@ impl HeliodonState {
                 "canvas_sample.estimated_kelvin must be 1800..=12000".into(),
             ));
         }
+        if self.active_slot as usize >= MAX_SCENE_SLOTS {
+            return Err(StateError::Validation(format!(
+                "active_slot must be 0..={}, got {}",
+                MAX_SCENE_SLOTS - 1,
+                self.active_slot
+            )));
+        }
+        if self.scene_slots.len() > MAX_SCENE_SLOTS {
+            return Err(StateError::Validation(format!(
+                "scene_slots length must be <= {MAX_SCENE_SLOTS}, got {}",
+                self.scene_slots.len()
+            )));
+        }
+        for (i, slot) in self.scene_slots.iter().enumerate() {
+            if slot.slot_index as usize >= MAX_SCENE_SLOTS {
+                return Err(StateError::Validation(format!(
+                    "scene_slots[{i}].slot_index must be 0..={}, got {}",
+                    MAX_SCENE_SLOTS - 1,
+                    slot.slot_index
+                )));
+            }
+            if slot.enabled && !is_valid_logical_asset_id(&slot.asset_id) {
+                return Err(StateError::Validation(format!(
+                    "scene_slots[{i}].asset_id must match [A-Za-z0-9_-]{{1,128}}, got '{}'",
+                    slot.asset_id
+                )));
+            }
+            for a in 0..3 {
+                check_range_idx(slot.position[a], -20.0, 20.0, "scene_slots", i, "position")?;
+                check_range_idx(
+                    slot.rotation_deg[a],
+                    -360.0,
+                    360.0,
+                    "scene_slots",
+                    i,
+                    "rotation_deg",
+                )?;
+            }
+            check_range_idx(slot.scale, 0.1, 4.0, "scene_slots", i, "scale")?;
+            if let Some(host) = slot.socket_host_slot {
+                if host as usize >= MAX_SCENE_SLOTS || host == slot.slot_index {
+                    return Err(StateError::Validation(format!(
+                        "scene_slots[{i}].socket_host_slot invalid: {host}"
+                    )));
+                }
+            }
+        }
         Ok(())
+    }
+
+    /// Resolves canonical 4-slot scene array, automatically mapping legacy `v0.1.x`/`v0.2.0`
+    /// single-asset states onto Slot 0 (`enabled: true`).
+    pub fn resolved_scene_slots(&self) -> [SceneSlotState; MAX_SCENE_SLOTS] {
+        let mut out: [SceneSlotState; MAX_SCENE_SLOTS] = std::array::from_fn(|i| SceneSlotState {
+            slot_index: i as u8,
+            enabled: false,
+            asset_id: String::new(),
+            label: String::new(),
+            position: [0.0, 0.0, 0.0],
+            rotation_deg: [0.0, 0.0, 0.0],
+            scale: 1.0,
+            attach_socket: HandSocketKind::None,
+            socket_host_slot: None,
+        });
+        if self.scene_slots.is_empty() {
+            out[0].enabled = true;
+            out[0].asset_id = self.asset.asset_id.clone();
+            return out;
+        }
+        for (i, slot) in self.scene_slots.iter().take(MAX_SCENE_SLOTS).enumerate() {
+            let idx = (slot.slot_index as usize).min(MAX_SCENE_SLOTS - 1);
+            let target_idx = if out[idx].enabled && i != idx { i } else { idx };
+            let mut s = slot.clone();
+            s.slot_index = target_idx as u8;
+            if target_idx == 0 && s.enabled && s.asset_id.is_empty() {
+                s.asset_id = self.asset.asset_id.clone();
+            }
+            out[target_idx] = s;
+        }
+        if !out.iter().any(|s| s.enabled) && !self.asset.asset_id.is_empty() {
+            out[0].enabled = true;
+            out[0].asset_id = self.asset.asset_id.clone();
+        }
+        out
+    }
+
+    /// Materializes `self.scene_slots` as a 4-element vector when mutating multi-slot state.
+    pub fn ensure_scene_slots(&mut self) -> &mut Vec<SceneSlotState> {
+        if self.scene_slots.len() != MAX_SCENE_SLOTS {
+            let resolved = self.resolved_scene_slots();
+            self.scene_slots = resolved.into_iter().collect();
+        } else {
+            for (i, s) in self.scene_slots.iter_mut().enumerate() {
+                s.slot_index = i as u8;
+            }
+        }
+        &mut self.scene_slots
+    }
+
+    /// Keeps legacy `asset.asset_id` synchronized with Slot 0 (or first enabled slot).
+    pub fn sync_slot0_to_legacy_asset(&mut self) {
+        if let Some(s0) = self.scene_slots.first() {
+            if s0.enabled && !s0.asset_id.is_empty() {
+                self.asset.asset_id = s0.asset_id.clone();
+            } else if let Some(first_active) = self
+                .scene_slots
+                .iter()
+                .find(|s| s.enabled && !s.asset_id.is_empty())
+            {
+                self.asset.asset_id = first_active.asset_id.clone();
+            }
+        }
+    }
+
+    pub fn enabled_slot_count(&self) -> usize {
+        self.resolved_scene_slots()
+            .iter()
+            .filter(|s| s.enabled && !s.asset_id.is_empty())
+            .count()
+    }
+
+    pub fn turntable_matrix(&self) -> Mat4 {
+        let tt = &self.asset.turntable_deg;
+        let q = Quat::from_euler(
+            EulerRot::YXZ,
+            tt.yaw.to_radians(),
+            tt.pitch.to_radians(),
+            tt.roll.to_radians(),
+        )
+        .normalize();
+        Mat4::from_quat(q)
     }
 
     /// Applies one of the 5 classic lighting presets declared in `assets/manifest.json`.
@@ -1648,6 +1920,145 @@ impl StateController {
         self.dirty = true;
     }
 
+    pub fn set_slot_asset(
+        &mut self,
+        slot_idx: usize,
+        asset_id: &str,
+        label: Option<&str>,
+    ) -> Result<(), StateError> {
+        if slot_idx >= MAX_SCENE_SLOTS {
+            return Err(StateError::Validation(format!(
+                "slot_idx out of bounds: {slot_idx}"
+            )));
+        }
+        if !is_valid_logical_asset_id(asset_id) {
+            return Err(StateError::Validation(format!(
+                "invalid asset_id '{asset_id}'"
+            )));
+        }
+        self.push_undo_checkpoint();
+        let slots = self.state.ensure_scene_slots();
+        slots[slot_idx].slot_index = slot_idx as u8;
+        slots[slot_idx].enabled = true;
+        slots[slot_idx].asset_id = asset_id.to_string();
+        slots[slot_idx].label = label.unwrap_or(asset_id).to_string();
+        if slot_idx == 0 {
+            slots[0].attach_socket = HandSocketKind::None;
+            slots[0].socket_host_slot = None;
+        }
+        self.state.sync_slot0_to_legacy_asset();
+        self.dirty = true;
+        Ok(())
+    }
+
+    pub fn clear_slot(&mut self, slot_idx: usize) -> Result<(), StateError> {
+        if slot_idx >= MAX_SCENE_SLOTS {
+            return Err(StateError::Validation(format!(
+                "slot_idx out of bounds: {slot_idx}"
+            )));
+        }
+        self.push_undo_checkpoint();
+        let slots = self.state.ensure_scene_slots();
+        slots[slot_idx] = SceneSlotState {
+            slot_index: slot_idx as u8,
+            ..SceneSlotState::default()
+        };
+        for s in slots.iter_mut() {
+            if s.socket_host_slot == Some(slot_idx as u8) {
+                s.attach_socket = HandSocketKind::None;
+                s.socket_host_slot = None;
+            }
+        }
+        self.state.sync_slot0_to_legacy_asset();
+        self.dirty = true;
+        Ok(())
+    }
+
+    pub fn set_slot_transform(
+        &mut self,
+        slot_idx: usize,
+        position: [f32; 3],
+        rotation_deg: [f32; 3],
+        scale: f32,
+    ) -> Result<(), StateError> {
+        if slot_idx >= MAX_SCENE_SLOTS {
+            return Err(StateError::Validation(format!(
+                "slot_idx out of bounds: {slot_idx}"
+            )));
+        }
+        if !scale.is_finite()
+            || position.iter().any(|v| !v.is_finite())
+            || rotation_deg.iter().any(|v| !v.is_finite())
+        {
+            return Err(StateError::Validation(
+                "slot transform values must be finite".into(),
+            ));
+        }
+        self.push_undo_checkpoint();
+        let slots = self.state.ensure_scene_slots();
+        slots[slot_idx].position = [
+            position[0].clamp(-20.0, 20.0),
+            position[1].clamp(-20.0, 20.0),
+            position[2].clamp(-20.0, 20.0),
+        ];
+        slots[slot_idx].rotation_deg = [
+            rotation_deg[0].clamp(-360.0, 360.0),
+            rotation_deg[1].clamp(-360.0, 360.0),
+            rotation_deg[2].clamp(-360.0, 360.0),
+        ];
+        slots[slot_idx].scale = scale.clamp(0.1, 4.0);
+        self.dirty = true;
+        Ok(())
+    }
+
+    pub fn set_slot_socket(
+        &mut self,
+        slot_idx: usize,
+        socket: HandSocketKind,
+        host_slot: Option<u8>,
+    ) -> Result<(), StateError> {
+        if slot_idx >= MAX_SCENE_SLOTS {
+            return Err(StateError::Validation(format!(
+                "slot_idx out of bounds: {slot_idx}"
+            )));
+        }
+        if let Some(h) = host_slot {
+            if h as usize >= MAX_SCENE_SLOTS || h as usize == slot_idx {
+                return Err(StateError::Validation(format!(
+                    "invalid socket_host_slot {h} for slot {slot_idx}"
+                )));
+            }
+        }
+        self.push_undo_checkpoint();
+        let slots = self.state.ensure_scene_slots();
+        slots[slot_idx].attach_socket = socket;
+        slots[slot_idx].socket_host_slot = if socket == HandSocketKind::None {
+            None
+        } else {
+            host_slot
+        };
+        self.dirty = true;
+        Ok(())
+    }
+
+    pub fn set_active_slot(&mut self, slot_idx: usize) -> Result<(), StateError> {
+        if slot_idx >= MAX_SCENE_SLOTS {
+            return Err(StateError::Validation(format!(
+                "slot_idx out of bounds: {slot_idx}"
+            )));
+        }
+        self.state.active_slot = slot_idx as u8;
+        self.dirty = true;
+        Ok(())
+    }
+
+    pub fn set_transform_mode(&mut self, mode: TransformToolMode) {
+        if self.state.transform_mode != mode {
+            self.state.transform_mode = mode;
+            self.dirty = true;
+        }
+    }
+
     pub fn build_camera_uniforms(&self, width: u32, height: u32, dpr: f32) -> CameraUniforms {
         Self::build_camera_uniforms_from(&self.state, width, height, dpr)
     }
@@ -1714,6 +2125,14 @@ impl StateController {
         state: &HeliodonState,
         tier_config: &TierConfig,
     ) -> LightRigUniforms {
+        Self::build_light_rig_uniforms_with_bounds(state, tier_config, None)
+    }
+
+    pub fn build_light_rig_uniforms_with_bounds(
+        state: &HeliodonState,
+        tier_config: &TierConfig,
+        scene_bounds: Option<(Vec3, f32)>,
+    ) -> LightRigUniforms {
         let lighting = &state.lighting;
         let mut lights_gpu = [LightGpu::default(); MAX_LIGHTS];
         let mut solo_idx = u32::MAX;
@@ -1764,20 +2183,46 @@ impl StateController {
             };
         }
 
-        // Key light shadow matrix (tight-fit around unit bounding sphere r = 0.5, or expanded for ground plane).
+        // Key light shadow matrix: exact legacy tight-fit for centered unit sphere, or enclosing
+        // bounding-sphere frustum across all active 4-slot subjects.
         let key_dir = lighting
             .lights
             .first()
             .map(|k| spherical_to_dir(k.azimuth_deg, k.elevation_deg))
             .unwrap_or_else(|| spherical_to_dir(45.0, 42.0));
         let shadow_up = if key_dir.y.abs() > 0.98 { Vec3::Z } else { Vec3::Y };
-        let (frustum_half, shadow_dist, shadow_near, shadow_far) =
-            if state.asset.ground_plane_enabled {
-                (1.50_f32, 2.4_f32, 0.2_f32, 4.6_f32)
-            } else {
-                (0.62_f32, 2.0_f32, 0.5_f32, 3.5_f32)
+        let (shadow_target, frustum_half, shadow_dist, shadow_near, shadow_far) =
+            match scene_bounds {
+                Some((center, radius))
+                    if center.is_finite()
+                        && radius.is_finite()
+                        && (center.length() > 1e-3 || radius > 0.52) =>
+                {
+                    let eff_r = radius.clamp(0.5, 25.0);
+                    let min_half = if state.asset.ground_plane_enabled {
+                        1.50_f32
+                    } else {
+                        0.62_f32
+                    };
+                    let fh = (eff_r * 1.18).max(min_half);
+                    let dist = (eff_r * 3.2).max(2.0);
+                    let near = (dist - fh * 1.4).max(0.1);
+                    let far = dist + fh * 1.4;
+                    (center, fh, dist, near, far)
+                }
+                _ => {
+                    if state.asset.ground_plane_enabled {
+                        (Vec3::ZERO, 1.50_f32, 2.4_f32, 0.2_f32, 4.6_f32)
+                    } else {
+                        (Vec3::ZERO, 0.62_f32, 2.0_f32, 0.5_f32, 3.5_f32)
+                    }
+                }
             };
-        let shadow_view = look_at_mat4(key_dir * shadow_dist, Vec3::ZERO, shadow_up);
+        let shadow_view = look_at_mat4(
+            shadow_target + key_dir * shadow_dist,
+            shadow_target,
+            shadow_up,
+        );
         let shadow_proj = directx::orthographic(
             -frustum_half,
             frustum_half,
