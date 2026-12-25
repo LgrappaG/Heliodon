@@ -46,6 +46,7 @@ from .qt_compat import (
     pyqtSignal,
 )
 from .state_sync import (
+    BUILTIN_HAND_MODELS,
     BUILTIN_HEAD_MODELS,
     PERSPECTIVE_GRID_MODES,
     PRIMITIVE_MODELS,
@@ -681,6 +682,20 @@ class ModelSwitcherPopover(OverlayPopover):
 
         layout.addWidget(make_section_title("Study Heads & Busts"))
         for aid, label in BUILTIN_HEAD_MODELS:
+            btn = QPushButton(label)
+            btn.setObjectName("PopoverRowBtn")
+            btn.setCheckable(True)
+            btn.setChecked(self._asset_id == aid)
+            btn.setCursor(CURSOR_POINTING)
+            if self._asset_id == aid:
+                btn.setIcon(render_icon("check", c["accent_primary"], 14))
+                btn.setIconSize(QSize(14, 14))
+            btn.clicked.connect(lambda _c=False, a=aid: self._pick(a))
+            layout.addWidget(btn)
+
+        layout.addWidget(make_hairline())
+        layout.addWidget(make_section_title("Hands & Anatomy"))
+        for aid, label in BUILTIN_HAND_MODELS:
             btn = QPushButton(label)
             btn.setObjectName("PopoverRowBtn")
             btn.setCheckable(True)

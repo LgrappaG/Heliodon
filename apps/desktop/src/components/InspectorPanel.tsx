@@ -6,12 +6,20 @@ import {
 } from "../lib/colorUtils";
 import { complementaryBounceKelvin, middleTruncate } from "../lib/uiHelpers";
 import {
+  findHandHostSlot,
   isHandAsset,
+  isPropAsset,
+  PROP_MODELS,
+  resolveSceneSlots,
+  slotShortLabel,
+  type CustomHandPoseSummary,
   type Euler3,
   type GoboMode,
   type HandFingerIndex,
   type HandPartSelection,
+  type HandPoseState,
   type HandPresetId,
+  type HandSocketKind,
   type HdriSource,
   type HeliodonState,
   type LightEntry,
@@ -19,11 +27,16 @@ import {
   type MaterialPreset,
   type MeshOptimizationReport,
   type PresetFile,
+  type SceneSlotState,
   type UserModelInfo,
   type ValueMode,
 } from "../types/heliodon";
 import { ColorSwatchInput } from "./ColorSwatchInput";
-import { HandPoseSection, type HandRigSubTab } from "./HandPoseSection";
+import {
+  HandPoseSection,
+  type HandRigSubTab,
+  type HoldingPropOption,
+} from "./HandPoseSection";
 import {
   IconChevronDown,
   IconChevronRight,
@@ -60,6 +73,8 @@ export const PRIMITIVE_MODELS = [
   { id: "proc_torus", label: "Torus" },
   { id: "proc_cluster", label: "Study Cluster" },
 ] as const;
+
+export const BUILTIN_PROP_MODELS = PROP_MODELS;
 
 export const CLASSIC_PRESETS = [
   { id: "classic_rembrandt", label: "Rembrandt", short: "Rem" },
@@ -170,6 +185,7 @@ interface InspectorPanelProps {
   customHdriName: string | null;
   selectedHandPart: HandPartSelection;
   handRigSubTab: HandRigSubTab;
+  customHandPoses: CustomHandPoseSummary[];
   onTabChange: (tab: InspectorTab) => void;
   onHandRigSubTabChange: (tab: HandRigSubTab) => void;
   onSelectHandPart: (part: HandPartSelection) => void;
@@ -178,6 +194,19 @@ interface InspectorPanelProps {
   onResetHandPose: () => void;
   onHandGestureStart: () => void;
   onHandGestureEnd: () => void;
+  onSelectHoldingProp: (propId: HoldingPropOption) => void;
+  onSaveCustomHandPose: (name: string) => void;
+  onApplyCustomHandPose: (pose: HandPoseState, name: string) => void;
+  onDeleteCustomHandPose: (poseId: string) => void;
+  onSelectSlot: (slotIdx: number) => void;
+  onClearSlot: (slotIdx: number) => void;
+  onUpdateSlotTransform: (
+    patch: Partial<Pick<SceneSlotState, "position" | "rotation_deg" | "scale">>,
+    pushUndo?: boolean
+  ) => void;
+  onResetSlotTransform: () => void;
+  onSetSlotSocket: (socket: HandSocketKind) => void;
+  onToggleAtelierBridge: (enabled: boolean) => void;
   onSelectLight: (lightId: string) => void;
   onApplyClassic: (presetId: string) => void;
   onUpdateLight: (lightId: string, patch: Partial<LightEntry>) => void;
@@ -293,6 +322,7 @@ const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
   customHdriName,
   selectedHandPart,
   handRigSubTab,
+  customHandPoses,
   onTabChange,
   onHandRigSubTabChange,
   onSelectHandPart,
@@ -301,6 +331,16 @@ const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
   onResetHandPose,
   onHandGestureStart,
   onHandGestureEnd,
+  onSelectHoldingProp,
+  onSaveCustomHandPose,
+  onApplyCustomHandPose,
+  onDeleteCustomHandPose,
+  onSelectSlot,
+  onClearSlot,
+  onUpdateSlotTransform,
+  onResetSlotTransform,
+  onSetSlotSocket,
+  onToggleAtelierBridge,
   onSelectLight,
   onApplyClassic,
   onUpdateLight,
@@ -348,7 +388,34 @@ const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
   const pngCardInputRef = useRef<HTMLInputElement | null>(null);
 
   const isSimple = state.ui.mode === "simple";
-  const isHandActive = isHandAsset(state.asset.asset_id);
+  const slots = resolveSceneSlots(state);
+  const activeSlotIdx = Math.max(0, Math.min(3, state.active_slot ?? 0));
+  const activeSlot = slots[activeSlotIdx] ?? slots[0];
+  const enabledSlotCount = slots.filter((s) => s.enabled && s.asset_id).length;
+  const handHostSlot = findHandHostSlot(state);
+  const isHandActive = handHostSlot !== null || isHandAsset(state.asset.asset_id);
+  const activePropSlot = slots.find(
+    (s) =>
+      s.enabled &&
+      isPropAsset(s.asset_id) &&
+      (s.attach_socket !== "none" || handHostSlot !== null)
+  );
+  const activePropId: HoldingPropOption =
+    activePropSlot?.asset_id === "prop_pen" ||
+    activePropSlot?.asset_id === "prop_sphere" ||
+    activePropSlot?.asset_id === "prop_cup"
+      ? activePropSlot.asset_id
+      : "none";
+  const totalModelsCount =
+    BUILTIN_HEAD_MODELS.length +
+    BUILTIN_HAND_MODELS.length +
+    PRIMITIVE_MODELS.length +
+    BUILTIN_PROP_MODELS.length +
+    userModels.length;
+  const modelNeedle = modelSearch.trim().toLowerCase();
+  const matchesModelSearch = (label: string) =>
+    !modelNeedle || label.toLowerCase().includes(modelNeedle);
+  const activeSlotAssetId = activeSlot.enabled ? activeSlot.asset_id : "";
   const isMatcap = state.material.preset === "matcap";
   const keyLight = state.lighting.lights[0];
   const bounceKelvin = complementaryBounceKelvin(keyLight?.kelvin ?? 5200);
@@ -1730,7 +1797,7 @@ const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
               <>
                 <section className="inspector-section">
                   <div className="section-row-between">
-                    <h2 className="section-label">Heads &amp; Busts (5)</h2>
+                    <h2 className="section-label">Scene Slots (4)</h2>
                     <button
                       type="button"
                       className={`mini-toggle ${
@@ -1750,13 +1817,265 @@ const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
                       Ground
                     </button>
                   </div>
+                  <div className="slot-strip" role="tablist" aria-label="4-Slot Scene">
+                    {slots.map((slot) => {
+                      const isSel = slot.slot_index === activeSlotIdx;
+                      const shortLbl = slot.enabled
+                        ? slot.label || slotShortLabel(slot.asset_id)
+                        : "";
+                      return (
+                        <div
+                          key={slot.slot_index}
+                          className={`slot-chip ${isSel ? "is-active" : ""} ${
+                            slot.enabled ? "is-occupied" : "is-empty"
+                          }`}
+                        >
+                          <button
+                            type="button"
+                            role="tab"
+                            aria-selected={isSel}
+                            className="slot-chip-btn tnum"
+                            title={
+                              slot.enabled
+                                ? `Slot ${slot.slot_index + 1}: ${slot.asset_id}`
+                                : `Activate empty Slot ${slot.slot_index + 1}`
+                            }
+                            onClick={() => onSelectSlot(slot.slot_index)}
+                          >
+                            {slot.enabled
+                              ? `${slot.slot_index + 1} ${shortLbl}`
+                              : `+${slot.slot_index + 1}`}
+                          </button>
+                          {slot.enabled && enabledSlotCount > 1 && (
+                            <button
+                              type="button"
+                              className="slot-chip-clear"
+                              title={`Clear Slot ${slot.slot_index + 1}`}
+                              aria-label={`Clear Slot ${slot.slot_index + 1}`}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onClearSlot(slot.slot_index);
+                              }}
+                            >
+                              ×
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </section>
+
+                <section className="inspector-section">
+                  <div className="section-row-between">
+                    <h2 className="section-label tnum">
+                      Slot {activeSlotIdx + 1} Transform
+                    </h2>
+                    <button
+                      type="button"
+                      className="btn-secondary btn-xs"
+                      disabled={!activeSlot.enabled}
+                      onClick={onResetSlotTransform}
+                    >
+                      Reset Transform
+                    </button>
+                  </div>
+                  {activeSlot.enabled ? (
+                    <>
+                      <ScrubSlider
+                        label="Position X"
+                        value={activeSlot.position[0]}
+                        min={-5}
+                        max={5}
+                        step={0.05}
+                        defaultValue={0}
+                        decimals={2}
+                        onDragStart={onSliderDragStart}
+                        onDragEnd={onSliderDragEnd}
+                        onChange={(v) =>
+                          onUpdateSlotTransform(
+                            { position: [v, activeSlot.position[1], activeSlot.position[2]] },
+                            false
+                          )
+                        }
+                      />
+                      <ScrubSlider
+                        label="Position Y"
+                        value={activeSlot.position[1]}
+                        min={-5}
+                        max={5}
+                        step={0.05}
+                        defaultValue={0}
+                        decimals={2}
+                        onDragStart={onSliderDragStart}
+                        onDragEnd={onSliderDragEnd}
+                        onChange={(v) =>
+                          onUpdateSlotTransform(
+                            { position: [activeSlot.position[0], v, activeSlot.position[2]] },
+                            false
+                          )
+                        }
+                      />
+                      <ScrubSlider
+                        label="Position Z"
+                        value={activeSlot.position[2]}
+                        min={-5}
+                        max={5}
+                        step={0.05}
+                        defaultValue={0}
+                        decimals={2}
+                        onDragStart={onSliderDragStart}
+                        onDragEnd={onSliderDragEnd}
+                        onChange={(v) =>
+                          onUpdateSlotTransform(
+                            { position: [activeSlot.position[0], activeSlot.position[1], v] },
+                            false
+                          )
+                        }
+                      />
+                      <ScrubSlider
+                        label="Rotation X"
+                        value={activeSlot.rotation_deg[0]}
+                        min={-180}
+                        max={180}
+                        step={1}
+                        defaultValue={0}
+                        unit="°"
+                        onDragStart={onSliderDragStart}
+                        onDragEnd={onSliderDragEnd}
+                        onChange={(v) =>
+                          onUpdateSlotTransform(
+                            {
+                              rotation_deg: [
+                                v,
+                                activeSlot.rotation_deg[1],
+                                activeSlot.rotation_deg[2],
+                              ],
+                            },
+                            false
+                          )
+                        }
+                      />
+                      <ScrubSlider
+                        label="Rotation Y"
+                        value={activeSlot.rotation_deg[1]}
+                        min={-180}
+                        max={180}
+                        step={1}
+                        defaultValue={0}
+                        unit="°"
+                        onDragStart={onSliderDragStart}
+                        onDragEnd={onSliderDragEnd}
+                        onChange={(v) =>
+                          onUpdateSlotTransform(
+                            {
+                              rotation_deg: [
+                                activeSlot.rotation_deg[0],
+                                v,
+                                activeSlot.rotation_deg[2],
+                              ],
+                            },
+                            false
+                          )
+                        }
+                      />
+                      <ScrubSlider
+                        label="Rotation Z"
+                        value={activeSlot.rotation_deg[2]}
+                        min={-180}
+                        max={180}
+                        step={1}
+                        defaultValue={0}
+                        unit="°"
+                        onDragStart={onSliderDragStart}
+                        onDragEnd={onSliderDragEnd}
+                        onChange={(v) =>
+                          onUpdateSlotTransform(
+                            {
+                              rotation_deg: [
+                                activeSlot.rotation_deg[0],
+                                activeSlot.rotation_deg[1],
+                                v,
+                              ],
+                            },
+                            false
+                          )
+                        }
+                      />
+                      <ScrubSlider
+                        label="Scale"
+                        value={activeSlot.scale}
+                        min={0.1}
+                        max={4}
+                        step={0.02}
+                        defaultValue={1}
+                        decimals={2}
+                        unit="×"
+                        onDragStart={onSliderDragStart}
+                        onDragEnd={onSliderDragEnd}
+                        onChange={(v) => onUpdateSlotTransform({ scale: v }, false)}
+                      />
+
+                      {!isHandAsset(activeSlot.asset_id) && (
+                        <div className="socket-row">
+                          <span className="control-label">Attach to Hand Socket</span>
+                          <div
+                            className="seg-group"
+                            role="group"
+                            aria-label="Attach to Hand Socket"
+                          >
+                            {(["none", "palm", "pinch"] as const).map((sock) => (
+                              <button
+                                key={sock}
+                                type="button"
+                                disabled={
+                                  sock !== "none" &&
+                                  (handHostSlot === null || handHostSlot === activeSlotIdx)
+                                }
+                                className={`seg-btn ${
+                                  activeSlot.attach_socket === sock ? "is-active" : ""
+                                }`}
+                                onClick={() => onSetSlotSocket(sock)}
+                              >
+                                {sock === "none"
+                                  ? "None"
+                                  : sock === "palm"
+                                    ? "Palm"
+                                    : "Pinch"}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                    </>
+                  ) : (
+                    <p className="helper-copy">
+                      Slot {activeSlotIdx + 1} is empty — select any model or prop below to place it here.
+                    </p>
+                  )}
+                </section>
+
+                <section className="inspector-section">
+                  <div className="section-row-between">
+                    <h2 className="section-label">Heads &amp; Busts (5)</h2>
+                  </div>
+                  {totalModelsCount >= 10 && (
+                    <input
+                      type="search"
+                      className="list-search-input"
+                      placeholder="Filter models & props…"
+                      aria-label="Filter models and props"
+                      value={modelSearch}
+                      onChange={(e) => setModelSearch(e.target.value)}
+                    />
+                  )}
                   <div className="model-stack">
-                    {BUILTIN_HEAD_MODELS.map((m) => (
+                    {BUILTIN_HEAD_MODELS.filter((m) => matchesModelSearch(m.label)).map((m) => (
                       <button
                         key={m.id}
                         type="button"
                         className={`model-row-btn ${
-                          state.asset.asset_id === m.id ? "is-active" : ""
+                          activeSlotAssetId === m.id ? "is-active" : ""
                         }`}
                         onClick={() => onSelectAsset(m.id)}
                       >
@@ -1769,12 +2088,12 @@ const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
                 <section className="inspector-section">
                   <h2 className="section-label">Hands &amp; Anatomy (1)</h2>
                   <div className="model-stack">
-                    {BUILTIN_HAND_MODELS.map((m) => (
+                    {BUILTIN_HAND_MODELS.filter((m) => matchesModelSearch(m.label)).map((m) => (
                       <button
                         key={m.id}
                         type="button"
                         className={`model-row-btn ${
-                          state.asset.asset_id === m.id ? "is-active" : ""
+                          activeSlotAssetId === m.id ? "is-active" : ""
                         }`}
                         onClick={() => onSelectAsset(m.id)}
                       >
@@ -1787,16 +2106,34 @@ const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
                 <section className="inspector-section">
                   <h2 className="section-label">Primitives (6)</h2>
                   <div className="option-grid">
-                    {PRIMITIVE_MODELS.map((a) => (
+                    {PRIMITIVE_MODELS.filter((a) => matchesModelSearch(a.label)).map((a) => (
                       <button
                         key={a.id}
                         type="button"
                         className={`option-btn ${
-                          state.asset.asset_id === a.id ? "is-active" : ""
+                          activeSlotAssetId === a.id ? "is-active" : ""
                         }`}
                         onClick={() => onSelectAsset(a.id)}
                       >
                         {a.label}
+                      </button>
+                    ))}
+                  </div>
+                </section>
+
+                <section className="inspector-section">
+                  <h2 className="section-label">Props (3)</h2>
+                  <div className="option-grid">
+                    {BUILTIN_PROP_MODELS.filter((p) => matchesModelSearch(p.label)).map((p) => (
+                      <button
+                        key={p.id}
+                        type="button"
+                        className={`option-btn ${
+                          activeSlotAssetId === p.id ? "is-active" : ""
+                        }`}
+                        onClick={() => onSelectAsset(p.id)}
+                      >
+                        {p.shortLabel}
                       </button>
                     ))}
                   </div>
@@ -1830,27 +2167,13 @@ const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
 
                   {userModels.length > 0 && (
                     <div className="user-models-list">
-                      {userModels.length >= 10 && (
-                        <input
-                          type="search"
-                          className="list-search-input"
-                          placeholder="Filter imported models…"
-                          aria-label="Filter imported models"
-                          value={modelSearch}
-                          onChange={(e) => setModelSearch(e.target.value)}
-                        />
-                      )}
                       {userModels
-                        .filter((m) =>
-                          !modelSearch.trim()
-                            ? true
-                            : m.filename.toLowerCase().includes(modelSearch.trim().toLowerCase())
-                        )
+                        .filter((m) => matchesModelSearch(m.filename))
                         .map((model) => (
                           <div
                             key={model.assetId}
                             className={`user-model-row ${
-                              state.asset.asset_id === model.assetId ? "is-active" : ""
+                              activeSlotAssetId === model.assetId ? "is-active" : ""
                             }`}
                           >
                             <button
@@ -2323,6 +2646,8 @@ const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
                     handPose={state.asset.hand_pose}
                     selectedPart={selectedHandPart}
                     subTab={handRigSubTab}
+                    activePropId={activePropId}
+                    customPoses={customHandPoses}
                     onSubTabChange={onHandRigSubTabChange}
                     onSelectPart={onSelectHandPart}
                     onSetParam={onSetHandParam}
@@ -2330,6 +2655,10 @@ const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
                     onResetPose={onResetHandPose}
                     onGestureStart={onHandGestureStart}
                     onGestureEnd={onHandGestureEnd}
+                    onSelectHoldingProp={onSelectHoldingProp}
+                    onSaveCustomPose={onSaveCustomHandPose}
+                    onApplyCustomPose={onApplyCustomHandPose}
+                    onDeleteCustomPose={onDeleteCustomHandPose}
                   />
                 )}
 
@@ -2640,17 +2969,9 @@ const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
                     <input
                       type="checkbox"
                       checked={state.sync_meta.live_sync_enabled}
-                      onChange={(e) =>
-                        onUpdateState((s) => ({
-                          ...s,
-                          sync_meta: {
-                            ...s.sync_meta,
-                            live_sync_enabled: e.target.checked,
-                          },
-                        }))
-                      }
+                      onChange={(e) => onToggleAtelierBridge(e.target.checked)}
                     />
-                    <span>Live Krita Sync (session.json)</span>
+                    <span>Atelier Bridge (Krita Sync)</span>
                   </label>
                 </section>
 

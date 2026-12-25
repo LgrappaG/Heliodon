@@ -23,7 +23,10 @@ export type ShortcutAction =
   | "openSettings"
   | "slot1"
   | "slot2"
-  | "slot3";
+  | "slot3"
+  | "transformMove"
+  | "transformRotate"
+  | "transformScale";
 
 export interface ShortcutMeta {
   action: ShortcutAction;
@@ -54,6 +57,9 @@ export const SHORTCUT_META: ShortcutMeta[] = [
   { action: "slot1", label: "Camera Slot 1 (Shift to Save)", defaultKey: "1" },
   { action: "slot2", label: "Camera Slot 2 (Shift to Save)", defaultKey: "2" },
   { action: "slot3", label: "Camera Slot 3 (Shift to Save)", defaultKey: "3" },
+  { action: "transformMove", label: "Transform: Move Slot", defaultKey: "W" },
+  { action: "transformRotate", label: "Transform: Rotate Slot", defaultKey: "E" },
+  { action: "transformScale", label: "Transform: Scale Slot", defaultKey: "X" },
 ];
 
 export type ShortcutMap = Record<ShortcutAction, string>;
@@ -101,6 +107,9 @@ export function createDefaultShortcuts(): ShortcutMap {
     slot1: "1",
     slot2: "2",
     slot3: "3",
+    transformMove: "W",
+    transformRotate: "E",
+    transformScale: "X",
   };
 }
 

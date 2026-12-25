@@ -482,4 +482,58 @@ describe("Heliodon Desktop Design Tokens, Gizmos & Interactive State", () => {
     const flatAnalysis = analyzeRefPhotoRgba8Fallback(flatBuf, 64, 64);
     expect(flatAnalysis.confidence).toBeLessThan(0.25);
   });
+
+  it("maps Wave 2 multi-slot state, prop defaults, W/E/X shortcuts, and custom poses fallback cleanly", async () => {
+    const {
+      PROP_MODELS,
+      createEmptySceneSlot,
+      normalizeLegacyState,
+      resolveSceneSlots,
+      slotShortLabel,
+    } = await import("../types/heliodon");
+    const { createDefaultShortcuts } = await import("../lib/settings");
+    const {
+      deleteCustomHandPose,
+      listCustomHandPoses,
+      saveCustomHandPose,
+    } = await import("../lib/tauriBridge");
+
+    const base = createDefaultState() as unknown as Record<string, unknown>;
+    delete base.scene_slots;
+    delete base.active_slot;
+    delete base.transform_mode;
+    const upgraded = normalizeLegacyState(base as unknown as ReturnType<typeof createDefaultState>);
+    expect(upgraded.active_slot).toBe(0);
+    expect(upgraded.transform_mode).toBe("none");
+    const slots = resolveSceneSlots(upgraded);
+    expect(slots).toHaveLength(4);
+    expect(slots[0].asset_id).toBe(upgraded.asset.asset_id);
+    expect(slots[0].enabled).toBe(true);
+    expect(slots[1].enabled).toBe(false);
+    expect(createEmptySceneSlot(1).enabled).toBe(false);
+    expect(slotShortLabel("prop_cup")).toBe("Cup");
+    expect(PROP_MODELS.map((p) => p.id)).toEqual(["prop_pen", "prop_sphere", "prop_cup"]);
+
+    const sc = createDefaultShortcuts();
+    expect(sc.transformMove).toBe("W");
+    expect(sc.transformRotate).toBe("E");
+    expect(sc.transformScale).toBe("X");
+    const preserved = [
+      sc.toggleGizmos,
+      sc.resetCamera,
+      sc.soloLight,
+      sc.toggleTerminator,
+      sc.toggleSquint,
+      sc.flipH,
+    ];
+    expect(new Set([...preserved, sc.transformMove, sc.transformRotate, sc.transformScale]).size).toBe(9);
+
+    const saved = await saveCustomHandPose("Pinch Study", upgraded.asset.hand_pose);
+    expect(saved.name).toBe("Pinch Study");
+    const listed = await listCustomHandPoses();
+    expect(listed.some((p) => p.id === saved.id)).toBe(true);
+    await deleteCustomHandPose(saved.id);
+    const afterDelete = await listCustomHandPoses();
+    expect(afterDelete.some((p) => p.id === saved.id)).toBe(false);
+  });
 });

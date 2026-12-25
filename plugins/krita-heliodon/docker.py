@@ -93,12 +93,17 @@ from .state_sync import (
     HDRI_EXTS,
     MESH_EXTS,
     PNG_EXTS,
+    PROP_MODELS,
+    KritaSessionBridge,
     KritaUiPrefs,
     StateMutator,
     default_data_dir,
     delete_user_model,
     export_presets_bundle_json,
+    hand_poses_dir,
     import_presets_bundle_json,
+    is_hand_asset,
+    is_prop_asset,
     list_user_models,
     sanitize_asset_id,
     stage_imported_model,
@@ -187,6 +192,9 @@ class ViewportWidget(QWidget):
         self._invert_orbit_x = False
         self._eyedropper_active = False
         self._gizmos_enabled = True
+        self._hand_rig_drag_ready = False
+        self._active_finger_idx = 0
+        self._finger_shift = False
         self._transparent_bg = False
         self._hover_info: GizmoHoverInfo | None = None
         self._theme = "dark_studio"
@@ -273,6 +281,10 @@ class ViewportWidget(QWidget):
 
     def set_invert_orbit_x(self, invert: bool) -> None:
         self._invert_orbit_x = bool(invert)
+
+    def set_hand_rig_drag_state(self, ready: bool, finger_idx: int) -> None:
+        self._hand_rig_drag_ready = bool(ready)
+        self._active_finger_idx = max(0, min(4, int(finger_idx)))
 
     def set_gizmos_enabled(self, enabled: bool) -> None:
         self._gizmos_enabled = bool(enabled)
@@ -493,6 +505,15 @@ class ViewportWidget(QWidget):
             except FormCoreError:
                 pass
 
+        if btn == LEFT_BUTTON and self._hand_rig_drag_ready and not alt and not ctrl and not self._space_held:
+            self._drag_mode = "finger"
+            self._finger_shift = bool(shift)
+            try:
+                self._bridge.begin_gesture()
+            except FormCoreError:
+                self._drag_mode = "none"
+            return
+
         if btn == MIDDLE_BUTTON or (btn == LEFT_BUTTON and (self._space_held or shift)):
             if self._camera_locked:
                 self._drag_mode = "none"
@@ -570,10 +591,12 @@ class ViewportWidget(QWidget):
                 self._probe_timer.start()
             return
 
-        if self._drag_mode in ("orbit", "pan", "zoom") and self._last_pos is not None:
+        if self._drag_mode in ("orbit", "pan", "zoom", "finger") and self._last_pos is not None:
             dx = x - self._last_pos[0]
             dy = y - self._last_pos[1]
             self._last_pos = (x, y)
+            if self._drag_mode == "finger":
+                self._finger_shift = bool(shift)
             self._pending_dx += dx
             self._pending_dy += dy
             if not self._coalesce_timer.isActive():
@@ -638,12 +661,13 @@ class ViewportWidget(QWidget):
                 self._refresh_hover_info()
                 self._start_fade_if_needed()
                 self._on_native_changed()
-            elif prev_mode in ("orbit", "pan", "zoom", "highlight"):
+            elif prev_mode in ("orbit", "pan", "zoom", "highlight", "finger"):
                 self._bridge.commit_gesture()
                 self._on_native_changed()
         except FormCoreError:
             pass
         self._drag_mode = "none"
+        self._finger_shift = False
         self._last_pos = None
         self.wake_poll()
 
@@ -701,6 +725,13 @@ class ViewportWidget(QWidget):
                 self._bridge.camera_pan(-dx * 0.004, dy * 0.004)
             elif self._drag_mode == "zoom":
                 self._bridge.camera_zoom(-dy * 0.025)
+            elif self._drag_mode == "finger":
+                delta = (dx if self._finger_shift else dy) * 0.008
+                self._bridge.hand_finger_drag(
+                    self._active_finger_idx,
+                    delta,
+                    self._finger_shift,
+                )
             elif self._drag_mode == "orbit":
                 d_yaw, d_pitch = compute_orbit_delta_rad(
                     dx,
@@ -814,6 +845,8 @@ class HeliodonDocker(KritaDockBase):
         self._data_dir.mkdir(parents=True, exist_ok=True)
         self._presets_dir = self._data_dir / "presets"
         self._presets_dir.mkdir(parents=True, exist_ok=True)
+        self._hand_poses_dir = hand_poses_dir(self._data_dir)
+        self._hand_poses_dir.mkdir(parents=True, exist_ok=True)
 
         self._prefs = KritaUiPrefs.load(self._data_dir)
         self._theme = self._prefs.theme
@@ -827,8 +860,10 @@ class HeliodonDocker(KritaDockBase):
         self._shutting_down = False
         self._presets_dirty = True
         self._models_dirty = True
+        self._hand_poses_dirty = True
         self._cached_presets: list[dict[str, Any]] = []
         self._cached_user_models = []
+        self._cached_custom_hand_poses: list[dict[str, Any]] = []
         self._pending_scalars: dict[int, float] = {}
         self._pending_patch: Any = None
         self._gesture_active = False
@@ -859,10 +894,19 @@ class HeliodonDocker(KritaDockBase):
         self._watch_debounce.setInterval(150)
         self._watch_debounce.timeout.connect(self._on_fs_watch_debounced)
 
+        self._session_watch_debounce = QTimer(self)
+        self._session_watch_debounce.setSingleShot(True)
+        self._session_watch_debounce.setInterval(120)
+        self._session_watch_debounce.timeout.connect(self._on_session_watch_debounced)
+
         self._bridge = FormCoreBridge(
             width_px=320, height_px=480, dpr=1.0, data_dir=self._data_dir
         )
-        self._mutator = StateMutator(self._bridge)
+        self._session_bridge = KritaSessionBridge(self._bridge, self._data_dir)
+        self._mutator = StateMutator(
+            self._bridge,
+            on_local_write=lambda rev: self._session_bridge.record_local_write(rev),
+        )
 
         # Seed persisted mode/theme/live_sync into FormCore initial state
         try:
@@ -1010,6 +1054,12 @@ class HeliodonDocker(KritaDockBase):
         self._sheet.preset_delete_requested.connect(self._on_delete_preset)
         self._sheet.preset_export_json_requested.connect(self._on_export_presets_json)
         self._sheet.preset_import_json_requested.connect(self._on_import_presets_json)
+        self._sheet.hand_preset_requested.connect(self._on_apply_hand_preset)
+        self._sheet.hand_reset_requested.connect(self._on_reset_hand_pose)
+        self._sheet.holding_prop_requested.connect(self._on_holding_prop_requested)
+        self._sheet.custom_hand_pose_save_requested.connect(self._on_save_custom_hand_pose)
+        self._sheet.custom_hand_pose_apply_requested.connect(self._on_apply_custom_hand_pose)
+        self._sheet.custom_hand_pose_delete_requested.connect(self._on_delete_custom_hand_pose)
 
         # 6. In-Docker Popovers
         self._model_popover = ModelSwitcherPopover(self._stage)
@@ -1156,7 +1206,10 @@ class HeliodonDocker(KritaDockBase):
         if not self._prefs.live_sync_enabled:
             return
         try:
+            st = self._bridge.export_state()
+            rev = int(st.get("sync_meta", {}).get("revision", 0))
             self._bridge.session_sync_write()
+            self._session_bridge.record_local_write(rev)
         except FormCoreError:
             pass
 
@@ -1167,7 +1220,30 @@ class HeliodonDocker(KritaDockBase):
     def _on_fs_watch_debounced(self) -> None:
         self._presets_dirty = True
         self._models_dirty = True
+        self._hand_poses_dirty = True
         self._sync_ui_from_bridge()
+
+    def _on_fs_directory_changed(self, path: str) -> None:
+        if self._shutting_down:
+            return
+        try:
+            is_data_root = Path(path).resolve() == self._data_dir.resolve()
+        except OSError:
+            is_data_root = path == str(self._data_dir)
+        if is_data_root:
+            if self._prefs.live_sync_enabled:
+                self._session_watch_debounce.start()
+        else:
+            self._watch_debounce.start()
+
+    def _on_session_watch_debounced(self) -> None:
+        if self._shutting_down or not self._prefs.live_sync_enabled:
+            return
+        src = self._session_bridge.check_and_apply_remote()
+        if src:
+            self._sync_ui_from_bridge()
+            self._viewport.wake_poll()
+            self._viewport.show_toast("Synced from PC" if src == "desktop_pc" else f"Synced from {src}")
 
     def _on_fast_param_f32(self, param_id: int, val: float) -> None:
         self._pending_scalars[int(param_id)] = float(val)
@@ -1249,6 +1325,13 @@ class HeliodonDocker(KritaDockBase):
             self._models_dirty = False
         models = self._cached_user_models
 
+        if self._hand_poses_dirty:
+            try:
+                self._cached_custom_hand_poses = self._bridge.list_custom_hand_poses()
+            except FormCoreError:
+                self._cached_custom_hand_poses = []
+            self._hand_poses_dirty = False
+
         ui = state.get("ui", {})
         cam = state.get("camera", {})
         live_sync = bool(state.get("sync_meta", {}).get("live_sync_enabled", False))
@@ -1283,15 +1366,25 @@ class HeliodonDocker(KritaDockBase):
             state, self._prefs.value_hud_visible, self._prefs.invert_orbit_x
         )
         self._guides_popover.sync_state(state)
-        self._sheet.sync_from_state(state, presets, models)
+        self._sheet.sync_from_state(
+            state, presets, models, custom_hand_poses=self._cached_custom_hand_poses
+        )
         self._sheet.set_overlay_active(self._overlay_active)
         if self._canvas_overlay is not None:
             self._canvas_overlay.set_gizmos_visible(eff_gizmos)
 
-        if live_sync and not self._sync_timer.isActive():
-            self._sync_timer.start()
-        elif not live_sync and self._sync_timer.isActive():
-            self._sync_timer.stop()
+        scene_slots = state.get("scene_slots") or []
+        hand_active = is_hand_asset(cur_asset) or any(
+            bool(sl.get("enabled")) and is_hand_asset(str(sl.get("asset_id", "")))
+            for sl in scene_slots
+            if isinstance(sl, dict)
+        )
+        part = self._sheet._selected_hand_part
+        finger_idx = part if isinstance(part, int) and 0 <= part <= 4 else 0
+        rig_drag_ready = bool(
+            hand_active and self._mode == "advanced" and self._sheet._active_tab == "rig"
+        )
+        self._viewport.set_hand_rig_drag_state(rig_drag_ready, finger_idx)
 
         self._layout_overlays()
 
@@ -1355,6 +1448,119 @@ class HeliodonDocker(KritaDockBase):
     def _on_sheet_tab_changed(self, tab_key: str) -> None:
         self._prefs.active_tab = tab_key
         self._save_prefs()
+        self._sync_ui_from_bridge()
+
+    def _on_apply_hand_preset(self, preset_id: str) -> None:
+        try:
+            self._bridge.begin_gesture()
+            self._bridge.apply_hand_preset(preset_id)
+            self._bridge.commit_gesture()
+        except FormCoreError:
+            pass
+        self._viewport.wake_poll()
+        self._sync_ui_from_bridge()
+        self._schedule_live_sync_write()
+
+    def _on_reset_hand_pose(self) -> None:
+        self._on_apply_hand_preset("relaxed")
+        self._viewport.show_toast("Reset hand pose")
+
+    def _on_holding_prop_requested(self, prop_id: str) -> None:
+        try:
+            st = self._bridge.export_state()
+        except FormCoreError:
+            return
+        raw_slots = list(st.get("scene_slots") or [])
+        while len(raw_slots) < 4:
+            idx = len(raw_slots)
+            raw_slots.append({
+                "slot_index": idx,
+                "enabled": idx == 0,
+                "asset_id": str(st.get("asset", {}).get("asset_id", "proc_sphere")) if idx == 0 else "",
+                "label": "",
+                "position": [0.0, 0.0, 0.0],
+                "rotation_deg": [0.0, 0.0, 0.0],
+                "scale": 1.0,
+                "attach_socket": "none",
+                "socket_host_slot": None,
+            })
+        hand_idx = next(
+            (i for i, sl in enumerate(raw_slots) if sl.get("enabled") and is_hand_asset(str(sl.get("asset_id", "")))),
+            None,
+        )
+        prop_slot_idx = next(
+            (i for i, sl in enumerate(raw_slots) if sl.get("enabled") and is_prop_asset(str(sl.get("asset_id", "")))),
+            None,
+        )
+        try:
+            self._bridge.begin_gesture()
+            if prop_id == "none":
+                if prop_slot_idx is not None:
+                    self._bridge.clear_slot(prop_slot_idx)
+                    raw_slots[prop_slot_idx].update({
+                        "enabled": False,
+                        "asset_id": "",
+                        "attach_socket": "none",
+                        "socket_host_slot": None,
+                    })
+                    self._mutator.mutate(
+                        lambda s: {**s, "scene_slots": raw_slots},
+                        record_undo=False,
+                    )
+            else:
+                meta = next((p for p in PROP_MODELS if p["id"] == prop_id), None)
+                target_idx = prop_slot_idx if prop_slot_idx is not None else next(
+                    (i for i, sl in enumerate(raw_slots) if not sl.get("enabled") and i != hand_idx),
+                    1 if hand_idx != 1 else 2,
+                )
+                self._bridge.load_slot_builtin_asset(target_idx, prop_id)
+                socket_str = meta["default_socket"] if meta else "palm"
+                socket_code = 2 if socket_str == "pinch" else 1
+                self._bridge.set_slot_socket(
+                    target_idx,
+                    socket_code if hand_idx is not None else 0,
+                    hand_idx if hand_idx is not None else -1,
+                )
+                if meta:
+                    self._bridge.apply_hand_preset(meta["recommended_preset"])
+            self._bridge.commit_gesture()
+        except FormCoreError:
+            pass
+        self._viewport.wake_poll()
+        self._sync_ui_from_bridge()
+        self._schedule_live_sync_write()
+
+    def _on_save_custom_hand_pose(self, name: str) -> None:
+        try:
+            self._bridge.save_custom_hand_pose(name)
+            self._hand_poses_dirty = True
+        except FormCoreError:
+            return
+        self._sync_ui_from_bridge()
+        self._viewport.show_toast(f"Saved pose '{name}'")
+
+    def _on_apply_custom_hand_pose(self, pose_id: str) -> None:
+        target = next((p for p in self._cached_custom_hand_poses if str(p.get("id", "")) == pose_id), None)
+        if not target or not isinstance(target.get("pose"), dict):
+            return
+        try:
+            self._bridge.begin_gesture()
+            self._bridge.set_hand_pose(target["pose"])
+            self._bridge.commit_gesture()
+        except FormCoreError:
+            return
+        self._viewport.wake_poll()
+        self._sync_ui_from_bridge()
+        self._schedule_live_sync_write()
+        self._viewport.show_toast(f"Applied '{target.get('name', 'Pose')}'")
+
+    def _on_delete_custom_hand_pose(self, pose_id: str) -> None:
+        try:
+            self._bridge.delete_custom_hand_pose(pose_id)
+            self._hand_poses_dirty = True
+        except FormCoreError:
+            return
+        self._sync_ui_from_bridge()
 
     # ------------------------------------------------------------------
     # Quick Toggle & Action Handlers
@@ -2311,31 +2517,44 @@ class HeliodonDocker(KritaDockBase):
     def _setup_watchers(self) -> None:
         models_dir = user_models_dir(self._data_dir)
         models_dir.mkdir(parents=True, exist_ok=True)
-        self._watcher = QFileSystemWatcher([str(self._presets_dir), str(models_dir)], self)
-        self._watcher.directoryChanged.connect(lambda _p: self._watch_debounce.start())
+        self._hand_poses_dir.mkdir(parents=True, exist_ok=True)
+        self._watched_dirs = [
+            str(self._data_dir),
+            str(self._presets_dir),
+            str(models_dir),
+            str(self._hand_poses_dir),
+        ]
+        self._watcher = QFileSystemWatcher(self._watched_dirs, self)
+        self._watcher.directoryChanged.connect(self._on_fs_directory_changed)
 
-        self._sync_timer = QTimer(self)
-        self._sync_timer.setInterval(750)
-        self._sync_timer.timeout.connect(self._poll_session_sync)
+    def _arm_watchers(self) -> None:
+        existing = set(self._watcher.directories())
+        missing = [d for d in self._watched_dirs if d not in existing and Path(d).is_dir()]
+        if missing:
+            self._watcher.addPaths(missing)
+
+    def _disarm_watchers(self) -> None:
+        dirs = list(self._watcher.directories())
+        if dirs:
+            self._watcher.removePaths(dirs)
+        self._session_watch_debounce.stop()
+        self._watch_debounce.stop()
 
     def _poll_session_sync(self) -> None:
-        try:
-            if self._bridge.session_sync_read():
-                self._sync_ui_from_bridge()
-        except FormCoreError:
-            pass
+        self._on_session_watch_debounced()
 
     def canvasChanged(self, _canvas: object) -> None:
         pass
 
     def showEvent(self, ev: object) -> None:
         super().showEvent(ev)  # type: ignore[arg-type]
+        self._arm_watchers()
         self._viewport.start_timers()
         self._sync_ui_from_bridge()
 
     def hideEvent(self, ev: object) -> None:
         if not self._overlay_active:
-            self._sync_timer.stop()
+            self._disarm_watchers()
             self._snap_timer.stop()
             self._viewport.stop_timers()
         super().hideEvent(ev)  # type: ignore[arg-type]
@@ -2343,7 +2562,7 @@ class HeliodonDocker(KritaDockBase):
     def closeEvent(self, ev: object) -> None:
         if self._overlay_active:
             self._exit_canvas_overlay()
-        self._sync_timer.stop()
+        self._disarm_watchers()
         self._snap_timer.stop()
         self._viewport.stop_timers()
         super().closeEvent(ev)  # type: ignore[arg-type]
@@ -2355,11 +2574,10 @@ class HeliodonDocker(KritaDockBase):
         if self._prefs_save_timer.isActive():
             self._prefs_save_timer.stop()
             self._save_prefs()
+        self._disarm_watchers()
         self._sync_write_timer.stop()
-        self._watch_debounce.stop()
         self._scalar_timer.stop()
         self._patch_timer.stop()
-        self._sync_timer.stop()
         self._snap_timer.stop()
         self._viewport.stop_timers()
         worker = self._png_worker_thread

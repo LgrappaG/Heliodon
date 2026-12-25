@@ -1,10 +1,13 @@
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   isHandAsset,
   normalizeLegacyState,
+  type CustomHandPoseSummary,
   type GizmoActionResult,
   type HandFingerIndex,
+  type HandPoseState,
   type HandPresetId,
   type HeliodonState,
   type KeyAngleEstimate,
@@ -13,6 +16,7 @@ import {
   type ProjectedFingerCapsule,
   type ProjectedGizmoPoint,
   type RefLightAnalysis,
+  type SourceApp,
   type ThumbIkDragResponse,
   type UserModelInfo,
 } from "../types/heliodon";
@@ -29,6 +33,7 @@ export interface ImportedMeshPayload {
 
 const LOCAL_PRESETS_KEY = "heliodon_presets_v1";
 const LOCAL_SYNC_KEY = "heliodon_session_sync_v1";
+const LOCAL_HAND_POSES_KEY = "heliodon_custom_hand_poses_v1";
 
 export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -390,7 +395,8 @@ interface ImportedMeshSummaryDto {
 export async function importMeshBytes(
   file: File,
   optimizeEnabled = true,
-  maxTris = 45000
+  maxTris = 45000,
+  slotIdx = 0
 ): Promise<ImportedMeshPayload> {
   const stem =
     file.name.replace(/\.[^.]+$/, "").replace(/[^A-Za-z0-9_-]/g, "_") || "custom_mesh";
@@ -409,6 +415,7 @@ export async function importMeshBytes(
       "x-file-name": encodeURIComponent(file.name),
       "x-optimize-enabled": String(optimizeEnabled),
       "x-max-tris": String(maxTris),
+      "x-slot-idx": String(slotIdx),
     },
   });
   return {
@@ -419,6 +426,235 @@ export async function importMeshBytes(
     indicesBytes: new Uint8Array(),
     optimizationReport: summary.optimizationReport ?? null,
   };
+}
+
+export async function loadSlotBuiltinAsset(
+  slotIdx: number,
+  assetId: string
+): Promise<void> {
+  if (!isTauriRuntime()) {
+    return;
+  }
+  await invoke<void>("load_slot_builtin_asset", { slotIdx, assetId });
+}
+
+export async function loadSlotCustomModelPath(
+  slotIdx: number,
+  path: string,
+  optimizeEnabled = true,
+  maxTris = 45000
+): Promise<ImportedMeshPayload | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+  const summary = await invoke<ImportedMeshSummaryDto>("load_slot_custom_model_path", {
+    slotIdx,
+    path,
+    optimizeEnabled,
+    maxTris,
+  });
+  return {
+    assetId: summary.assetId,
+    vertexCount: summary.vertexCount,
+    indexCount: summary.indexCount,
+    verticesBytes: new Uint8Array(),
+    indicesBytes: new Uint8Array(),
+    optimizationReport: summary.optimizationReport ?? null,
+  };
+}
+
+export async function clearSlotNative(slotIdx: number): Promise<void> {
+  if (!isTauriRuntime()) {
+    return;
+  }
+  await invoke<void>("clear_slot", { slotIdx });
+}
+
+export async function pickSceneSlotNative(
+  state: HeliodonState,
+  xLogical: number,
+  yLogical: number,
+  viewW: number,
+  viewH: number
+): Promise<number> {
+  if (!isTauriRuntime()) {
+    return -1;
+  }
+  return invoke<number>("pick_scene_slot", {
+    stateJson: JSON.stringify(state),
+    xLogical,
+    yLogical,
+    viewW,
+    viewH,
+  });
+}
+
+export interface TransformDragResult {
+  axis: number;
+  changed: boolean;
+  stateJson: string | null;
+}
+
+export async function transformDragBeginNative(
+  state: HeliodonState,
+  xLogical: number,
+  yLogical: number,
+  viewW: number,
+  viewH: number
+): Promise<TransformDragResult | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+  return invoke<TransformDragResult>("transform_drag_begin", {
+    stateJson: JSON.stringify(state),
+    xLogical,
+    yLogical,
+    viewW,
+    viewH,
+  });
+}
+
+export async function transformDragMoveNative(
+  state: HeliodonState,
+  xLogical: number,
+  yLogical: number,
+  viewW: number,
+  viewH: number,
+  shiftHeld: boolean
+): Promise<TransformDragResult | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+  return invoke<TransformDragResult>("transform_drag_move", {
+    stateJson: JSON.stringify(state),
+    xLogical,
+    yLogical,
+    viewW,
+    viewH,
+    shiftHeld,
+  });
+}
+
+export async function transformDragEndNative(
+  state: HeliodonState
+): Promise<TransformDragResult | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+  return invoke<TransformDragResult>("transform_drag_end", {
+    stateJson: JSON.stringify(state),
+  });
+}
+
+function readLocalCustomHandPoses(): CustomHandPoseSummary[] {
+  if (typeof localStorage === "undefined") {
+    return [];
+  }
+  try {
+    const raw = localStorage.getItem(LOCAL_HAND_POSES_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed) ? (parsed as CustomHandPoseSummary[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeLocalCustomHandPoses(items: CustomHandPoseSummary[]): void {
+  if (typeof localStorage === "undefined") {
+    return;
+  }
+  localStorage.setItem(LOCAL_HAND_POSES_KEY, JSON.stringify(items));
+}
+
+export async function saveCustomHandPose(
+  name: string,
+  pose: HandPoseState
+): Promise<CustomHandPoseSummary> {
+  const cleanName = name.trim().slice(0, 80);
+  if (!cleanName) {
+    throw new Error("Hand pose name cannot be empty");
+  }
+  if (!isTauriRuntime()) {
+    const now = Date.now();
+    const id =
+      typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+        ? crypto.randomUUID()
+        : `hand_pose_${now}`;
+    const entry: CustomHandPoseSummary = {
+      schema_version: 1,
+      id,
+      name: cleanName,
+      created_at_ms: now,
+      updated_at_ms: now,
+      pose,
+    };
+    const next = [...readLocalCustomHandPoses(), entry].sort((a, b) =>
+      a.name.localeCompare(b.name)
+    );
+    writeLocalCustomHandPoses(next);
+    return entry;
+  }
+  return invoke<CustomHandPoseSummary>("save_custom_hand_pose", {
+    name: cleanName,
+    handPoseJson: JSON.stringify(pose),
+  });
+}
+
+export async function listCustomHandPoses(): Promise<CustomHandPoseSummary[]> {
+  if (!isTauriRuntime()) {
+    return readLocalCustomHandPoses();
+  }
+  return invoke<CustomHandPoseSummary[]>("list_custom_hand_poses");
+}
+
+export async function deleteCustomHandPose(poseId: string): Promise<void> {
+  if (!isTauriRuntime()) {
+    writeLocalCustomHandPoses(
+      readLocalCustomHandPoses().filter((p) => p.id !== poseId)
+    );
+    return;
+  }
+  await invoke<void>("delete_custom_hand_pose", { poseId });
+}
+
+export interface AtelierBridgeSyncPayload {
+  stateJson: string;
+  sourceApp: SourceApp;
+  revision: number;
+}
+
+export async function setAtelierBridgeEnabled(enabled: boolean): Promise<void> {
+  if (!isTauriRuntime()) {
+    return;
+  }
+  await invoke<void>("set_atelier_bridge_enabled", { enabled });
+}
+
+export async function listenAtelierBridgeSync(
+  handler: (state: HeliodonState, sourceApp: SourceApp) => void
+): Promise<() => void> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  const unlisten = await listen<AtelierBridgeSyncPayload>(
+    "atelier-bridge-sync",
+    (event) => {
+      const payload = event.payload;
+      if (!payload || payload.sourceApp === "desktop_pc") {
+        return;
+      }
+      try {
+        const parsed = normalizeLegacyState(
+          JSON.parse(payload.stateJson) as HeliodonState
+        );
+        handler(parsed, payload.sourceApp);
+      } catch {
+        // Ignore malformed bridge event
+      }
+    }
+  );
+  return unlisten;
 }
 
 export async function listUserModels(): Promise<UserModelInfo[]> {

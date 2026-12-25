@@ -28,6 +28,63 @@ export type ValueMode =
   | "silhouette";
 export type PerspectiveGridMode = "off" | "horizon" | "grid_1p" | "grid_2p";
 export type RefViewMode = "off" | "underlay" | "overlay" | "diptych";
+export type HandSocketKind = "none" | "palm" | "pinch";
+export type TransformToolMode = "none" | "move" | "rotate" | "scale";
+
+export interface SceneSlotState {
+  slot_index: number;
+  enabled: boolean;
+  asset_id: string;
+  label: string;
+  position: [number, number, number];
+  rotation_deg: [number, number, number];
+  scale: number;
+  attach_socket: HandSocketKind;
+  socket_host_slot: number | null;
+}
+
+export interface CustomHandPoseSummary {
+  schema_version: 1;
+  id: string;
+  name: string;
+  created_at_ms: number;
+  updated_at_ms: number;
+  pose: HandPoseState;
+}
+
+export interface PropModelSpec {
+  id: "prop_pen" | "prop_sphere" | "prop_cup";
+  label: string;
+  shortLabel: string;
+  defaultSocket: Exclude<HandSocketKind, "none">;
+  recommendedPreset: HandPresetId;
+}
+
+export const MAX_SCENE_SLOTS = 4;
+
+export const PROP_MODELS: ReadonlyArray<PropModelSpec> = [
+  {
+    id: "prop_pen",
+    label: "Artist Pen",
+    shortLabel: "Pen",
+    defaultSocket: "pinch",
+    recommendedPreset: "pinch",
+  },
+  {
+    id: "prop_sphere",
+    label: "Study Sphere",
+    shortLabel: "Sphere",
+    defaultSocket: "palm",
+    recommendedPreset: "grasp",
+  },
+  {
+    id: "prop_cup",
+    label: "Studio Cup",
+    shortLabel: "Cup",
+    defaultSocket: "palm",
+    recommendedPreset: "cup",
+  },
+];
 
 export interface GuidesState {
   loomis_guides_enabled: boolean;
@@ -273,6 +330,9 @@ export interface HeliodonState {
   };
   guides: GuidesState;
   reference: ReferencePhotoState;
+  scene_slots: SceneSlotState[];
+  active_slot: number;
+  transform_mode: TransformToolMode;
 }
 
 export interface PickedPixel {
@@ -347,6 +407,7 @@ export interface PresetFile {
   camera?: HeliodonState["camera"];
   value_study?: HeliodonState["value_study"];
   hand_pose?: HandPoseState;
+  scene_slots?: SceneSlotState[];
 }
 
 export const HAND_PRESETS: ReadonlyArray<{ id: HandPresetId; label: string }> = [
@@ -364,6 +425,10 @@ export function isHandAsset(assetId: string): boolean {
   return assetId === "hand_right" || assetId.startsWith("hand_");
 }
 
+export function isPropAsset(assetId: string): boolean {
+  return assetId === "prop_pen" || assetId === "prop_sphere" || assetId === "prop_cup" || assetId.startsWith("prop_");
+}
+
 const NON_HEAD_LOOMIS_IDS = new Set([
   "hand_right",
   "proc_box",
@@ -371,10 +436,149 @@ const NON_HEAD_LOOMIS_IDS = new Set([
   "proc_cone",
   "proc_torus",
   "proc_cluster",
+  "prop_pen",
+  "prop_sphere",
+  "prop_cup",
 ]);
 
 export function supportsLoomisGuides(assetId: string): boolean {
-  return !NON_HEAD_LOOMIS_IDS.has(assetId) && !assetId.startsWith("hand_");
+  return !NON_HEAD_LOOMIS_IDS.has(assetId) && !assetId.startsWith("hand_") && !assetId.startsWith("prop_");
+}
+
+export function createEmptySceneSlot(slotIndex: number): SceneSlotState {
+  return {
+    slot_index: slotIndex,
+    enabled: false,
+    asset_id: "",
+    label: "",
+    position: [0, 0, 0],
+    rotation_deg: [0, 0, 0],
+    scale: 1,
+    attach_socket: "none",
+    socket_host_slot: null,
+  };
+}
+
+export function slotShortLabel(assetId: string, customLabel?: string): string {
+  if (!assetId) return "";
+  switch (assetId) {
+    case "model1":
+    case "model2":
+    case "model3":
+    case "model4":
+    case "model5":
+    case "asaro_head":
+    case "portrait_bust_neutral":
+    case "proc_planar_head":
+    case "proc_bust_proxy":
+      return "Head";
+    case "hand_right":
+      return "Hand";
+    case "proc_sphere":
+      return "Sphere";
+    case "proc_box":
+      return "Cube";
+    case "proc_cylinder":
+      return "Cyl";
+    case "proc_cone":
+      return "Cone";
+    case "proc_torus":
+      return "Torus";
+    case "proc_cluster":
+      return "Cluster";
+    case "prop_pen":
+      return "Pen";
+    case "prop_sphere":
+      return "Prop Sph";
+    case "prop_cup":
+      return "Cup";
+    default: {
+      const base = (customLabel || assetId).trim();
+      return base.length > 8 ? `${base.slice(0, 7)}…` : base;
+    }
+  }
+}
+
+export function resolveSceneSlots(state: HeliodonState): SceneSlotState[] {
+  const out = [0, 1, 2, 3].map((i) => createEmptySceneSlot(i));
+  const rawSlots = Array.isArray(state.scene_slots) ? state.scene_slots : [];
+  if (rawSlots.length === 0) {
+    out[0].enabled = true;
+    out[0].asset_id = state.asset.asset_id;
+    out[0].label = slotShortLabel(state.asset.asset_id);
+    return out;
+  }
+  for (let i = 0; i < Math.min(MAX_SCENE_SLOTS, rawSlots.length); i++) {
+    const raw = rawSlots[i];
+    const idx = Math.max(0, Math.min(MAX_SCENE_SLOTS - 1, Math.round(raw.slot_index ?? i)));
+    const targetIdx = out[idx].enabled && i !== idx ? i : idx;
+    const pos: [number, number, number] =
+      Array.isArray(raw.position) && raw.position.length === 3
+        ? [
+            Number.isFinite(raw.position[0]) ? Math.max(-20, Math.min(20, raw.position[0])) : 0,
+            Number.isFinite(raw.position[1]) ? Math.max(-20, Math.min(20, raw.position[1])) : 0,
+            Number.isFinite(raw.position[2]) ? Math.max(-20, Math.min(20, raw.position[2])) : 0,
+          ]
+        : [0, 0, 0];
+    const rot: [number, number, number] =
+      Array.isArray(raw.rotation_deg) && raw.rotation_deg.length === 3
+        ? [
+            Number.isFinite(raw.rotation_deg[0]) ? Math.max(-360, Math.min(360, raw.rotation_deg[0])) : 0,
+            Number.isFinite(raw.rotation_deg[1]) ? Math.max(-360, Math.min(360, raw.rotation_deg[1])) : 0,
+            Number.isFinite(raw.rotation_deg[2]) ? Math.max(-360, Math.min(360, raw.rotation_deg[2])) : 0,
+          ]
+        : [0, 0, 0];
+    const socket: HandSocketKind =
+      raw.attach_socket === "palm" || raw.attach_socket === "pinch" ? raw.attach_socket : "none";
+    const host =
+      typeof raw.socket_host_slot === "number" &&
+      raw.socket_host_slot >= 0 &&
+      raw.socket_host_slot < MAX_SCENE_SLOTS &&
+      raw.socket_host_slot !== targetIdx
+        ? raw.socket_host_slot
+        : null;
+    const assetId = typeof raw.asset_id === "string" ? raw.asset_id : "";
+    out[targetIdx] = {
+      slot_index: targetIdx,
+      enabled: Boolean(raw.enabled && assetId),
+      asset_id: assetId,
+      label: raw.label || slotShortLabel(assetId),
+      position: pos,
+      rotation_deg: rot,
+      scale: Number.isFinite(raw.scale) ? Math.max(0.1, Math.min(4.0, raw.scale)) : 1.0,
+      attach_socket: socket,
+      socket_host_slot: host,
+    };
+  }
+  if (!out.some((s) => s.enabled) && state.asset.asset_id) {
+    out[0].enabled = true;
+    out[0].asset_id = state.asset.asset_id;
+    out[0].label = slotShortLabel(state.asset.asset_id);
+  }
+  return out;
+}
+
+export function materializeSceneSlots(state: HeliodonState): SceneSlotState[] {
+  return resolveSceneSlots(state);
+}
+
+export function syncSlot0ToLegacyAsset(state: HeliodonState, slots: SceneSlotState[]): string {
+  const s0 = slots[0];
+  if (s0 && s0.enabled && s0.asset_id) {
+    return s0.asset_id;
+  }
+  const firstEnabled = slots.find((s) => s.enabled && s.asset_id);
+  return firstEnabled ? firstEnabled.asset_id : state.asset.asset_id;
+}
+
+export function findHandHostSlot(state: HeliodonState): number | null {
+  const slots = resolveSceneSlots(state);
+  const activeIdx = Math.max(0, Math.min(MAX_SCENE_SLOTS - 1, state.active_slot ?? 0));
+  if (slots[activeIdx]?.enabled && isHandAsset(slots[activeIdx].asset_id)) {
+    return activeIdx;
+  }
+  const idx = slots.findIndex((s) => s.enabled && isHandAsset(s.asset_id));
+  return idx >= 0 ? idx : null;
 }
 
 export function computeViewport3dRect(
@@ -720,6 +924,24 @@ export function createDefaultState(): HeliodonState {
     },
     guides: createDefaultGuidesState(),
     reference: createDefaultReferenceState(),
+    scene_slots: [
+      {
+        slot_index: 0,
+        enabled: true,
+        asset_id: "proc_sphere",
+        label: "Sphere",
+        position: [0, 0, 0],
+        rotation_deg: [0, 0, 0],
+        scale: 1,
+        attach_socket: "none",
+        socket_host_slot: null,
+      },
+      createEmptySceneSlot(1),
+      createEmptySceneSlot(2),
+      createEmptySceneSlot(3),
+    ],
+    active_slot: 0,
+    transform_mode: "none",
   };
 }
 
@@ -733,7 +955,17 @@ export function normalizeLegacyState(raw: HeliodonState): HeliodonState {
     Number.isFinite(rawPan[1])
       ? [rawPan[0], rawPan[1]]
       : [...def.reference.pan_xy];
-  return {
+  const rawTransform = (raw as Partial<HeliodonState>).transform_mode;
+  const transformMode: TransformToolMode =
+    rawTransform === "move" || rawTransform === "rotate" || rawTransform === "scale"
+      ? rawTransform
+      : "none";
+  const rawActiveSlot = (raw as Partial<HeliodonState>).active_slot;
+  const activeSlot =
+    typeof rawActiveSlot === "number" && Number.isFinite(rawActiveSlot)
+      ? Math.max(0, Math.min(MAX_SCENE_SLOTS - 1, Math.round(rawActiveSlot)))
+      : 0;
+  const normalizedBase: HeliodonState = {
     ...def,
     ...raw,
     sync_meta: { ...def.sync_meta, ...raw.sync_meta },
@@ -793,6 +1025,15 @@ export function normalizeLegacyState(raw: HeliodonState): HeliodonState {
       ...(raw as Partial<HeliodonState>).reference,
       pan_xy: panXy,
     },
+    scene_slots: Array.isArray((raw as Partial<HeliodonState>).scene_slots)
+      ? ((raw as Partial<HeliodonState>).scene_slots as SceneSlotState[])
+      : [],
+    active_slot: activeSlot,
+    transform_mode: transformMode,
+  };
+  return {
+    ...normalizedBase,
+    scene_slots: resolveSceneSlots(normalizedBase),
   };
 }
 

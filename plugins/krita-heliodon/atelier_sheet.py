@@ -58,10 +58,12 @@ from .qt_compat import (
     refresh_widget_style,
 )
 from .state_sync import (
+    BUILTIN_HAND_MODELS,
     BUILTIN_HEAD_MODELS,
     CLASSIC_PRESETS,
     CLAY_SWATCHES,
     GOBO_MODES,
+    HAND_PRESETS,
     HDRIS,
     LENSES,
     LIGHT_KINDS,
@@ -69,12 +71,15 @@ from .state_sync import (
     MATERIALS,
     PERSPECTIVE_GRID_MODES,
     PRIMITIVE_MODELS,
+    PROP_MODELS,
     SIMPLE_MATERIALS,
     VALUE_MODES_SIMPLE,
     UserModelInfo,
     complementary_bounce_kelvin,
     friendly_light_name,
     hex_to_linear_rgb,
+    is_hand_asset,
+    is_prop_asset,
     kelvin_to_srgb_hex,
     middle_truncate,
     resolve_light_display_hex,
@@ -282,6 +287,13 @@ class AtelierInspectorSheet(QFrame):
     preset_export_json_requested = pyqtSignal()
     preset_import_json_requested = pyqtSignal()
 
+    hand_preset_requested = pyqtSignal(str)
+    hand_reset_requested = pyqtSignal()
+    holding_prop_requested = pyqtSignal(str)
+    custom_hand_pose_save_requested = pyqtSignal(str)
+    custom_hand_pose_apply_requested = pyqtSignal(str)
+    custom_hand_pose_delete_requested = pyqtSignal(str)
+
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("InspectorSheet")
@@ -292,11 +304,14 @@ class AtelierInspectorSheet(QFrame):
         self._detent = "collapsed"
         self._active_tab = "lighting"
         self._selected_light_id = "key_1"
+        self._selected_hand_part: str | int = 0
         self._user_search_text = ""
         self._preset_search_text = ""
+        self._pose_search_text = ""
         self._syncing = False
         self._state: dict[str, Any] = {}
         self._presets: list[dict[str, Any]] = []
+        self._custom_hand_poses: list[dict[str, Any]] = []
         self._user_models: list[UserModelInfo] = []
         self._stage_h = 680
         self._current_height = self.collapsed_height()
@@ -594,6 +609,79 @@ class AtelierInspectorSheet(QFrame):
         subj_row.addWidget(self._s_asset_combo, 1)
         subj_row.addWidget(self._s_btn_del_model)
         lay.addLayout(subj_row)
+
+        # Conditional Simple Hand Pose section (only when hand asset active)
+        self._s_hand_box = QWidget()
+        sh_lay = QVBoxLayout(self._s_hand_box)
+        sh_lay.setContentsMargins(0, 4, 0, 0)
+        sh_lay.setSpacing(6)
+        sh_lay.addWidget(make_hairline())
+        sh_head = QHBoxLayout()
+        sh_head.setSpacing(4)
+        sh_head.addWidget(make_section_title("Hand Pose"), 1)
+        self._s_hand_l_btn = QPushButton("L")
+        self._s_hand_l_btn.setObjectName("MiniToggle")
+        self._s_hand_l_btn.setCheckable(True)
+        self._s_hand_l_btn.setFixedWidth(26)
+        self._s_hand_l_btn.setCursor(CURSOR_POINTING)
+        self._s_hand_l_btn.clicked.connect(
+            lambda: self._emit_patch(self._patch_hand_pose({"mirror_left": True}), True)
+        )
+        self._s_hand_r_btn = QPushButton("R")
+        self._s_hand_r_btn.setObjectName("MiniToggle")
+        self._s_hand_r_btn.setCheckable(True)
+        self._s_hand_r_btn.setFixedWidth(26)
+        self._s_hand_r_btn.setCursor(CURSOR_POINTING)
+        self._s_hand_r_btn.clicked.connect(
+            lambda: self._emit_patch(self._patch_hand_pose({"mirror_left": False}), True)
+        )
+        self._s_hand_reset_btn = QPushButton("Reset")
+        self._s_hand_reset_btn.setObjectName("MiniToggle")
+        self._s_hand_reset_btn.setMinimumWidth(0)
+        self._s_hand_reset_btn.setCursor(CURSOR_POINTING)
+        self._s_hand_reset_btn.clicked.connect(self.hand_reset_requested.emit)
+        sh_head.addWidget(self._s_hand_l_btn)
+        sh_head.addWidget(self._s_hand_r_btn)
+        sh_head.addWidget(self._s_hand_reset_btn)
+        sh_lay.addLayout(sh_head)
+
+        sh_pgrid = QGridLayout()
+        sh_pgrid.setSpacing(4)
+        self._s_hand_preset_btns: dict[str, QPushButton] = {}
+        for idx, (pid, lbl) in enumerate(HAND_PRESETS):
+            btn = QPushButton(lbl)
+            btn.setObjectName("OptionButton")
+            btn.setMinimumWidth(0)
+            btn.setCursor(CURSOR_POINTING)
+            btn.clicked.connect(lambda _c=False, p=pid: self.hand_preset_requested.emit(p))
+            self._s_hand_preset_btns[pid] = btn
+            sh_pgrid.addWidget(btn, idx // 4, idx % 4)
+        sh_lay.addLayout(sh_pgrid)
+
+        self._s_h_curl = ScrubSlider("Curl", 0.0, 100.0, 1.0, 0.0, unit="%", decimals=0, highlight=True, simple_mode=True)
+        self._s_h_spread = ScrubSlider("Spread", -100.0, 100.0, 1.0, 0.0, unit="%", decimals=0, simple_mode=True)
+        self._s_h_opp = ScrubSlider("Thumb Opp.", 0.0, 100.0, 1.0, 0.0, unit="%", decimals=0, simple_mode=True)
+        self._s_h_cup = ScrubSlider("Palm Cup", 0.0, 100.0, 1.0, 0.0, unit="%", decimals=0, simple_mode=True)
+        self._s_h_wtilt = ScrubSlider("Wrist Tilt", -75.0, 75.0, 1.0, 0.0, unit="°", decimals=0, simple_mode=True)
+        self._s_h_wturn = ScrubSlider("Wrist Turn", -30.0, 30.0, 1.0, 0.0, unit="°", decimals=0, simple_mode=True)
+        self._wire_slider(self._s_h_curl, lambda v: self._patch_hand_pose({"curl": v * 0.01}))
+        self._wire_slider(self._s_h_spread, lambda v: self._patch_hand_pose({"spread": v * 0.01}))
+        self._wire_slider(self._s_h_opp, lambda v: self._patch_hand_pose({"thumb_opposition": v * 0.01}))
+        self._wire_slider(self._s_h_cup, lambda v: self._patch_hand_pose({"palm_cup": v * 0.01}))
+        self._wire_slider(self._s_h_wtilt, lambda v: self._patch_hand_pose({"wrist_tilt": v}))
+        self._wire_slider(self._s_h_wturn, lambda v: self._patch_hand_pose({"wrist_turn": v}))
+        for sl in (
+            self._s_h_curl,
+            self._s_h_spread,
+            self._s_h_opp,
+            self._s_h_cup,
+            self._s_h_wtilt,
+            self._s_h_wturn,
+        ):
+            sl.setMinimumWidth(0)
+            sh_lay.addWidget(sl)
+        self._s_hand_box.setVisible(False)
+        lay.addWidget(self._s_hand_box)
 
         lay.addWidget(make_hairline())
         lay.addWidget(make_section_title("Lighting Presets"))
@@ -1037,10 +1125,25 @@ class AtelierInspectorSheet(QFrame):
             btn = QPushButton(label)
             btn.setObjectName("OptionButton")
             btn.setCheckable(True)
+            btn.setMinimumWidth(0)
             btn.setCursor(CURSOR_POINTING)
             btn.setStyleSheet("text-align: left; padding-left: 10px;")
             btn.clicked.connect(lambda _c=False, a=aid: self.asset_selected.emit(a))
             self._m_head_btns[aid] = btn
+            lay.addWidget(btn)
+
+        lay.addWidget(make_hairline())
+        lay.addWidget(make_section_title("Hands & Anatomy (1)"))
+        self._m_hand_btns: dict[str, QPushButton] = {}
+        for aid, label in BUILTIN_HAND_MODELS:
+            btn = QPushButton(label)
+            btn.setObjectName("OptionButton")
+            btn.setCheckable(True)
+            btn.setMinimumWidth(0)
+            btn.setCursor(CURSOR_POINTING)
+            btn.setStyleSheet("text-align: left; padding-left: 10px;")
+            btn.clicked.connect(lambda _c=False, a=aid: self.asset_selected.emit(a))
+            self._m_hand_btns[aid] = btn
             lay.addWidget(btn)
 
         lay.addWidget(make_hairline())
@@ -1361,7 +1464,11 @@ class AtelierInspectorSheet(QFrame):
         lay.addWidget(self._r_dist)
 
         lay.addWidget(make_hairline())
-        lay.addWidget(make_section_title("Head Rig Pose"))
+        self._r_head_box = QWidget()
+        rh_lay = QVBoxLayout(self._r_head_box)
+        rh_lay.setContentsMargins(0, 0, 0, 0)
+        rh_lay.setSpacing(6)
+        rh_lay.addWidget(make_section_title("Head Rig Pose"))
         self._r_hyaw = ScrubSlider("Head Yaw", -75, 75, 1, 0, unit="°")
         self._r_hpitch = ScrubSlider("Head Pitch", -50, 50, 1, 0, unit="°")
         self._r_hroll = ScrubSlider("Head Roll", -45, 45, 1, 0, unit="°")
@@ -1369,13 +1476,181 @@ class AtelierInspectorSheet(QFrame):
         self._wire_slider(self._r_hpitch, lambda v: self._patch_head_pose({"pitch": v}))
         self._wire_slider(self._r_hroll, lambda v: self._patch_head_pose({"roll": v}))
         for w in (self._r_hyaw, self._r_hpitch, self._r_hroll):
-            lay.addWidget(w)
+            w.setMinimumWidth(0)
+            rh_lay.addWidget(w)
 
         btn_reset_pose = QPushButton("Reset Head Pose")
         btn_reset_pose.setObjectName("SecondaryButton")
+        btn_reset_pose.setMinimumWidth(0)
         btn_reset_pose.setCursor(CURSOR_POINTING)
         btn_reset_pose.clicked.connect(lambda: self._emit_patch(self._patch_head_pose({"yaw": 0.0, "pitch": 0.0, "roll": 0.0})))
-        lay.addWidget(btn_reset_pose)
+        rh_lay.addWidget(btn_reset_pose)
+        lay.addWidget(self._r_head_box)
+
+        # Conditional Hand Rig Section (320px Krita parity)
+        self._r_hand_box = QWidget()
+        hr_lay = QVBoxLayout(self._r_hand_box)
+        hr_lay.setContentsMargins(0, 0, 0, 0)
+        hr_lay.setSpacing(6)
+
+        hr_head = QHBoxLayout()
+        hr_head.setSpacing(4)
+        hr_head.addWidget(make_section_title("Hand Rig"), 1)
+        self._r_hand_l_btn = QPushButton("L")
+        self._r_hand_l_btn.setObjectName("MiniToggle")
+        self._r_hand_l_btn.setCheckable(True)
+        self._r_hand_l_btn.setFixedWidth(26)
+        self._r_hand_l_btn.setCursor(CURSOR_POINTING)
+        self._r_hand_l_btn.clicked.connect(
+            lambda: self._emit_patch(self._patch_hand_pose({"mirror_left": True}), True)
+        )
+        self._r_hand_r_btn = QPushButton("R")
+        self._r_hand_r_btn.setObjectName("MiniToggle")
+        self._r_hand_r_btn.setCheckable(True)
+        self._r_hand_r_btn.setFixedWidth(26)
+        self._r_hand_r_btn.setCursor(CURSOR_POINTING)
+        self._r_hand_r_btn.clicked.connect(
+            lambda: self._emit_patch(self._patch_hand_pose({"mirror_left": False}), True)
+        )
+        self._r_hand_reset_btn = QPushButton("Reset Pose")
+        self._r_hand_reset_btn.setObjectName("MiniToggle")
+        self._r_hand_reset_btn.setMinimumWidth(0)
+        self._r_hand_reset_btn.setCursor(CURSOR_POINTING)
+        self._r_hand_reset_btn.clicked.connect(self.hand_reset_requested.emit)
+        hr_head.addWidget(self._r_hand_l_btn)
+        hr_head.addWidget(self._r_hand_r_btn)
+        hr_head.addWidget(self._r_hand_reset_btn)
+        hr_lay.addLayout(hr_head)
+
+        hr_pgrid = QGridLayout()
+        hr_pgrid.setSpacing(4)
+        self._r_hand_preset_btns: dict[str, QPushButton] = {}
+        for idx, (pid, lbl) in enumerate(HAND_PRESETS):
+            btn = QPushButton(lbl)
+            btn.setObjectName("OptionButton")
+            btn.setMinimumWidth(0)
+            btn.setCursor(CURSOR_POINTING)
+            btn.clicked.connect(lambda _c=False, p=pid: self.hand_preset_requested.emit(p))
+            self._r_hand_preset_btns[pid] = btn
+            hr_pgrid.addWidget(btn, idx // 4, idx % 4)
+        hr_lay.addLayout(hr_pgrid)
+
+        self._r_h_curl = ScrubSlider("Curl", 0.0, 100.0, 1.0, 0.0, unit="%", decimals=0, highlight=True)
+        self._r_h_spread = ScrubSlider("Spread", -100.0, 100.0, 1.0, 0.0, unit="%", decimals=0)
+        self._r_h_opp = ScrubSlider("Thumb Opp.", 0.0, 100.0, 1.0, 0.0, unit="%", decimals=0)
+        self._r_h_cup = ScrubSlider("Palm Cup", 0.0, 100.0, 1.0, 0.0, unit="%", decimals=0)
+        self._r_h_wtilt = ScrubSlider("Wrist Tilt", -75.0, 75.0, 1.0, 0.0, unit="°", decimals=0)
+        self._r_h_wturn = ScrubSlider("Wrist Turn", -30.0, 30.0, 1.0, 0.0, unit="°", decimals=0)
+        self._wire_slider(self._r_h_curl, lambda v: self._patch_hand_pose({"curl": v * 0.01}))
+        self._wire_slider(self._r_h_spread, lambda v: self._patch_hand_pose({"spread": v * 0.01}))
+        self._wire_slider(self._r_h_opp, lambda v: self._patch_hand_pose({"thumb_opposition": v * 0.01}))
+        self._wire_slider(self._r_h_cup, lambda v: self._patch_hand_pose({"palm_cup": v * 0.01}))
+        self._wire_slider(self._r_h_wtilt, lambda v: self._patch_hand_pose({"wrist_tilt": v}))
+        self._wire_slider(self._r_h_wturn, lambda v: self._patch_hand_pose({"wrist_turn": v}))
+        for sl in (
+            self._r_h_curl,
+            self._r_h_spread,
+            self._r_h_opp,
+            self._r_h_cup,
+            self._r_h_wtilt,
+            self._r_h_wturn,
+        ):
+            sl.setMinimumWidth(0)
+            hr_lay.addWidget(sl)
+
+        hr_lay.addWidget(make_hairline())
+        hr_lay.addWidget(make_section_title("Finger & Wrist"))
+        part_grid = QGridLayout()
+        part_grid.setSpacing(4)
+        self._r_part_btns: dict[str | int, QPushButton] = {}
+        part_specs: tuple[tuple[str | int, str], ...] = (
+            (0, "Thumb"),
+            (1, "Index"),
+            (2, "Middle"),
+            (3, "Ring"),
+            (4, "Pinky"),
+            ("wrist", "Wrist"),
+        )
+        for idx, (pkey, plbl) in enumerate(part_specs):
+            btn = QPushButton(plbl)
+            btn.setObjectName("OptionButton")
+            btn.setCheckable(True)
+            btn.setMinimumWidth(0)
+            btn.setCursor(CURSOR_POINTING)
+            btn.clicked.connect(lambda _c=False, k=pkey: self._select_hand_part(k))
+            self._r_part_btns[pkey] = btn
+            part_grid.addWidget(btn, idx // 3, idx % 3)
+        hr_lay.addLayout(part_grid)
+
+        self._r_finger_sliders_box = QWidget()
+        fsl_lay = QVBoxLayout(self._r_finger_sliders_box)
+        fsl_lay.setContentsMargins(0, 0, 0, 0)
+        fsl_lay.setSpacing(5)
+        self._r_f_curl = ScrubSlider("Finger Curl", 0.0, 100.0, 1.0, 0.0, unit="%", decimals=0, highlight=True)
+        self._r_f_splay = ScrubSlider("Splay", -20.0, 20.0, 1.0, 0.0, unit="°", decimals=0)
+        self._r_f_twist = ScrubSlider("Twist", -20.0, 20.0, 1.0, 0.0, unit="°", decimals=0)
+        self._wire_slider(self._r_f_curl, lambda v: self._patch_active_finger({"curl": v * 0.01}))
+        self._wire_slider(self._r_f_splay, lambda v: self._patch_active_finger({"splay": v}))
+        self._wire_slider(self._r_f_twist, lambda v: self._patch_active_finger({"twist": v}))
+        for sl in (self._r_f_curl, self._r_f_splay, self._r_f_twist):
+            sl.setMinimumWidth(0)
+            fsl_lay.addWidget(sl)
+        hr_lay.addWidget(self._r_finger_sliders_box)
+
+        self._r_wrist_roll = ScrubSlider("Wrist Roll", -90.0, 90.0, 1.0, 0.0, unit="°", decimals=0)
+        self._r_wrist_roll.setMinimumWidth(0)
+        self._wire_slider(self._r_wrist_roll, lambda v: self._patch_hand_pose({"wrist_roll": v}))
+        self._r_wrist_roll.setVisible(False)
+        hr_lay.addWidget(self._r_wrist_roll)
+
+        hr_lay.addWidget(make_hairline())
+        hr_lay.addWidget(make_section_title("Holding Prop"))
+        prop_row = QHBoxLayout()
+        prop_row.setSpacing(4)
+        self._r_prop_btns: dict[str, QPushButton] = {}
+        prop_items = [("none", "None")] + [(p["id"], p["label"]) for p in PROP_MODELS]
+        for pid, plbl in prop_items:
+            btn = QPushButton(plbl)
+            btn.setObjectName("OptionButton")
+            btn.setCheckable(True)
+            btn.setMinimumWidth(0)
+            btn.setCursor(CURSOR_POINTING)
+            btn.clicked.connect(lambda _c=False, p=pid: self.holding_prop_requested.emit(p))
+            self._r_prop_btns[pid] = btn
+            prop_row.addWidget(btn, 1)
+        hr_lay.addLayout(prop_row)
+
+        hr_lay.addWidget(make_hairline())
+        hr_lay.addWidget(make_section_title("Custom Poses"))
+        psave_row = QHBoxLayout()
+        psave_row.setSpacing(4)
+        self._r_pose_name_edit = QLineEdit()
+        self._r_pose_name_edit.setObjectName("TextInput")
+        self._r_pose_name_edit.setPlaceholderText("Pose name")
+        self._r_btn_save_pose = QPushButton("Save")
+        self._r_btn_save_pose.setObjectName("PrimaryButton")
+        self._r_btn_save_pose.setMinimumWidth(0)
+        self._r_btn_save_pose.setCursor(CURSOR_POINTING)
+        self._r_btn_save_pose.clicked.connect(self._on_save_custom_hand_pose)
+        psave_row.addWidget(self._r_pose_name_edit, 1)
+        psave_row.addWidget(self._r_btn_save_pose)
+        hr_lay.addLayout(psave_row)
+
+        self._r_pose_search = QLineEdit()
+        self._r_pose_search.setObjectName("TextInput")
+        self._r_pose_search.setPlaceholderText("Filter custom poses…")
+        self._r_pose_search.setVisible(False)
+        self._r_pose_search.textChanged.connect(self._on_pose_search_changed)
+        hr_lay.addWidget(self._r_pose_search)
+
+        self._r_pose_list_host = QWidget()
+        self._r_pose_list_layout = QVBoxLayout(self._r_pose_list_host)
+        self._r_pose_list_layout.setContentsMargins(0, 0, 0, 0)
+        self._r_pose_list_layout.setSpacing(4)
+        hr_lay.addWidget(self._r_pose_list_host)
+
+        self._r_hand_box.setVisible(False)
+        lay.addWidget(self._r_hand_box)
 
         lay.addWidget(make_hairline())
         lay.addWidget(make_section_title("Guides (Loomis / Grid)"))
@@ -1495,7 +1770,7 @@ class AtelierInspectorSheet(QFrame):
         lay.addLayout(io_row)
 
         sync_row = QHBoxLayout()
-        self._p_live_sync = QCheckBox("Live PC Sync (session.json)")
+        self._p_live_sync = QCheckBox("Atelier Bridge (PC Sync)")
         self._p_live_sync.toggled.connect(lambda chk: self._emit_patch(self._patch_sync_meta({"live_sync_enabled": chk}), False))
         self._p_sync_tag = SemanticTag("OFF", "neutral")
         sync_row.addWidget(self._p_live_sync, 1)
@@ -1546,6 +1821,26 @@ class AtelierInspectorSheet(QFrame):
     def _patch_head_pose(patch: dict[str, float]) -> Callable[[dict[str, Any]], dict[str, Any]]:
         def _fn(s: dict[str, Any]) -> dict[str, Any]:
             s.setdefault("asset", {}).setdefault("rig_pose_deg", {}).setdefault("head", {}).update(patch)
+            return s
+        return _fn
+
+    @staticmethod
+    def _patch_hand_pose(patch: dict[str, Any]) -> Callable[[dict[str, Any]], dict[str, Any]]:
+        def _fn(s: dict[str, Any]) -> dict[str, Any]:
+            hp = s.setdefault("asset", {}).setdefault("hand_pose", {})
+            hp.update(patch)
+            return s
+        return _fn
+
+    def _patch_active_finger(self, patch: dict[str, float]) -> Callable[[dict[str, Any]], dict[str, Any]]:
+        part = self._selected_hand_part
+
+        def _fn(s: dict[str, Any]) -> dict[str, Any]:
+            if isinstance(part, int) and 0 <= part < 5:
+                fingers = s.setdefault("asset", {}).setdefault("hand_pose", {}).setdefault("fingers", [{}, {}, {}, {}, {}])
+                while len(fingers) < 5:
+                    fingers.append({"curl": 0.0, "splay": 0.0, "twist": 0.0, "mcp_deg": 0.0, "pip_deg": 0.0, "dip_deg": 0.0, "pinned": False})
+                fingers[part].update(patch)
             return s
         return _fn
 
@@ -1777,6 +2072,20 @@ class AtelierInspectorSheet(QFrame):
         if name:
             self.preset_save_requested.emit(name)
 
+    def _select_hand_part(self, part: str | int) -> None:
+        self._selected_hand_part = part
+        self.sync_from_state(self._state, self._presets, self._user_models, self._custom_hand_poses)
+
+    def _on_save_custom_hand_pose(self) -> None:
+        name = self._r_pose_name_edit.text().strip()
+        if name:
+            self.custom_hand_pose_save_requested.emit(name)
+            self._r_pose_name_edit.clear()
+
+    def _on_pose_search_changed(self, text: str) -> None:
+        self._pose_search_text = text
+        self._rebuild_custom_hand_poses(self._custom_hand_poses)
+
     # ------------------------------------------------------------------
     # Full State Synchronization
     # ------------------------------------------------------------------
@@ -1796,12 +2105,15 @@ class AtelierInspectorSheet(QFrame):
         state: dict[str, Any],
         presets: list[dict[str, Any]],
         user_models: list[UserModelInfo],
+        custom_hand_poses: list[dict[str, Any]] | None = None,
     ) -> None:
         self._syncing = True
         try:
             self._state = state
             self._presets = presets
             self._user_models = user_models
+            if custom_hand_poses is not None:
+                self._custom_hand_poses = list(custom_hand_poses)
             c = get_palette(self._theme)
 
             ui = state.get("ui", {})
@@ -1830,6 +2142,8 @@ class AtelierInspectorSheet(QFrame):
             self._s_asset_combo.blockSignals(True)
             self._s_asset_combo.clear()
             for aid, lbl in BUILTIN_HEAD_MODELS:
+                self._s_asset_combo.addItem(lbl, aid)
+            for aid, lbl in BUILTIN_HAND_MODELS:
                 self._s_asset_combo.addItem(lbl, aid)
             for aid, lbl in PRIMITIVE_MODELS:
                 self._s_asset_combo.addItem(lbl, aid)
@@ -1989,7 +2303,7 @@ class AtelierInspectorSheet(QFrame):
 
             # Adv Models Tab
             self._m_ground_toggle.setChecked(bool(asset.get("ground_plane_enabled", False)))
-            for aid, b in {**self._m_head_btns, **self._m_prim_btns}.items():
+            for aid, b in {**self._m_head_btns, **self._m_hand_btns, **self._m_prim_btns}.items():
                 b.setChecked(aid == asset_id)
             self._rebuild_user_models(user_models, asset_id)
             tt = asset.get("turntable_deg", {})
@@ -2054,6 +2368,73 @@ class AtelierInspectorSheet(QFrame):
             self._r_hyaw.set_value(hy)
             self._r_hpitch.set_value(hp)
             self._r_hroll.set_value(hr)
+
+            # Simple + Adv Hand Rig Parity
+            scene_slots = state.get("scene_slots") or []
+            hand_active = is_hand_asset(asset_id) or any(
+                bool(sl.get("enabled")) and is_hand_asset(str(sl.get("asset_id", "")))
+                for sl in scene_slots
+                if isinstance(sl, dict)
+            )
+            self._s_hand_box.setVisible(hand_active)
+            self._r_head_box.setVisible(not hand_active)
+            self._r_hand_box.setVisible(hand_active)
+
+            hp = asset.get("hand_pose") or {}
+            mirror_left = bool(hp.get("mirror_left", False))
+            self._s_hand_l_btn.setChecked(mirror_left)
+            self._s_hand_r_btn.setChecked(not mirror_left)
+            self._r_hand_l_btn.setChecked(mirror_left)
+            self._r_hand_r_btn.setChecked(not mirror_left)
+
+            curl_pct = round(float(hp.get("curl", 0.0)) * 100.0)
+            spread_pct = round(float(hp.get("spread", 0.0)) * 100.0)
+            opp_pct = round(float(hp.get("thumb_opposition", 0.0)) * 100.0)
+            cup_pct = round(float(hp.get("palm_cup", 0.0)) * 100.0)
+            wtilt = float(hp.get("wrist_tilt", 0.0))
+            wturn = float(hp.get("wrist_turn", 0.0))
+            wroll = float(hp.get("wrist_roll", 0.0))
+
+            for sl_c, sl_s, sl_o, sl_u, sl_t, sl_n in (
+                (self._s_h_curl, self._s_h_spread, self._s_h_opp, self._s_h_cup, self._s_h_wtilt, self._s_h_wturn),
+                (self._r_h_curl, self._r_h_spread, self._r_h_opp, self._r_h_cup, self._r_h_wtilt, self._r_h_wturn),
+            ):
+                sl_c.set_value(curl_pct)
+                sl_s.set_value(spread_pct)
+                sl_o.set_value(opp_pct)
+                sl_u.set_value(cup_pct)
+                sl_t.set_value(wtilt)
+                sl_n.set_value(wturn)
+
+            for pkey, btn in self._r_part_btns.items():
+                btn.setChecked(pkey == self._selected_hand_part)
+
+            is_wrist = self._selected_hand_part == "wrist"
+            self._r_finger_sliders_box.setVisible(not is_wrist)
+            self._r_wrist_roll.setVisible(is_wrist)
+            self._r_wrist_roll.set_value(wroll)
+            fingers = hp.get("fingers") or []
+            if isinstance(self._selected_hand_part, int) and 0 <= self._selected_hand_part < len(fingers):
+                f_ov = fingers[self._selected_hand_part] or {}
+                self._r_f_curl.set_value(round(float(f_ov.get("curl", 0.0)) * 100.0))
+                self._r_f_splay.set_value(float(f_ov.get("splay", 0.0)))
+                self._r_f_twist.set_value(float(f_ov.get("twist", 0.0)))
+            else:
+                self._r_f_curl.set_value(0.0)
+                self._r_f_splay.set_value(0.0)
+                self._r_f_twist.set_value(0.0)
+
+            active_prop = next(
+                (
+                    str(sl.get("asset_id", "none"))
+                    for sl in scene_slots
+                    if isinstance(sl, dict) and sl.get("enabled") and is_prop_asset(str(sl.get("asset_id", "")))
+                ),
+                "none",
+            )
+            for pid, btn in self._r_prop_btns.items():
+                btn.setChecked(pid == active_prop)
+            self._rebuild_custom_hand_poses(self._custom_hand_poses)
 
             # Simple + Adv Rig Guides Sync
             guides = state.get("guides", {})
@@ -2261,3 +2642,41 @@ class AtelierInspectorSheet(QFrame):
             row.addWidget(btn, 1)
             row.addWidget(b_del)
             self._p_list_layout.addLayout(row)
+
+    def _rebuild_custom_hand_poses(self, poses: list[dict[str, Any]]) -> None:
+        c = get_palette(self._theme)
+        self._r_pose_search.setVisible(len(poses) >= 10)
+        clear_layout(self._r_pose_list_layout)
+        if not poses:
+            lbl = QLabel("No saved custom poses yet.")
+            lbl.setObjectName("MutedHint")
+            lbl.setWordWrap(True)
+            self._r_pose_list_layout.addWidget(lbl)
+            return
+
+        needle = self._pose_search_text.strip().lower()
+        for entry in poses:
+            pid = str(entry.get("id", ""))
+            name = str(entry.get("name", "Pose"))
+            if needle and needle not in name.lower():
+                continue
+            row = QHBoxLayout()
+            row.setSpacing(4)
+            btn = QPushButton(middle_truncate(name, 22))
+            btn.setObjectName("OptionButton")
+            btn.setMinimumWidth(0)
+            btn.setToolTip(name)
+            btn.setCursor(CURSOR_POINTING)
+            btn.setStyleSheet("text-align: left; padding-left: 8px;")
+            btn.clicked.connect(lambda _c=False, x=pid: self.custom_hand_pose_apply_requested.emit(x))
+
+            b_del = QPushButton()
+            b_del.setObjectName("TinyIconBtn")
+            b_del.setCursor(CURSOR_POINTING)
+            b_del.setIcon(render_icon("trash", c["text_secondary"], 12))
+            b_del.setIconSize(QSize(12, 12))
+            b_del.clicked.connect(lambda _c=False, x=pid: self.custom_hand_pose_delete_requested.emit(x))
+
+            row.addWidget(btn, 1)
+            row.addWidget(b_del)
+            self._r_pose_list_layout.addLayout(row)
