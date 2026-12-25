@@ -1,7 +1,7 @@
 //! Heliodon Studio Tauri v2 backend — non-blocking typed IPC around `formcore` + `formcore-io`.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 static TMP_UPLOAD_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -15,16 +15,17 @@ use formcore::state::{
     is_valid_logical_asset_id, sanitize_asset_id, spherical_to_dir, SourceApp, TurntableDeg,
 };
 use formcore::storage::{
-    default_heliodon_data_dir, PresetCategory, PresetFile, PresetSourceApp, PresetStore,
-    SessionSync,
+    default_heliodon_data_dir, CustomHandPoseFile, HandPoseStore, PresetCategory, PresetFile,
+    PresetSourceApp, PresetStore, SessionSync,
 };
 use formcore::uniforms::{GizmoUniforms, SkinningUniforms};
 use formcore::{
     analyze_ref_photo_lighting_and_value, build_gobo_mip_chain_from_png,
     build_matcap_mip_chain_from_png, downscale_rgba8_max_dim, encode_rgba8_png_with_state,
     estimate_key_direction_from_pins, parse_png_heliodon_state_with_fallback,
-    prepare_ref_photo_rgba8, CpuTextureMipChain, FormCoreEngine, FormMesh, GizmoController,
-    HeadlessConfig, HeliodonState, RefLightAnalysis, StateController, SurfaceTargetProfile,
+    pick_scene_slot as pick_scene_slot_core, prepare_ref_photo_rgba8, CpuTextureMipChain,
+    FormCoreEngine, FormMesh, GizmoController, HeadlessConfig, HeliodonState, RefLightAnalysis,
+    StateController, SurfaceTargetProfile, MAX_SCENE_SLOTS,
 };
 use formcore_io::{
     build_skinned_matrices, import_mesh_from_file_with_budget, load_asset_from_manifest,
@@ -33,6 +34,7 @@ use formcore_io::{
 };
 use serde::Serialize;
 use tauri::ipc::{InvokeBody, Request, Response};
+use tauri::{AppHandle, Emitter};
 
 const MAX_RENDER_DIM: u32 = 4096;
 const DEFAULT_SHADOW_MAP_SIZE: u32 = 2048;
@@ -49,6 +51,11 @@ mod win32 {
     const GWL_EXSTYLE: i32 = -20;
     const WS_EX_LAYERED: isize = 0x0008_0000;
     const LWA_ALPHA: u32 = 0x0000_0002;
+    const FILE_NOTIFY_CHANGE_FILE_NAME: u32 = 0x0000_0001;
+    const FILE_NOTIFY_CHANGE_SIZE: u32 = 0x0000_0008;
+    const FILE_NOTIFY_CHANGE_LAST_WRITE: u32 = 0x0000_0010;
+    const WAIT_OBJECT_0: u32 = 0x0000_0000;
+    const INVALID_HANDLE_VALUE: isize = -1;
 
     #[link(name = "user32")]
     extern "system" {
@@ -80,6 +87,65 @@ mod win32 {
             dwMaximumWorkingSetSize: usize,
             Flags: u32,
         ) -> i32;
+        fn FindFirstChangeNotificationW(
+            lpPathName: *const u16,
+            bWatchSubtree: i32,
+            dwNotifyFilter: u32,
+        ) -> *mut c_void;
+        fn FindNextChangeNotification(hChangeHandle: *mut c_void) -> i32;
+        fn FindCloseChangeNotification(hChangeHandle: *mut c_void) -> i32;
+        fn WaitForSingleObject(hHandle: *mut c_void, dwMilliseconds: u32) -> u32;
+    }
+
+    pub struct DirectoryChangeWatcher {
+        handle: *mut c_void,
+    }
+
+    // SAFETY: Win32 directory change notification handle is thread-safe to transfer & wait on one watcher thread.
+    unsafe impl Send for DirectoryChangeWatcher {}
+
+    impl DirectoryChangeWatcher {
+        pub fn new(dir: &std::path::Path) -> Option<Self> {
+            use std::os::windows::ffi::OsStrExt;
+            let _ = std::fs::create_dir_all(dir);
+            let mut wide: Vec<u16> = dir.as_os_str().encode_wide().collect();
+            wide.push(0);
+            let mask = FILE_NOTIFY_CHANGE_FILE_NAME
+                | FILE_NOTIFY_CHANGE_SIZE
+                | FILE_NOTIFY_CHANGE_LAST_WRITE;
+            // SAFETY: `wide` is NUL-terminated UTF-16 path.
+            let handle = unsafe { FindFirstChangeNotificationW(wide.as_ptr(), 0, mask) };
+            if handle.is_null() || handle as isize == INVALID_HANDLE_VALUE {
+                None
+            } else {
+                Some(Self { handle })
+            }
+        }
+
+        pub fn wait_changed(&self, timeout_ms: u32) -> bool {
+            // SAFETY: `self.handle` is valid and non-null until `Drop`.
+            let res = unsafe { WaitForSingleObject(self.handle, timeout_ms) };
+            if res == WAIT_OBJECT_0 {
+                // SAFETY: Re-arm notification handle for subsequent directory changes (e.g. atomic rename).
+                unsafe {
+                    let _ = FindNextChangeNotification(self.handle);
+                }
+                true
+            } else {
+                false
+            }
+        }
+    }
+
+    impl Drop for DirectoryChangeWatcher {
+        fn drop(&mut self) {
+            if !self.handle.is_null() && self.handle as isize != INVALID_HANDLE_VALUE {
+                // SAFETY: Closing valid notification handle exactly once on Drop.
+                unsafe {
+                    let _ = FindCloseChangeNotification(self.handle);
+                }
+            }
+        }
     }
 
     pub fn trim_process_working_set() {
@@ -195,6 +261,11 @@ struct InnerState {
     engine: Mutex<Option<FormCoreEngine>>,
     current_asset_id: Mutex<String>,
     cached_mesh: Mutex<Arc<FormMesh>>,
+    slot_asset_ids: Mutex<[String; MAX_SCENE_SLOTS]>,
+    slot_custom_paths: Mutex<[Option<PathBuf>; MAX_SCENE_SLOTS]>,
+    slot_meshes: Mutex<[Option<Arc<FormMesh>>; MAX_SCENE_SLOTS]>,
+    slot_hand_rigs: Mutex<[Option<Arc<HandRigSkeleton>>; MAX_SCENE_SLOTS]>,
+    active_transform_axis: Mutex<Option<u8>>,
     cached_custom_gobo: Mutex<Option<Arc<CpuTextureMipChain>>>,
     cached_custom_matcap: Mutex<Option<Arc<CpuTextureMipChain>>>,
     cached_ref_photo: Mutex<Option<CachedRefPhoto>>,
@@ -210,7 +281,10 @@ struct InnerState {
     saved_studio_bounds: Mutex<Option<(i32, i32, u32, u32)>>,
     data_dir: PathBuf,
     preset_store: PresetStore,
+    hand_pose_store: HandPoseStore,
     session_sync: Mutex<SessionSync>,
+    bridge_enabled: Arc<AtomicBool>,
+    bridge_watcher_started: AtomicBool,
     manifest: AssetManifest,
     user_assets_dir: PathBuf,
 }
@@ -234,7 +308,17 @@ impl AppState {
         Self(Arc::new(InnerState {
             engine: Mutex::new(None),
             current_asset_id: Mutex::new(String::from("proc_sphere")),
-            cached_mesh: Mutex::new(default_mesh),
+            cached_mesh: Mutex::new(Arc::clone(&default_mesh)),
+            slot_asset_ids: Mutex::new([
+                String::from("proc_sphere"),
+                String::new(),
+                String::new(),
+                String::new(),
+            ]),
+            slot_custom_paths: Mutex::new([None, None, None, None]),
+            slot_meshes: Mutex::new([Some(default_mesh), None, None, None]),
+            slot_hand_rigs: Mutex::new([None, None, None, None]),
+            active_transform_axis: Mutex::new(None),
             cached_custom_gobo: Mutex::new(None),
             cached_custom_matcap: Mutex::new(None),
             cached_ref_photo: Mutex::new(None),
@@ -249,7 +333,10 @@ impl AppState {
             shadow_map_size: Mutex::new(DEFAULT_SHADOW_MAP_SIZE),
             saved_studio_bounds: Mutex::new(None),
             preset_store: PresetStore::new(&data_dir),
+            hand_pose_store: HandPoseStore::new(&data_dir),
             session_sync: Mutex::new(SessionSync::new(&data_dir, SourceApp::DesktopPc)),
+            bridge_enabled: Arc::new(AtomicBool::new(false)),
+            bridge_watcher_started: AtomicBool::new(false),
             data_dir,
             manifest,
             user_assets_dir,
@@ -299,10 +386,38 @@ fn ensure_engine<'a>(
             ..Default::default()
         })
         .map_err(|e| format!("FormCore GPU init failed: {e}"))?;
-        if let Ok(cached) = inner.cached_mesh.lock() {
+        if let Ok(slot_meshes) = inner.slot_meshes.lock() {
+            let slot_rigs = inner.slot_hand_rigs.lock().ok();
+            let mut restored_any = false;
+            for (i, mesh_opt) in slot_meshes.iter().enumerate() {
+                if let Some(ref mesh) = mesh_opt {
+                    if !mesh.vertices.is_empty() && !mesh.indices.is_empty() {
+                        let _ = engine.set_slot_mesh_shared(i, Arc::clone(mesh));
+                        restored_any = true;
+                    }
+                    let rig_opt = slot_rigs
+                        .as_ref()
+                        .and_then(|g| g.get(i))
+                        .and_then(|r| r.as_ref().map(Arc::clone));
+                    engine.set_slot_hand_rig(i, rig_opt);
+                } else {
+                    engine.clear_slot_mesh(i);
+                }
+            }
+            if !restored_any {
+                if let Ok(cached) = inner.cached_mesh.lock() {
+                    if !cached.vertices.is_empty() && !cached.indices.is_empty() {
+                        let _ = engine.set_mesh_shared(Arc::clone(&cached));
+                    }
+                }
+            }
+        } else if let Ok(cached) = inner.cached_mesh.lock() {
             if !cached.vertices.is_empty() && !cached.indices.is_empty() {
                 let _ = engine.set_mesh_shared(Arc::clone(&cached));
             }
+        }
+        if let Ok(axis) = inner.active_transform_axis.lock() {
+            engine.set_active_transform_axis(*axis);
         }
         if let Ok(gobo) = inner.cached_custom_gobo.lock() {
             if let Some(ref chain) = *gobo {
@@ -397,13 +512,76 @@ fn store_loaded_rigs(
         *rm = rig_map;
     }
     if let Ok(mut hr) = inner.cached_hand_rig.lock() {
-        *hr = hand_rig;
+        *hr = hand_rig.clone();
     }
     if let Ok(mut he) = inner.cached_hand_eval.lock() {
         *he = None;
     }
     if let Ok(mut cur) = inner.current_asset_id.lock() {
         *cur = asset_id.to_string();
+    }
+    if let Ok(mut sa) = inner.slot_asset_ids.lock() {
+        sa[0] = asset_id.to_string();
+    }
+    if let Ok(mut sm) = inner.slot_meshes.lock() {
+        sm[0] = Some(Arc::clone(mesh));
+    }
+    if let Ok(mut sr) = inner.slot_hand_rigs.lock() {
+        sr[0] = hand_rig;
+    }
+}
+
+fn store_slot_loaded_rigs(
+    inner: &InnerState,
+    slot_idx: usize,
+    mesh: &Arc<FormMesh>,
+    rig_map: Option<RigBoneMap>,
+    hand_rig: Option<Arc<HandRigSkeleton>>,
+    asset_id: &str,
+    custom_path: Option<PathBuf>,
+) {
+    if slot_idx >= MAX_SCENE_SLOTS {
+        return;
+    }
+    if slot_idx == 0 {
+        store_loaded_rigs(inner, mesh, rig_map, hand_rig.clone(), asset_id);
+    } else if hand_rig.is_some() {
+        if let Ok(mut he) = inner.cached_hand_eval.lock() {
+            *he = None;
+        }
+    }
+    if let Ok(mut sa) = inner.slot_asset_ids.lock() {
+        sa[slot_idx] = asset_id.to_string();
+    }
+    if let Ok(mut sm) = inner.slot_meshes.lock() {
+        sm[slot_idx] = Some(Arc::clone(mesh));
+    }
+    if let Ok(mut sr) = inner.slot_hand_rigs.lock() {
+        sr[slot_idx] = hand_rig;
+    }
+    if let Ok(mut sp) = inner.slot_custom_paths.lock() {
+        sp[slot_idx] = custom_path;
+    }
+}
+
+fn clear_slot_cache(inner: &InnerState, slot_idx: usize) {
+    if slot_idx >= MAX_SCENE_SLOTS {
+        return;
+    }
+    if let Ok(mut sa) = inner.slot_asset_ids.lock() {
+        sa[slot_idx].clear();
+    }
+    if let Ok(mut sm) = inner.slot_meshes.lock() {
+        sm[slot_idx] = None;
+    }
+    if let Ok(mut sr) = inner.slot_hand_rigs.lock() {
+        sr[slot_idx] = None;
+    }
+    if let Ok(mut sp) = inner.slot_custom_paths.lock() {
+        sp[slot_idx] = None;
+    }
+    if let Ok(mut he) = inner.cached_hand_eval.lock() {
+        *he = None;
     }
 }
 
@@ -422,35 +600,152 @@ fn load_asset_fast(inner: &InnerState, asset_id: &str) -> Result<SyncedMeshRig, 
     ))
 }
 
-fn sync_mesh_if_needed(
+enum SlotSyncAction {
+    Load {
+        slot_idx: usize,
+        asset_id: String,
+        loaded: SyncedMeshRig,
+        custom_path: Option<PathBuf>,
+    },
+    Clear {
+        slot_idx: usize,
+    },
+}
+
+fn sync_slots_if_needed(
     inner: &InnerState,
     parsed: &HeliodonState,
-) -> Result<Option<SyncedMeshRig>, String> {
-    let needs_asset_load = {
-        let cur = inner
-            .current_asset_id
+) -> Result<Vec<SlotSyncAction>, String> {
+    let resolved = parsed.resolved_scene_slots();
+    let cur_ids = inner
+        .slot_asset_ids
+        .lock()
+        .map_err(|_| "slot asset_id lock poisoned".to_string())?
+        .clone();
+    let has_meshes: [bool; MAX_SCENE_SLOTS] = {
+        let sm = inner
+            .slot_meshes
             .lock()
-            .map_err(|_| "asset state lock poisoned".to_string())?;
-        *cur != parsed.asset.asset_id
+            .map_err(|_| "slot meshes lock poisoned".to_string())?;
+        std::array::from_fn(|i| sm[i].is_some())
     };
-    if !needs_asset_load || !is_valid_logical_asset_id(&parsed.asset.asset_id) {
-        return Ok(None);
+    let custom_paths = inner
+        .slot_custom_paths
+        .lock()
+        .map_err(|_| "slot custom paths lock poisoned".to_string())?
+        .clone();
+
+    let mut actions = Vec::new();
+    for (i, slot) in resolved.iter().enumerate() {
+        if slot.enabled && !slot.asset_id.is_empty() && is_valid_logical_asset_id(&slot.asset_id) {
+            if cur_ids[i] != slot.asset_id || !has_meshes[i] {
+                let mut custom_used: Option<PathBuf> = None;
+                let loaded = if let Some(ref cpath) = custom_paths[i] {
+                    if cpath.is_file() {
+                        custom_used = Some(cpath.clone());
+                        let imported = import_mesh_from_file_with_budget(
+                            cpath,
+                            Some(&slot.asset_id),
+                            None,
+                            MeshOptimizationBudget::default(),
+                        )
+                        .map_err(|e| e.to_string())?;
+                        (
+                            Arc::new(imported.mesh),
+                            imported.rig_map,
+                            imported.hand_rig.map(Arc::new),
+                        )
+                    } else {
+                        load_asset_fast(inner, &slot.asset_id)?
+                    }
+                } else {
+                    load_asset_fast(inner, &slot.asset_id)?
+                };
+                actions.push(SlotSyncAction::Load {
+                    slot_idx: i,
+                    asset_id: slot.asset_id.clone(),
+                    loaded,
+                    custom_path: custom_used,
+                });
+            }
+        } else if !cur_ids[i].is_empty() || has_meshes[i] {
+            actions.push(SlotSyncAction::Clear { slot_idx: i });
+        }
     }
-    Ok(Some(load_asset_fast(inner, &parsed.asset.asset_id)?))
+    Ok(actions)
+}
+
+fn apply_synced_slots(
+    inner: &InnerState,
+    engine: &mut FormCoreEngine,
+    actions: Vec<SlotSyncAction>,
+) -> Result<(), String> {
+    for act in actions {
+        match act {
+            SlotSyncAction::Load {
+                slot_idx,
+                asset_id,
+                loaded: (mesh, rig_map, hand_rig),
+                custom_path,
+            } => {
+                engine
+                    .set_slot_mesh_shared(slot_idx, Arc::clone(&mesh))
+                    .map_err(|e| e.to_string())?;
+                engine.set_slot_hand_rig(slot_idx, hand_rig.clone());
+                store_slot_loaded_rigs(
+                    inner,
+                    slot_idx,
+                    &mesh,
+                    rig_map,
+                    hand_rig,
+                    &asset_id,
+                    custom_path,
+                );
+            }
+            SlotSyncAction::Clear { slot_idx } => {
+                engine.clear_slot_mesh(slot_idx);
+                clear_slot_cache(inner, slot_idx);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn active_hand_rig_and_asset(
+    inner: &InnerState,
+    parsed: &HeliodonState,
+) -> Option<(String, Arc<HandRigSkeleton>)> {
+    let slots = parsed.resolved_scene_slots();
+    let active_idx = (parsed.active_slot as usize).min(MAX_SCENE_SLOTS - 1);
+    if let Ok(sr) = inner.slot_hand_rigs.lock() {
+        if slots[active_idx].enabled {
+            if let Some(ref rig) = sr[active_idx] {
+                return Some((slots[active_idx].asset_id.clone(), Arc::clone(rig)));
+            }
+        }
+        for i in 0..MAX_SCENE_SLOTS {
+            if slots[i].enabled {
+                if let Some(ref rig) = sr[i] {
+                    return Some((slots[i].asset_id.clone(), Arc::clone(rig)));
+                }
+            }
+        }
+    }
+    inner
+        .cached_hand_rig
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|r| (parsed.asset.asset_id.clone(), Arc::clone(r))))
 }
 
 fn evaluate_hand_cached(
     inner: &InnerState,
     parsed: &HeliodonState,
 ) -> Option<Arc<HandEvalOutput>> {
-    let skel = inner
-        .cached_hand_rig
-        .lock()
-        .ok()
-        .and_then(|g| g.as_ref().map(Arc::clone))?;
+    let (hand_asset_id, skel) = active_hand_rig_and_asset(inner, parsed)?;
     if let Ok(guard) = inner.cached_hand_eval.lock() {
         if let Some(ref cached) = *guard {
-            if cached.asset_id == parsed.asset.asset_id
+            if cached.asset_id == hand_asset_id
                 && cached.hand_pose == parsed.asset.hand_pose
                 && cached.turntable == parsed.asset.turntable_deg
             {
@@ -465,7 +760,7 @@ fn evaluate_hand_cached(
     ));
     if let Ok(mut guard) = inner.cached_hand_eval.lock() {
         *guard = Some(CachedHandEval {
-            asset_id: parsed.asset.asset_id.clone(),
+            asset_id: hand_asset_id,
             hand_pose: parsed.asset.hand_pose.clone(),
             turntable: parsed.asset.turntable_deg,
             eval: Arc::clone(&eval),
@@ -560,7 +855,7 @@ async fn render_native_preview_rgba8(
         let parsed = parse_state_cached(&inner, &state_json)?;
         let clean_dpr = dpr.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(1.0).clamp(1.0, 4.0);
 
-        let loaded_mesh = sync_mesh_if_needed(&inner, &parsed)?;
+        let slot_actions = sync_slots_if_needed(&inner, &parsed)?;
         let gizmo_pair: Option<(GizmoUniforms, GizmoUniforms)> =
             if parsed.ui.gizmos_visible && parsed.material.preset != formcore::MaterialPreset::MatCap
             {
@@ -580,10 +875,9 @@ async fn render_native_preview_rgba8(
             let max_dim = MAX_RENDER_DIM.min(engine.max_texture_dimension_2d()).max(64);
             let w = width.clamp(64, max_dim);
             let h = height.clamp(64, max_dim);
-            if let Some((mesh, rig_map, hand_rig)) = loaded_mesh {
-                engine.set_mesh_shared(Arc::clone(&mesh)).map_err(|e| e.to_string())?;
-                store_loaded_rigs(&inner, &mesh, rig_map, hand_rig, &parsed.asset.asset_id);
-            }
+            apply_synced_slots(&inner, engine, slot_actions)?;
+            let active_axis = inner.active_transform_axis.lock().ok().and_then(|g| *g);
+            engine.set_active_transform_axis(active_axis);
             let skin_override = compute_skinning_for_state(&inner, &parsed);
             let (rw, rh, _) = engine
                 .render_full_to_rgba8_into(
@@ -685,17 +979,14 @@ fn render_png_internal(
     transparent_bg: bool,
 ) -> Result<Vec<u8>, String> {
     let parsed = HeliodonState::from_json_str(state_json).map_err(|e| e.to_string())?;
-    let loaded_mesh = sync_mesh_if_needed(inner, &parsed)?;
+    let slot_actions = sync_slots_if_needed(inner, &parsed)?;
 
     let mut engine_guard = lock_engine_recover(&inner.engine);
     let engine = ensure_engine(&mut engine_guard, inner)?;
     let max_dim = MAX_RENDER_DIM.min(engine.max_texture_dimension_2d()).max(64);
     let w = width.clamp(64, max_dim);
     let h = height.clamp(64, max_dim);
-    if let Some((mesh, rig_map, hand_rig)) = loaded_mesh {
-        engine.set_mesh_shared(Arc::clone(&mesh)).map_err(|e| e.to_string())?;
-        store_loaded_rigs(inner, &mesh, rig_map, hand_rig, &parsed.asset.asset_id);
-    }
+    apply_synced_slots(inner, engine, slot_actions)?;
     let skin_override = compute_skinning_for_state(inner, &parsed);
     let rendered = engine
         .render_snapshot_to_rgba8(
@@ -718,16 +1009,13 @@ fn render_contact_sheet_png_internal(
     transparent_bg: bool,
 ) -> Result<Vec<u8>, String> {
     let parsed = HeliodonState::from_json_str(state_json).map_err(|e| e.to_string())?;
-    let loaded_mesh = sync_mesh_if_needed(inner, &parsed)?;
+    let slot_actions = sync_slots_if_needed(inner, &parsed)?;
 
     let mut engine_guard = lock_engine_recover(&inner.engine);
     let engine = ensure_engine(&mut engine_guard, inner)?;
     let tw = tile_width.clamp(128, 1024);
     let th = tile_height.clamp(128, 1024);
-    if let Some((mesh, rig_map, hand_rig)) = loaded_mesh {
-        engine.set_mesh_shared(Arc::clone(&mesh)).map_err(|e| e.to_string())?;
-        store_loaded_rigs(inner, &mesh, rig_map, hand_rig, &parsed.asset.asset_id);
-    }
+    apply_synced_slots(inner, engine, slot_actions)?;
     let skin_override = compute_skinning_for_state(inner, &parsed);
     engine
         .render_contact_sheet_3slot_png(&parsed, skin_override.as_ref(), tw, th, transparent_bg)
@@ -1392,9 +1680,18 @@ async fn import_mesh_binary(
             let mut engine_guard = lock_engine_recover(&inner.engine);
             let engine = ensure_engine(&mut engine_guard, &inner)?;
             engine
-                .set_mesh_shared(Arc::clone(&mesh_arc))
+                .set_slot_mesh_shared(0, Arc::clone(&mesh_arc))
                 .map_err(|e| e.to_string())?;
-            store_loaded_rigs(&inner, &mesh_arc, rig_map, hand_rig, &loaded_id);
+            engine.set_slot_hand_rig(0, hand_rig.clone());
+            store_slot_loaded_rigs(
+                &inner,
+                0,
+                &mesh_arc,
+                rig_map,
+                hand_rig,
+                &loaded_id,
+                Some(verified_path),
+            );
         }
         Ok(Response::new(payload))
     })
@@ -1469,6 +1766,12 @@ async fn import_mesh_bytes(
         .unwrap_or(true);
     let max_tris = header_str(&request, "x-max-tris")
         .and_then(|s| s.parse::<usize>().ok());
+    let slot_idx = header_str(&request, "x-slot-idx")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(0);
+    if slot_idx >= MAX_SCENE_SLOTS {
+        return Err(format!("slot_idx {slot_idx} out of bounds (0..{})", MAX_SCENE_SLOTS - 1));
+    }
 
     let inner = Arc::clone(&state.0);
     tauri::async_runtime::spawn_blocking(move || {
@@ -1523,9 +1826,18 @@ async fn import_mesh_bytes(
             let mut engine_guard = lock_engine_recover(&inner.engine);
             let engine = ensure_engine(&mut engine_guard, &inner)?;
             engine
-                .set_mesh_shared(Arc::clone(&mesh_arc))
+                .set_slot_mesh_shared(slot_idx, Arc::clone(&mesh_arc))
                 .map_err(|e| e.to_string())?;
-            store_loaded_rigs(&inner, &mesh_arc, rig_map, hand_rig, &loaded_id);
+            engine.set_slot_hand_rig(slot_idx, hand_rig.clone());
+            store_slot_loaded_rigs(
+                &inner,
+                slot_idx,
+                &mesh_arc,
+                rig_map,
+                hand_rig,
+                &loaded_id,
+                Some(dest),
+            );
         }
         Ok(ImportedMeshSummaryDto {
             asset_id: loaded_id,
@@ -2172,20 +2484,13 @@ async fn solve_thumb_ik_drag(
     let inner = Arc::clone(&state.0);
     tauri::async_runtime::spawn_blocking(move || {
         let mut parsed = HeliodonState::from_json_str(&state_json).map_err(|e| e.to_string())?;
-        if let Some((mesh, rig_map, hand_rig)) = sync_mesh_if_needed(&inner, &parsed)? {
+        let slot_actions = sync_slots_if_needed(&inner, &parsed)?;
+        if !slot_actions.is_empty() {
             let mut engine_guard = lock_engine_recover(&inner.engine);
             let engine = ensure_engine(&mut engine_guard, &inner)?;
-            engine
-                .set_mesh_shared(Arc::clone(&mesh))
-                .map_err(|e| e.to_string())?;
-            store_loaded_rigs(&inner, &mesh, rig_map, hand_rig, &parsed.asset.asset_id);
+            apply_synced_slots(&inner, engine, slot_actions)?;
         }
-        let skel_opt = inner
-            .cached_hand_rig
-            .lock()
-            .map_err(|_| "hand rig lock poisoned".to_string())?
-            .clone();
-        let Some(skel) = skel_opt else {
+        let Some((_, skel)) = active_hand_rig_and_asset(&inner, &parsed) else {
             return Ok(None);
         };
         let info = solve_thumb_ik_screen_drag(
@@ -2223,13 +2528,11 @@ async fn native_hand_projected_bones(
     let inner = Arc::clone(&state.0);
     tauri::async_runtime::spawn_blocking(move || {
         let parsed = parse_state_cached(&inner, &state_json)?;
-        if let Some((mesh, rig_map, hand_rig)) = sync_mesh_if_needed(&inner, &parsed)? {
+        let slot_actions = sync_slots_if_needed(&inner, &parsed)?;
+        if !slot_actions.is_empty() {
             let mut engine_guard = lock_engine_recover(&inner.engine);
             let engine = ensure_engine(&mut engine_guard, &inner)?;
-            engine
-                .set_mesh_shared(Arc::clone(&mesh))
-                .map_err(|e| e.to_string())?;
-            store_loaded_rigs(&inner, &mesh, rig_map, hand_rig, &parsed.asset.asset_id);
+            apply_synced_slots(&inner, engine, slot_actions)?;
         }
         let Some(eval) = evaluate_hand_cached(&inner, &parsed) else {
             return Ok(Vec::new());
@@ -2238,6 +2541,423 @@ async fn native_hand_projected_bones(
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TransformDragDto {
+    axis: i32,
+    changed: bool,
+    state_json: Option<String>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AtelierBridgeEventDto {
+    state_json: String,
+    source_app: SourceApp,
+    revision: u64,
+}
+
+#[tauri::command]
+async fn load_slot_builtin_asset(
+    state: tauri::State<'_, AppState>,
+    slot_idx: u32,
+    asset_id: String,
+) -> Result<(), String> {
+    let inner = Arc::clone(&state.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        let s_idx = slot_idx as usize;
+        if s_idx >= MAX_SCENE_SLOTS {
+            return Err(format!("slot_idx {slot_idx} out of bounds"));
+        }
+        if !is_valid_logical_asset_id(&asset_id) {
+            return Err(format!("invalid logical asset_id '{asset_id}'"));
+        }
+        let (mesh_arc, rig_map, hand_rig) = load_asset_fast(&inner, &asset_id)?;
+        let mut engine_guard = lock_engine_recover(&inner.engine);
+        let engine = ensure_engine(&mut engine_guard, &inner)?;
+        engine
+            .set_slot_mesh_shared(s_idx, Arc::clone(&mesh_arc))
+            .map_err(|e| e.to_string())?;
+        engine.set_slot_hand_rig(s_idx, hand_rig.clone());
+        store_slot_loaded_rigs(&inner, s_idx, &mesh_arc, rig_map, hand_rig, &asset_id, None);
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn load_slot_custom_model_path(
+    state: tauri::State<'_, AppState>,
+    slot_idx: u32,
+    path: String,
+    optimize_enabled: Option<bool>,
+    max_tris: Option<usize>,
+) -> Result<ImportedMeshSummaryDto, String> {
+    let inner = Arc::clone(&state.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        let s_idx = slot_idx as usize;
+        if s_idx >= MAX_SCENE_SLOTS {
+            return Err(format!("slot_idx {slot_idx} out of bounds"));
+        }
+        let verified_path = validate_local_mesh_path(&path)?;
+        let budget = MeshOptimizationBudget {
+            enabled: optimize_enabled.unwrap_or(true),
+            max_tris: max_tris.unwrap_or(45_000).clamp(1_000, 500_000),
+            ..Default::default()
+        };
+        let loaded = import_mesh_from_file_with_budget(&verified_path, None, None, budget)
+            .map_err(|e| e.to_string())?;
+        if let Ok(mut rep) = inner.last_mesh_report.lock() {
+            *rep = loaded.optimization;
+        }
+        let vertex_count = loaded.mesh.vertices.len();
+        let index_count = loaded.mesh.indices.len();
+        let optimization_report = loaded.optimization;
+        let mesh_arc = Arc::new(loaded.mesh);
+        let rig_map = loaded.rig_map;
+        let hand_rig = loaded.hand_rig.map(Arc::new);
+        let loaded_id = mesh_arc.asset_id.clone();
+
+        let mut engine_guard = lock_engine_recover(&inner.engine);
+        let engine = ensure_engine(&mut engine_guard, &inner)?;
+        engine
+            .set_slot_mesh_shared(s_idx, Arc::clone(&mesh_arc))
+            .map_err(|e| e.to_string())?;
+        engine.set_slot_hand_rig(s_idx, hand_rig.clone());
+        store_slot_loaded_rigs(
+            &inner,
+            s_idx,
+            &mesh_arc,
+            rig_map,
+            hand_rig,
+            &loaded_id,
+            Some(verified_path),
+        );
+        Ok(ImportedMeshSummaryDto {
+            asset_id: loaded_id,
+            vertex_count,
+            index_count,
+            optimization_report,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn clear_slot(state: tauri::State<'_, AppState>, slot_idx: u32) -> Result<(), String> {
+    let inner = Arc::clone(&state.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        let s_idx = slot_idx as usize;
+        if s_idx >= MAX_SCENE_SLOTS {
+            return Err(format!("slot_idx {slot_idx} out of bounds"));
+        }
+        let mut engine_guard = lock_engine_recover(&inner.engine);
+        if let Some(ref mut engine) = *engine_guard {
+            engine.clear_slot_mesh(s_idx);
+        }
+        clear_slot_cache(&inner, s_idx);
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command(rename_all = "camelCase")]
+async fn pick_scene_slot(
+    state: tauri::State<'_, AppState>,
+    state_json: String,
+    x_logical: f32,
+    y_logical: f32,
+    view_w: f32,
+    view_h: f32,
+) -> Result<i32, String> {
+    if !x_logical.is_finite() || !y_logical.is_finite() || !view_w.is_finite() || !view_h.is_finite() {
+        return Err("non-finite coordinates in pick_scene_slot".to_string());
+    }
+    let inner = Arc::clone(&state.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        let parsed = parse_state_cached(&inner, &state_json)?;
+        let slot_actions = sync_slots_if_needed(&inner, &parsed)?;
+        if !slot_actions.is_empty() {
+            let mut engine_guard = lock_engine_recover(&inner.engine);
+            let engine = ensure_engine(&mut engine_guard, &inner)?;
+            apply_synced_slots(&inner, engine, slot_actions)?;
+        }
+        let slot_meshes_guard = inner
+            .slot_meshes
+            .lock()
+            .map_err(|_| "slot meshes lock poisoned".to_string())?;
+        let slot_rigs_guard = inner
+            .slot_hand_rigs
+            .lock()
+            .map_err(|_| "slot hand rigs lock poisoned".to_string())?;
+        let mesh_refs: [Option<&FormMesh>; MAX_SCENE_SLOTS] =
+            std::array::from_fn(|i| slot_meshes_guard[i].as_deref());
+        let slot_worlds =
+            FormCoreEngine::resolve_slot_world_matrices_from_rigs(&parsed, &slot_rigs_guard);
+        let picked = pick_scene_slot_core(
+            x_logical,
+            y_logical,
+            view_w,
+            view_h,
+            &parsed,
+            &mesh_refs,
+            &slot_worlds,
+        );
+        Ok(picked.map(|s| s as i32).unwrap_or(-1))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn transform_drag_begin(
+    state: tauri::State<'_, AppState>,
+    state_json: String,
+    x_logical: f32,
+    y_logical: f32,
+    view_w: f32,
+    view_h: f32,
+) -> Result<TransformDragDto, String> {
+    if !x_logical.is_finite() || !y_logical.is_finite() || !view_w.is_finite() || !view_h.is_finite() {
+        return Err("non-finite coordinates in transform_drag_begin".to_string());
+    }
+    let inner = Arc::clone(&state.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        let parsed = parse_state_cached(&inner, &state_json)?;
+        let mut ctrl = StateController::new((*parsed).clone());
+        let slot_rigs_guard = inner
+            .slot_hand_rigs
+            .lock()
+            .map_err(|_| "slot hand rigs lock poisoned".to_string())?;
+        let slot_worlds =
+            FormCoreEngine::resolve_slot_world_matrices_from_rigs(ctrl.state(), &slot_rigs_guard);
+        let mut g = inner
+            .gizmo
+            .lock()
+            .map_err(|_| "gizmo lock poisoned".to_string())?;
+        let axis = g.begin_transform_drag_in_slots(
+            &mut ctrl,
+            x_logical,
+            y_logical,
+            view_w,
+            view_h,
+            &slot_worlds,
+        );
+        let axis_u8 = axis.map(|a| a as u8);
+        if let Ok(mut guard) = inner.active_transform_axis.lock() {
+            *guard = axis_u8;
+        }
+        Ok(TransformDragDto {
+            axis: axis.map(|a| a as i32).unwrap_or(-1),
+            changed: axis.is_some(),
+            state_json: None,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn transform_drag_move(
+    state: tauri::State<'_, AppState>,
+    state_json: String,
+    x_logical: f32,
+    y_logical: f32,
+    view_w: f32,
+    view_h: f32,
+    shift_held: bool,
+) -> Result<TransformDragDto, String> {
+    if !x_logical.is_finite() || !y_logical.is_finite() || !view_w.is_finite() || !view_h.is_finite() {
+        return Err("non-finite coordinates in transform_drag_move".to_string());
+    }
+    let inner = Arc::clone(&state.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        let parsed = parse_state_cached(&inner, &state_json)?;
+        let mut ctrl = StateController::new((*parsed).clone());
+        let slot_rigs_guard = inner
+            .slot_hand_rigs
+            .lock()
+            .map_err(|_| "slot hand rigs lock poisoned".to_string())?;
+        let slot_worlds =
+            FormCoreEngine::resolve_slot_world_matrices_from_rigs(ctrl.state(), &slot_rigs_guard);
+        let mut g = inner
+            .gizmo
+            .lock()
+            .map_err(|_| "gizmo lock poisoned".to_string())?;
+        let changed = g.update_transform_drag_in_slots(
+            &mut ctrl,
+            x_logical,
+            y_logical,
+            view_w,
+            view_h,
+            &slot_worlds,
+            shift_held,
+        );
+        let axis = g.active_transform_axis().map(|a| a as i32).unwrap_or(-1);
+        let next_json = if changed {
+            Some(ctrl.export_json().map_err(|e| e.to_string())?)
+        } else {
+            None
+        };
+        Ok(TransformDragDto {
+            axis,
+            changed,
+            state_json: next_json,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn transform_drag_end(
+    state: tauri::State<'_, AppState>,
+    state_json: String,
+) -> Result<TransformDragDto, String> {
+    let inner = Arc::clone(&state.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        let parsed = parse_state_cached(&inner, &state_json)?;
+        let mut ctrl = StateController::new((*parsed).clone());
+        let mut g = inner
+            .gizmo
+            .lock()
+            .map_err(|_| "gizmo lock poisoned".to_string())?;
+        let committed = g.end_transform_drag(&mut ctrl);
+        if let Ok(mut guard) = inner.active_transform_axis.lock() {
+            *guard = None;
+        }
+        Ok(TransformDragDto {
+            axis: -1,
+            changed: committed,
+            state_json: None,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn save_custom_hand_pose(
+    state: tauri::State<'_, AppState>,
+    name: String,
+    hand_pose_json: String,
+) -> Result<CustomHandPoseFile, String> {
+    let inner = Arc::clone(&state.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        let pose: HandPoseState =
+            serde_json::from_str(&hand_pose_json).map_err(|e| e.to_string())?;
+        inner
+            .hand_pose_store
+            .save_atomic(&name, &pose)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn list_custom_hand_poses(
+    state: tauri::State<'_, AppState>,
+) -> Result<Vec<CustomHandPoseFile>, String> {
+    let inner = Arc::clone(&state.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        inner.hand_pose_store.list().map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn delete_custom_hand_pose(
+    state: tauri::State<'_, AppState>,
+    pose_id: String,
+) -> Result<(), String> {
+    let inner = Arc::clone(&state.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        inner
+            .hand_pose_store
+            .delete(&pose_id)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn set_atelier_bridge_enabled(
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+    enabled: bool,
+) -> Result<(), String> {
+    let inner = Arc::clone(&state.0);
+    inner.bridge_enabled.store(enabled, Ordering::SeqCst);
+    if enabled && !inner.bridge_watcher_started.swap(true, Ordering::SeqCst) {
+        let app_handle = app.clone();
+        let watcher_inner = Arc::clone(&inner);
+        std::thread::Builder::new()
+            .name("atelier-bridge-watcher".into())
+            .spawn(move || {
+                #[cfg(target_os = "windows")]
+                let dir_watch = win32::DirectoryChangeWatcher::new(&watcher_inner.data_dir);
+                let mut last_meta: Option<(Option<std::time::SystemTime>, u64)> = None;
+                loop {
+                    if !watcher_inner.bridge_enabled.load(Ordering::Relaxed) {
+                        std::thread::sleep(std::time::Duration::from_millis(250));
+                        continue;
+                    }
+                    #[cfg(target_os = "windows")]
+                    let signaled = if let Some(ref w) = dir_watch {
+                        w.wait_changed(250)
+                    } else {
+                        std::thread::sleep(std::time::Duration::from_millis(250));
+                        true
+                    };
+                    #[cfg(not(target_os = "windows"))]
+                    let signaled = {
+                        std::thread::sleep(std::time::Duration::from_millis(250));
+                        true
+                    };
+                    let session_path = watcher_inner.data_dir.join("session.json");
+                    let cur_meta = std::fs::metadata(&session_path)
+                        .ok()
+                        .map(|m| (m.modified().ok(), m.len()));
+                    if !signaled && cur_meta == last_meta {
+                        continue;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(120));
+                    if !watcher_inner.bridge_enabled.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    last_meta = std::fs::metadata(&session_path)
+                        .ok()
+                        .map(|m| (m.modified().ok(), m.len()));
+                    let maybe_remote = watcher_inner
+                        .session_sync
+                        .lock()
+                        .ok()
+                        .and_then(|mut g| g.poll_if_newer().ok().flatten());
+                    if let Some(remote) = maybe_remote {
+                        if let Ok(json) = remote.to_json_string() {
+                            let _ = app_handle.emit(
+                                "atelier-bridge-sync",
+                                AtelierBridgeEventDto {
+                                    state_json: json,
+                                    source_app: remote.sync_meta.source_app,
+                                    revision: remote.sync_meta.revision,
+                                },
+                            );
+                        }
+                    }
+                }
+            })
+            .map_err(|e| format!("failed to spawn atelier bridge watcher: {e}"))?;
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -2345,6 +3065,17 @@ pub fn run() {
             reset_hand_pose,
             native_hand_projected_bones,
             solve_thumb_ik_drag,
+            load_slot_builtin_asset,
+            load_slot_custom_model_path,
+            clear_slot,
+            pick_scene_slot,
+            transform_drag_begin,
+            transform_drag_move,
+            transform_drag_end,
+            save_custom_hand_pose,
+            list_custom_hand_poses,
+            delete_custom_hand_pose,
+            set_atelier_bridge_enabled,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Heliodon Studio");
@@ -2480,5 +3211,67 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_wave2_multi_slot_cache_survives_engine_reinit_and_hand_pose_store() {
+        let app_state = AppState::new();
+        let inner = Arc::clone(&app_state.0);
+
+        let (head_mesh, _, _) = load_asset_fast(&inner, "model1").unwrap();
+        let (hand_mesh, _, hand_rig) = load_asset_fast(&inner, "hand_right").unwrap();
+        let (cup_mesh, _, _) = load_asset_fast(&inner, "prop_cup").unwrap();
+        assert!(hand_rig.is_some());
+
+        store_slot_loaded_rigs(&inner, 0, &head_mesh, None, None, "model1", None);
+        store_slot_loaded_rigs(&inner, 1, &hand_mesh, None, hand_rig, "hand_right", None);
+        store_slot_loaded_rigs(&inner, 2, &cup_mesh, None, None, "prop_cup", None);
+
+        {
+            let mut eng_guard = lock_engine_recover(&inner.engine);
+            let eng = ensure_engine(&mut eng_guard, &inner).expect("engine init");
+            assert_eq!(eng.slot_cpu_mesh(0).unwrap().asset_id, "model1");
+            assert_eq!(eng.slot_cpu_mesh(1).unwrap().asset_id, "hand_right");
+            assert_eq!(eng.slot_cpu_mesh(2).unwrap().asset_id, "prop_cup");
+            *eng_guard = None;
+        }
+        {
+            let mut eng_guard = lock_engine_recover(&inner.engine);
+            let eng = ensure_engine(&mut eng_guard, &inner).expect("engine re-init");
+            assert_eq!(eng.slot_cpu_mesh(1).unwrap().asset_id, "hand_right");
+            assert_eq!(eng.slot_cpu_mesh(2).unwrap().asset_id, "prop_cup");
+        }
+
+        // Custom hand pose store roundtrip in isolated temp dir
+        let tmp = std::env::temp_dir().join(format!("heliodon_tauri_pose_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let store = HandPoseStore::new(&tmp);
+        let mut pose = HandPoseState::default();
+        pose.apply_preset("pinch").unwrap();
+        let saved = store.save_atomic("Grip Study", &pose).unwrap();
+        let listed = store.list().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, saved.id);
+        store.delete(&saved.id).unwrap();
+        assert!(store.list().unwrap().is_empty());
+
+        // Atelier Bridge loop-free desktop_pc <-> krita_docker sync with atomic rename
+        let mut pc_sync = SessionSync::new(&tmp, SourceApp::DesktopPc);
+        let mut krita_sync = SessionSync::new(&tmp, SourceApp::KritaDocker);
+        let mut st = HeliodonState::default();
+        st.lighting.exposure_ev = 0.9;
+        pc_sync.write_state(&mut st).unwrap();
+        assert!(pc_sync.poll_if_newer().unwrap().is_none());
+        let remote_for_krita = krita_sync.poll_if_newer().unwrap().unwrap();
+        assert_eq!(remote_for_krita.sync_meta.source_app, SourceApp::DesktopPc);
+
+        let mut krita_out = remote_for_krita;
+        krita_out.lighting.exposure_ev = -0.4;
+        krita_sync.write_state(&mut krita_out).unwrap();
+        let remote_for_pc = pc_sync.poll_if_newer().unwrap().unwrap();
+        assert_eq!(remote_for_pc.sync_meta.source_app, SourceApp::KritaDocker);
+        assert!((remote_for_pc.lighting.exposure_ev + 0.4).abs() < 1e-5);
+        assert!(pc_sync.poll_if_newer().unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

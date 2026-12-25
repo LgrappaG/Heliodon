@@ -15,6 +15,8 @@ from typing import Any, Callable
 
 from .ffi_bridge import FormCoreBridge, FormCoreError
 
+SOURCE_APP = "krita_docker"
+
 BUILTIN_HEAD_MODELS: tuple[tuple[str, str], ...] = (
     ("model1", "Model 01 · Sculpted Head"),
     ("model2", "Model 02 · Planar Bust Detail"),
@@ -22,6 +24,44 @@ BUILTIN_HEAD_MODELS: tuple[tuple[str, str], ...] = (
     ("model4", "Model 04 · Portrait Bust"),
     ("model5", "Model 05 · Sculpted Head B"),
 )
+
+BUILTIN_HAND_MODELS: tuple[tuple[str, str], ...] = (
+    ("hand_right", "Articulated Hand"),
+)
+
+PROP_MODELS: tuple[dict[str, str], ...] = (
+    {
+        "id": "prop_pen",
+        "label": "Pen",
+        "default_socket": "pinch",
+        "recommended_preset": "pinch",
+    },
+    {
+        "id": "prop_sphere",
+        "label": "Sphere",
+        "default_socket": "palm",
+        "recommended_preset": "grasp",
+    },
+    {
+        "id": "prop_cup",
+        "label": "Cup",
+        "default_socket": "palm",
+        "recommended_preset": "cup",
+    },
+)
+
+HAND_PRESETS: tuple[tuple[str, str], ...] = (
+    ("open", "Open"),
+    ("relaxed", "Relaxed"),
+    ("fist", "Fist"),
+    ("pinch", "Pinch"),
+    ("point", "Point"),
+    ("peace", "Peace"),
+    ("grasp", "Grasp"),
+    ("cup", "Cup"),
+)
+
+HAND_FINGER_NAMES: tuple[str, ...] = ("Thumb", "Index", "Middle", "Ring", "Pinky")
 
 PRIMITIVE_MODELS: tuple[tuple[str, str], ...] = (
     ("proc_sphere", "Sphere"),
@@ -240,15 +280,35 @@ PERSPECTIVE_GRID_MODES: tuple[tuple[str, str], ...] = (
     ("grid_2p", "2P"),
 )
 NON_HEAD_LOOMIS_IDS = frozenset(
-    {"hand_right", "proc_box", "proc_cylinder", "proc_cone", "proc_torus", "proc_cluster"}
+    {
+        "hand_right",
+        "proc_box",
+        "proc_cylinder",
+        "proc_cone",
+        "proc_torus",
+        "proc_cluster",
+        "prop_pen",
+        "prop_sphere",
+        "prop_cup",
+    }
 )
 MESH_EXTS = {".glb", ".gltf", ".obj", ".fbx"}
 HDRI_EXTS = {".hdr"}
 PNG_EXTS = {".png"}
 
 
+def is_hand_asset(asset_id: str) -> bool:
+    return asset_id == "hand_right" or asset_id.startswith("hand_")
+
+
+def is_prop_asset(asset_id: str) -> bool:
+    return asset_id in ("prop_pen", "prop_sphere", "prop_cup") or asset_id.startswith("prop_")
+
+
 def supports_loomis_guides(asset_id: str) -> bool:
-    return not (asset_id in NON_HEAD_LOOMIS_IDS or asset_id.startswith("hand_"))
+    return not (
+        asset_id in NON_HEAD_LOOMIS_IDS or is_hand_asset(asset_id) or is_prop_asset(asset_id)
+    )
 
 
 def middle_truncate(text: str, max_chars: int = 24) -> str:
@@ -359,9 +419,13 @@ def short_asset_label(asset_id: str) -> str:
         "model3": "Model 03",
         "model4": "Model 04",
         "model5": "Model 05",
+        "hand_right": "Hand",
     }
     if asset_id in short_heads:
         return short_heads[asset_id]
+    for prop in PROP_MODELS:
+        if prop["id"] == asset_id:
+            return prop["label"]
     for pid, label in PRIMITIVE_MODELS:
         if pid == asset_id:
             return label
@@ -397,6 +461,10 @@ class UserModelInfo:
 
 def user_models_dir(data_dir: Path) -> Path:
     return data_dir / "assets" / "user"
+
+
+def hand_poses_dir(data_dir: Path) -> Path:
+    return data_dir / "hand_poses"
 
 
 def list_user_models(data_dir: Path) -> list[UserModelInfo]:
@@ -592,11 +660,86 @@ def import_presets_bundle_json(src_path: Path, presets_dir: Path) -> int:
     return imported
 
 
+class KritaSessionBridge:
+    """Loop-free, atomic-rename-safe session.json watcher consumer for Krita Docker."""
+
+    def __init__(self, bridge: Any, data_dir: Path) -> None:
+        self._bridge = bridge
+        self._data_dir = Path(data_dir)
+        self.session_id = str(uuid.uuid4())
+        self._last_mtime_ns = -1
+        self._last_size = -1
+        self._last_seen_revision = 0
+
+    @property
+    def session_path(self) -> Path:
+        return self._data_dir / "session.json"
+
+    @property
+    def last_seen_revision(self) -> int:
+        return self._last_seen_revision
+
+    def record_local_write(self, revision: int | None = None) -> None:
+        if revision is not None:
+            self._last_seen_revision = max(self._last_seen_revision, int(revision))
+        try:
+            st = self.session_path.stat()
+            self._last_mtime_ns = int(st.st_mtime_ns)
+            self._last_size = int(st.st_size)
+        except OSError:
+            pass
+
+    def check_and_apply_remote(self) -> str | None:
+        """Reads session.json on parent-dir change; applies only newer non-Krita revisions."""
+        p = self.session_path
+        try:
+            st = p.stat()
+        except OSError:
+            return None
+        mtime_ns = int(st.st_mtime_ns)
+        size = int(st.st_size)
+        if mtime_ns == self._last_mtime_ns and size == self._last_size:
+            return None
+        try:
+            raw = p.read_text(encoding="utf-8")
+            doc = json.loads(raw)
+        except (OSError, ValueError):
+            return None
+        self._last_mtime_ns = mtime_ns
+        self._last_size = size
+        if not isinstance(doc, dict):
+            return None
+        meta = doc.get("sync_meta") or {}
+        if not isinstance(meta, dict):
+            return None
+        source_app = str(meta.get("source_app", "")).strip()
+        try:
+            revision = int(meta.get("revision", 0))
+        except (TypeError, ValueError):
+            revision = 0
+        if source_app == SOURCE_APP:
+            self._last_seen_revision = max(self._last_seen_revision, revision)
+            return None
+        if revision <= self._last_seen_revision:
+            return None
+        try:
+            applied = bool(self._bridge.session_sync_read())
+        except FormCoreError:
+            return None
+        self._last_seen_revision = revision
+        return (source_app or "desktop_pc") if applied else None
+
+
 class StateMutator:
     """Applies atomic JSON patches on top of fresh `bridge.export_state()` with undo gestures."""
 
-    def __init__(self, bridge: FormCoreBridge) -> None:
+    def __init__(
+        self,
+        bridge: FormCoreBridge,
+        on_local_write: Callable[[int], None] | None = None,
+    ) -> None:
         self._bridge = bridge
+        self._on_local_write = on_local_write
 
     def mutate(
         self,
@@ -612,11 +755,13 @@ class StateMutator:
             meta = nxt.setdefault("sync_meta", {})
             meta["revision"] = int(meta.get("revision", 0)) + 1
             meta["updated_at_ms"] = int(time.time() * 1000)
-            meta["source_app"] = "krita_docker"
+            meta["source_app"] = SOURCE_APP
             self._bridge.apply_state(nxt)
             if meta.get("live_sync_enabled"):
                 try:
                     self._bridge.session_sync_write()
+                    if self._on_local_write is not None:
+                        self._on_local_write(int(meta["revision"]))
                 except FormCoreError:
                     pass
             return nxt

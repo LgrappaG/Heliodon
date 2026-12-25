@@ -293,6 +293,24 @@ ALL_CONTRACT_SYMBOLS = (
     "fc_clear_ref_photo",
     "fc_analyze_ref_photo",
     "fc_estimate_key_from_pins",
+    "fc_load_slot_mesh_bytes",
+    "fc_load_slot_builtin_asset",
+    "fc_clear_slot",
+    "fc_set_slot_transform",
+    "fc_set_slot_socket",
+    "fc_set_active_slot",
+    "fc_set_transform_mode",
+    "fc_pick_scene_slot",
+    "fc_transform_drag_begin",
+    "fc_transform_drag_move",
+    "fc_transform_drag_end",
+    "fc_set_hand_pose_json",
+    "fc_get_hand_pose_json",
+    "fc_apply_hand_preset",
+    "fc_hand_finger_drag",
+    "fc_save_custom_hand_pose",
+    "fc_list_custom_hand_poses_json",
+    "fc_delete_custom_hand_pose",
 )
 
 
@@ -646,6 +664,114 @@ def _bind_library(lib: ctypes.CDLL) -> None:
         POINTER(c_float),
     ]
     lib.fc_estimate_key_from_pins.restype = c_int
+
+    lib.fc_load_slot_mesh_bytes.argtypes = [
+        c_void_p,
+        c_uint32,
+        c_char_p,
+        POINTER(c_uint8),
+        c_size_t,
+        c_char_p,
+    ]
+    lib.fc_load_slot_mesh_bytes.restype = c_int
+
+    lib.fc_load_slot_builtin_asset.argtypes = [c_void_p, c_uint32, c_char_p]
+    lib.fc_load_slot_builtin_asset.restype = c_int
+
+    lib.fc_clear_slot.argtypes = [c_void_p, c_uint32]
+    lib.fc_clear_slot.restype = c_int
+
+    lib.fc_set_slot_transform.argtypes = [
+        c_void_p,
+        c_uint32,
+        c_float,
+        c_float,
+        c_float,
+        c_float,
+        c_float,
+        c_float,
+        c_float,
+    ]
+    lib.fc_set_slot_transform.restype = c_int
+
+    lib.fc_set_slot_socket.argtypes = [c_void_p, c_uint32, c_uint32, c_int32]
+    lib.fc_set_slot_socket.restype = c_int
+
+    lib.fc_set_active_slot.argtypes = [c_void_p, c_uint32]
+    lib.fc_set_active_slot.restype = c_int
+
+    lib.fc_set_transform_mode.argtypes = [c_void_p, c_uint32]
+    lib.fc_set_transform_mode.restype = c_int
+
+    lib.fc_pick_scene_slot.argtypes = [
+        c_void_p,
+        c_float,
+        c_float,
+        c_float,
+        c_float,
+        POINTER(c_int32),
+    ]
+    lib.fc_pick_scene_slot.restype = c_int
+
+    lib.fc_transform_drag_begin.argtypes = [
+        c_void_p,
+        c_float,
+        c_float,
+        c_float,
+        c_float,
+        POINTER(c_int32),
+    ]
+    lib.fc_transform_drag_begin.restype = c_int
+
+    lib.fc_transform_drag_move.argtypes = [
+        c_void_p,
+        c_float,
+        c_float,
+        c_float,
+        c_float,
+        c_bool,
+        POINTER(c_bool),
+    ]
+    lib.fc_transform_drag_move.restype = c_int
+
+    lib.fc_transform_drag_end.argtypes = [c_void_p, POINTER(c_bool)]
+    lib.fc_transform_drag_end.restype = c_int
+
+    lib.fc_set_hand_pose_json.argtypes = [c_void_p, c_char_p, c_size_t]
+    lib.fc_set_hand_pose_json.restype = c_int
+
+    lib.fc_get_hand_pose_json.argtypes = [
+        c_void_p,
+        POINTER(c_char),
+        c_size_t,
+        POINTER(c_size_t),
+    ]
+    lib.fc_get_hand_pose_json.restype = c_int
+
+    lib.fc_apply_hand_preset.argtypes = [c_void_p, c_char_p]
+    lib.fc_apply_hand_preset.restype = c_int
+
+    lib.fc_hand_finger_drag.argtypes = [c_void_p, c_uint32, c_float, c_bool]
+    lib.fc_hand_finger_drag.restype = c_int
+
+    lib.fc_save_custom_hand_pose.argtypes = [
+        c_void_p,
+        c_char_p,
+        POINTER(c_char),
+        c_size_t,
+    ]
+    lib.fc_save_custom_hand_pose.restype = c_int
+
+    lib.fc_list_custom_hand_poses_json.argtypes = [
+        c_void_p,
+        POINTER(c_char),
+        c_size_t,
+        POINTER(c_size_t),
+    ]
+    lib.fc_list_custom_hand_poses_json.restype = c_int
+
+    lib.fc_delete_custom_hand_pose.argtypes = [c_void_p, c_char_p]
+    lib.fc_delete_custom_hand_pose.restype = c_int
 
 
 _DLL_DIR_HANDLES: list[object] = []
@@ -1375,3 +1501,190 @@ class FormCoreBridge:
             )
         )
         return (float(out_az.value), float(out_el.value))
+
+    def load_slot_mesh_bytes(
+        self, slot_idx: int, ext: str, raw_bytes: bytes, asset_id: str | None = None
+    ) -> None:
+        if not raw_bytes:
+            raise ValueError("raw_bytes cannot be empty")
+        arr = (c_uint8 * len(raw_bytes)).from_buffer_copy(raw_bytes)
+        aid = asset_id.encode("utf-8") if asset_id else None
+        self._check(
+            self._lib.fc_load_slot_mesh_bytes(
+                self._ctx,
+                int(slot_idx),
+                ext.encode("utf-8"),
+                arr,
+                len(raw_bytes),
+                aid,
+            )
+        )
+
+    def load_slot_builtin_asset(self, slot_idx: int, asset_id: str) -> None:
+        self._check(
+            self._lib.fc_load_slot_builtin_asset(
+                self._ctx, int(slot_idx), asset_id.encode("utf-8")
+            )
+        )
+
+    def clear_slot(self, slot_idx: int) -> None:
+        self._check(self._lib.fc_clear_slot(self._ctx, int(slot_idx)))
+
+    def set_slot_transform(
+        self,
+        slot_idx: int,
+        position: tuple[float, float, float] = (0.0, 0.0, 0.0),
+        rotation_deg: tuple[float, float, float] = (0.0, 0.0, 0.0),
+        scale: float = 1.0,
+    ) -> None:
+        self._check(
+            self._lib.fc_set_slot_transform(
+                self._ctx,
+                int(slot_idx),
+                float(position[0]),
+                float(position[1]),
+                float(position[2]),
+                float(rotation_deg[0]),
+                float(rotation_deg[1]),
+                float(rotation_deg[2]),
+                float(scale),
+            )
+        )
+
+    def set_slot_socket(
+        self, slot_idx: int, socket_kind: int, host_slot_idx: int = -1
+    ) -> None:
+        self._check(
+            self._lib.fc_set_slot_socket(
+                self._ctx, int(slot_idx), int(socket_kind), int(host_slot_idx)
+            )
+        )
+
+    def set_active_slot(self, slot_idx: int) -> None:
+        self._check(self._lib.fc_set_active_slot(self._ctx, int(slot_idx)))
+
+    def set_transform_mode(self, mode: int) -> None:
+        self._check(self._lib.fc_set_transform_mode(self._ctx, int(mode)))
+
+    def pick_scene_slot(
+        self, x_logical: float, y_logical: float, view_w: float, view_h: float
+    ) -> int:
+        out_slot = c_int32(-1)
+        self._check(
+            self._lib.fc_pick_scene_slot(
+                self._ctx,
+                float(x_logical),
+                float(y_logical),
+                float(view_w),
+                float(view_h),
+                ctypes.byref(out_slot),
+            )
+        )
+        return int(out_slot.value)
+
+    def transform_drag_begin(
+        self, x_logical: float, y_logical: float, view_w: float, view_h: float
+    ) -> int:
+        out_axis = c_int32(-1)
+        self._check(
+            self._lib.fc_transform_drag_begin(
+                self._ctx,
+                float(x_logical),
+                float(y_logical),
+                float(view_w),
+                float(view_h),
+                ctypes.byref(out_axis),
+            )
+        )
+        return int(out_axis.value)
+
+    def transform_drag_move(
+        self,
+        x_logical: float,
+        y_logical: float,
+        view_w: float,
+        view_h: float,
+        shift_held: bool = False,
+    ) -> bool:
+        out_changed = c_bool(False)
+        self._check(
+            self._lib.fc_transform_drag_move(
+                self._ctx,
+                float(x_logical),
+                float(y_logical),
+                float(view_w),
+                float(view_h),
+                bool(shift_held),
+                ctypes.byref(out_changed),
+            )
+        )
+        return bool(out_changed.value)
+
+    def transform_drag_end(self) -> bool:
+        out_committed = c_bool(False)
+        self._check(
+            self._lib.fc_transform_drag_end(self._ctx, ctypes.byref(out_committed))
+        )
+        return bool(out_committed.value)
+
+    def set_hand_pose(self, pose: dict[str, Any]) -> None:
+        raw = json.dumps(pose).encode("utf-8")
+        self._check(self._lib.fc_set_hand_pose_json(self._ctx, raw, len(raw)))
+
+    def get_hand_pose(self) -> dict[str, Any]:
+        cap = 8192
+        for _ in range(3):
+            buf = create_string_buffer(cap)
+            written = c_size_t(0)
+            status = self._lib.fc_get_hand_pose_json(
+                self._ctx, buf, cap, ctypes.byref(written)
+            )
+            if status == FcStatus.ERR_BUFFER_TOO_SMALL:
+                cap = max(cap * 2, int(written.value) + 16)
+                continue
+            self._check(status)
+            return json.loads(buf.value.decode("utf-8"))
+        raise FormCoreError(FcStatus.ERR_BUFFER_TOO_SMALL, "hand pose JSON exceeded buffer")
+
+    def apply_hand_preset(self, preset_id: str) -> None:
+        self._check(
+            self._lib.fc_apply_hand_preset(self._ctx, preset_id.encode("utf-8"))
+        )
+
+    def hand_finger_drag(
+        self, finger_idx: int, delta_y: float, shift_held: bool = False
+    ) -> None:
+        self._check(
+            self._lib.fc_hand_finger_drag(
+                self._ctx, int(finger_idx), float(delta_y), bool(shift_held)
+            )
+        )
+
+    def save_custom_hand_pose(self, name: str) -> str:
+        out_id = create_string_buffer(64)
+        self._check(
+            self._lib.fc_save_custom_hand_pose(
+                self._ctx, name.encode("utf-8"), out_id, len(out_id)
+            )
+        )
+        return out_id.value.decode("utf-8")
+
+    def list_custom_hand_poses(self) -> list[dict[str, Any]]:
+        cap = 32_768
+        for _ in range(3):
+            buf = create_string_buffer(cap)
+            written = c_size_t(0)
+            status = self._lib.fc_list_custom_hand_poses_json(
+                self._ctx, buf, cap, ctypes.byref(written)
+            )
+            if status == FcStatus.ERR_BUFFER_TOO_SMALL:
+                cap = max(cap * 2, int(written.value) + 16)
+                continue
+            self._check(status)
+            return json.loads(buf.value.decode("utf-8"))
+        raise FormCoreError(FcStatus.ERR_BUFFER_TOO_SMALL, "custom hand poses JSON exceeded buffer")
+
+    def delete_custom_hand_pose(self, pose_id: str) -> None:
+        self._check(
+            self._lib.fc_delete_custom_hand_pose(self._ctx, pose_id.encode("utf-8"))
+        )

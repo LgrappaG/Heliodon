@@ -3,10 +3,13 @@
 use std::f32::consts::{FRAC_PI_4, TAU};
 
 use bytemuck::{Pod, Zeroable};
-use glam::{EulerRot, Quat, Vec3};
+use glam::{Mat4, Quat, Vec3};
 
 use crate::landmarks::landmarks_for_asset;
-use crate::state::{spherical_to_dir, CameraState, HeliodonState, PerspectiveGridMode, ProjectionMode};
+use crate::state::{
+    spherical_to_dir, CameraState, HeliodonState, PerspectiveGridMode, ProjectionMode,
+    TransformToolMode, MAX_SCENE_SLOTS,
+};
 
 const LOOMIS_COLOR_LINEAR: [f32; 3] = [0.76, 0.78, 0.82];
 const GRID_COLOR_LINEAR: [f32; 3] = [0.68, 0.71, 0.76];
@@ -130,19 +133,36 @@ fn push_polyline(
     }
 }
 
-fn append_loomis_guides(out: &mut Vec<GuideVertex>, state: &HeliodonState) {
-    let Some(lm) = landmarks_for_asset(&state.asset.asset_id) else {
+fn append_loomis_guides(
+    out: &mut Vec<GuideVertex>,
+    state: &HeliodonState,
+    slot_worlds: &[Option<Mat4>; MAX_SCENE_SLOTS],
+) {
+    let slots = state.resolved_scene_slots();
+    let active_idx = (state.active_slot as usize).min(MAX_SCENE_SLOTS - 1);
+    let chosen_slot = if slots[active_idx].enabled
+        && landmarks_for_asset(&slots[active_idx].asset_id).is_some()
+    {
+        Some(active_idx)
+    } else {
+        slots
+            .iter()
+            .position(|s| s.enabled && !s.asset_id.is_empty() && landmarks_for_asset(&s.asset_id).is_some())
+    };
+    let Some(slot_idx) = chosen_slot else {
+        return;
+    };
+    let Some(lm) = landmarks_for_asset(&slots[slot_idx].asset_id) else {
         return;
     };
 
-    let tt = &state.asset.turntable_deg;
-    let rot = Quat::from_euler(
-        EulerRot::YXZ,
-        tt.yaw.to_radians(),
-        tt.pitch.to_radians(),
-        tt.roll.to_radians(),
-    )
-    .normalize();
+    let slot_world = slot_worlds[slot_idx].unwrap_or_else(|| {
+        if state.scene_slots.is_empty() {
+            state.turntable_matrix()
+        } else {
+            state.turntable_matrix() * slots[slot_idx].local_trs_matrix()
+        }
+    });
 
     let offset_y = state.guides.loomis_offset_y.clamp(-0.5, 0.5);
     let scale = state.guides.loomis_scale.clamp(0.5, 1.6);
@@ -152,7 +172,9 @@ fn append_loomis_guides(out: &mut Vec<GuideVertex>, state: &HeliodonState) {
         lm.cranium_center_xyz[2],
     );
     let facing_rot = Quat::from_rotation_y(lm.facing_yaw_deg.to_radians());
-    let to_world = |local_offset: Vec3| -> Vec3 { rot * (center + facing_rot * local_offset) };
+    let to_world = |local_offset: Vec3| -> Vec3 {
+        slot_world.transform_point3(center + facing_rot * local_offset)
+    };
     let r = (lm.sphere_radius_ratio * scale).max(0.05);
     let r_ring = r * 1.03;
     let ax_x = lm.center_axis_offset[0];
@@ -380,16 +402,107 @@ fn append_perspective_grid(out: &mut Vec<GuideVertex>, state: &HeliodonState) {
     }
 }
 
-/// Builds all active 3D Loomis cranial ribbons and perspective/horizon grid segments.
-pub fn build_guide_vertices(state: &HeliodonState) -> Vec<GuideVertex> {
+fn append_diegetic_transform_gizmo(
+    out: &mut Vec<GuideVertex>,
+    state: &HeliodonState,
+    slot_worlds: &[Option<Mat4>; MAX_SCENE_SLOTS],
+    active_axis: Option<u8>,
+) {
+    if state.transform_mode == TransformToolMode::None {
+        return;
+    }
+    let slots = state.resolved_scene_slots();
+    let idx = (state.active_slot as usize).min(MAX_SCENE_SLOTS - 1);
+    if !slots[idx].enabled {
+        return;
+    }
+    let world = slot_worlds[idx]
+        .unwrap_or_else(|| state.turntable_matrix() * slots[idx].local_trs_matrix());
+    let center = world.w_axis.truncate();
+    if !center.is_finite() {
+        return;
+    }
+    let axis_len = 0.62_f32;
+    let ring_r = 0.56_f32;
+    let axis_colors: [[f32; 3]; 3] = [
+        [0.82, 0.24, 0.24],
+        [0.24, 0.76, 0.36],
+        [0.23, 0.56, 0.78],
+    ];
+    let axes = [Vec3::X, Vec3::Y, Vec3::Z];
+
+    for (ax_i, (&ax, &col)) in axes.iter().zip(axis_colors.iter()).enumerate() {
+        let is_hot = active_axis == Some(ax_i as u8);
+        let hw = if is_hot { 1.35 } else { 0.85 };
+        let alpha = if is_hot { 0.96 } else { 0.78 };
+        let back_r = 0.28;
+
+        match state.transform_mode {
+            TransformToolMode::None => {}
+            TransformToolMode::Move => {
+                let tip = center + ax * axis_len;
+                push_segment(out, center, tip, hw, alpha, col, back_r);
+                let perp1 = if ax.x.abs() > 0.8 { Vec3::Y } else { Vec3::X };
+                let perp2 = ax.cross(perp1).normalize_or_zero();
+                let p1 = ax.cross(perp2).normalize_or_zero();
+                let base_pt = tip - ax * 0.085;
+                for dir in [p1, -p1, perp2, -perp2] {
+                    push_segment(out, tip, base_pt + dir * 0.036, hw * 0.95, alpha, col, back_r);
+                }
+            }
+            TransformToolMode::Rotate => {
+                let u = if ax.x.abs() > 0.8 { Vec3::Y } else { Vec3::X };
+                let v = ax.cross(u).normalize_or_zero();
+                let u = v.cross(ax).normalize_or_zero();
+                let mut ring = Vec::with_capacity(48);
+                for s in 0..48 {
+                    let th = (s as f32 / 48.0) * TAU;
+                    ring.push(center + (u * th.cos() + v * th.sin()) * ring_r);
+                }
+                push_polyline(out, &ring, true, hw, alpha, col, back_r);
+            }
+            TransformToolMode::Scale => {
+                let tip = center + ax * axis_len;
+                push_segment(out, center, tip, hw, alpha, col, back_r);
+                let u = if ax.x.abs() > 0.8 { Vec3::Y } else { Vec3::X };
+                let v = ax.cross(u).normalize_or_zero();
+                let u = v.cross(ax).normalize_or_zero();
+                let d = 0.034_f32;
+                let sq = [
+                    tip + u * d + v * d,
+                    tip - u * d + v * d,
+                    tip - u * d - v * d,
+                    tip + u * d - v * d,
+                ];
+                push_polyline(out, &sq, true, hw, alpha, col, back_r);
+            }
+        }
+    }
+}
+
+/// Builds active 3D Loomis guides, perspective/horizon grids, and diegetic `T/R/S` transform handles.
+pub fn build_guide_vertices_with_slots(
+    state: &HeliodonState,
+    slot_worlds: &[Option<Mat4>; MAX_SCENE_SLOTS],
+    active_transform_axis: Option<u8>,
+) -> Vec<GuideVertex> {
     let mut out = Vec::new();
     if state.guides.loomis_guides_enabled {
-        append_loomis_guides(&mut out, state);
+        append_loomis_guides(&mut out, state, slot_worlds);
     }
     if state.guides.perspective_grid_mode != PerspectiveGridMode::Off {
         append_perspective_grid(&mut out, state);
     }
+    if state.transform_mode != TransformToolMode::None {
+        append_diegetic_transform_gizmo(&mut out, state, slot_worlds, active_transform_axis);
+    }
     out
+}
+
+/// Builds all active 3D Loomis cranial ribbons and perspective/horizon grid segments.
+pub fn build_guide_vertices(state: &HeliodonState) -> Vec<GuideVertex> {
+    let empty: [Option<Mat4>; MAX_SCENE_SLOTS] = [None; MAX_SCENE_SLOTS];
+    build_guide_vertices_with_slots(state, &empty, None)
 }
 
 #[cfg(test)]

@@ -68,6 +68,9 @@ pub fn landmarks_for_asset(asset_id: &str) -> Option<LoomisLandmarks> {
             | "proc_cone"
             | "proc_torus"
             | "proc_cluster"
+            | "prop_pen"
+            | "prop_sphere"
+            | "prop_cup"
     ) {
         return None;
     }
@@ -132,6 +135,9 @@ mod tests {
             "proc_cone",
             "proc_torus",
             "proc_cluster",
+            "prop_pen",
+            "prop_sphere",
+            "prop_cup",
         ] {
             assert!(landmarks_for_asset(non_head).is_none(), "{non_head} must return None");
         }

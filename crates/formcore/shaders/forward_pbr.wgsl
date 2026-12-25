@@ -4,6 +4,12 @@
 
 const MAX_LIGHTS: u32 = 4u;
 const MAX_JOINTS: u32 = 64u;
+const MAX_SCENE_SLOTS: u32 = 4u;
+
+const SLOT_FLAG_SKINNED: u32      = 1u;
+const SLOT_FLAG_MIRROR_X: u32     = 2u;
+const SLOT_FLAG_SELECTED: u32     = 4u;
+const SLOT_FLAG_MULTI_ACTIVE: u32 = 8u;
 
 // Light kind enums (LightGpu.flags_and_meta.x)
 const LIGHT_KIND_KEY: u32   = 0u;
@@ -182,6 +188,13 @@ struct GuideUniforms {
     guide_params: vec4<f32>, // offset 16 (16B): x=front_alpha_scale, y=back_alpha_scale, z=depth_bias, w=reserved
 };
 
+// Total size: 144 bytes (9 * 16)
+struct SlotTransformUniforms {
+    model_matrix: mat4x4<f32>,  // offset 0   (64B)
+    normal_matrix: mat4x4<f32>, // offset 64  (64B): upper 3x3 inverse-transpose padded to vec4 cols
+    slot_flags: vec4<u32>,      // offset 128 (16B): x=flags(SLOT_FLAG_*), y=slot_index(0..3), z=reserved0, w=reserved1
+};
+
 // --- Stage 2: Forward HDR + MRT Terminator Pass ---
 
 const PI: f32 = 3.14159265;
@@ -191,6 +204,7 @@ const TAU: f32 = 6.2831853;
 @group(0) @binding(1) var<uniform> light_rig: LightRigUniforms;
 @group(0) @binding(2) var<uniform> material: MaterialUniforms;
 @group(0) @binding(3) var<uniform> skinning: SkinningUniforms;
+@group(0) @binding(4) var<uniform> slot_xform: SlotTransformUniforms;
 
 @group(1) @binding(0) var shadow_map: texture_depth_2d;
 @group(1) @binding(1) var shadow_sampler: sampler_comparison;
@@ -310,12 +324,25 @@ fn skin_dual_quat(
 @vertex
 fn vs_main(in: VertexInput) -> VertexOutput {
     let skinned = skin_dual_quat(in.position, in.normal, in.tangent, in.joint_indices, in.joint_weights);
+    let world_pos4 = slot_xform.model_matrix * vec4<f32>(skinned.pos, 1.0);
+    let n_mat = mat3x3<f32>(
+        slot_xform.normal_matrix[0].xyz,
+        slot_xform.normal_matrix[1].xyz,
+        slot_xform.normal_matrix[2].xyz,
+    );
+    let m_mat = mat3x3<f32>(
+        slot_xform.model_matrix[0].xyz,
+        slot_xform.model_matrix[1].xyz,
+        slot_xform.model_matrix[2].xyz,
+    );
+    let world_n_raw = n_mat * skinned.normal;
+    let world_t_raw = m_mat * skinned.tangent.xyz;
 
     var out: VertexOutput;
-    out.clip_pos = camera.view_proj * vec4<f32>(skinned.pos, 1.0);
-    out.world_pos = skinned.pos;
-    out.world_normal = skinned.normal;
-    out.world_tangent = skinned.tangent.xyz;
+    out.clip_pos = camera.view_proj * world_pos4;
+    out.world_pos = world_pos4.xyz;
+    out.world_normal = select(vec3<f32>(0.0, 1.0, 0.0), normalize(world_n_raw), dot(world_n_raw, world_n_raw) > 1e-8);
+    out.world_tangent = select(vec3<f32>(1.0, 0.0, 0.0), normalize(world_t_raw), dot(world_t_raw, world_t_raw) > 1e-8);
     out.uv = in.uv;
     return out;
 }
@@ -812,7 +839,14 @@ fn fs_main(in: VertexOutput) -> FragmentOut {
         hemi_bounce = kd_env * albedo * hemi_col * light_rig.hemi_sky_intensity.w;
     }
 
-    let final_hdr = (lo + env_diffuse + env_spec + ambient_floor + fresnel_rim + hemi_bounce) * light_rig.hdri_params.w;
+    var final_hdr = (lo + env_diffuse + env_spec + ambient_floor + fresnel_rim + hemi_bounce) * light_rig.hdri_params.w;
+
+    if (!is_ground
+        && (slot_xform.slot_flags.x & SLOT_FLAG_SELECTED) != 0u
+        && (slot_xform.slot_flags.x & SLOT_FLAG_MULTI_ACTIVE) != 0u) {
+        let sel_rim = pow(max(1.0 - ndotv, 0.0), 4.0) * 0.16 * light_rig.hdri_params.w;
+        final_hdr = final_hdr + vec3<f32>(0.055, 0.185, 0.265) * sel_rim;
+    }
 
     // Split-normal-safe Terminator mask: clamped fwidth + strict narrow N·L window so lit faces never wireframe.
     let ndotl_fw_clamped = clamp(ndotl_fw, 0.004, 0.045);

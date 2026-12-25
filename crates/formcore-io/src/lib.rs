@@ -689,4 +689,83 @@ mod tests {
         render_sheet("sheet_a.png", &[None, Some("fist"), Some("point")]);
         render_sheet("sheet_b.png", &[Some("peace"), Some("pinch"), Some("grasp")]);
     }
+
+    #[test]
+    fn wave2_real_4slot_left_hand_pinch_pen_and_cup_render() {
+        use formcore::hand_rig::{compute_hand_socket_transform, HandPoseState};
+        use formcore::pipeline::{encode_rgba8_png, FormCoreEngine, HeadlessConfig};
+        use formcore::state::{HandSocketKind, StateController};
+        use glam::{Mat4, Vec3};
+        use std::sync::Arc;
+
+        let manifest = AssetManifest::from_embedded().unwrap();
+        let empty_dir = std::env::temp_dir().join("heliodon_wave2_real_empty");
+        let _ = std::fs::create_dir_all(&empty_dir);
+
+        let head = load_asset_from_manifest(&manifest, "model1", &empty_dir).unwrap();
+        let hand = load_asset_from_manifest(&manifest, "hand_right", &empty_dir).unwrap();
+        let pen = load_asset_from_manifest(&manifest, "prop_pen", &empty_dir).unwrap();
+        let cup = load_asset_from_manifest(&manifest, "prop_cup", &empty_dir).unwrap();
+        assert!(!pen.used_fallback && !cup.used_fallback);
+
+        let hand_rig = Arc::new(hand.hand_rig.expect("hand_right rig"));
+        let mut pose = HandPoseState::default();
+        pose.apply_preset("pinch").unwrap();
+        pose.mirror_left = true;
+        pose.wrist_tilt = 14.0;
+
+        let hand_world = Mat4::from_translation(Vec3::new(-0.72, -0.08, 0.25));
+        let pinch_m =
+            compute_hand_socket_transform(&hand_rig, HandSocketKind::Pinch, &pose, hand_world)
+                .expect("real Pinch socket matrix");
+        let palm_m =
+            compute_hand_socket_transform(&hand_rig, HandSocketKind::Palm, &pose, hand_world)
+                .expect("real Palm socket matrix");
+        assert!(pinch_m.is_finite() && pinch_m.determinant() > 0.0);
+        assert!(palm_m.is_finite() && palm_m.determinant() > 0.0);
+
+        let mut engine = FormCoreEngine::new_headless(HeadlessConfig::default()).unwrap();
+        engine.set_slot_mesh(0, &head.mesh).unwrap();
+        engine.set_slot_mesh(1, &hand.mesh).unwrap();
+        engine.set_slot_hand_rig(1, Some(Arc::clone(&hand_rig)));
+        engine.set_slot_mesh(2, &pen.mesh).unwrap();
+        engine.set_slot_mesh(3, &cup.mesh).unwrap();
+
+        let mut ctrl = StateController::default();
+        ctrl.set_slot_asset(0, "model1", Some("Head")).unwrap();
+        ctrl.set_slot_transform(0, [0.35, 0.05, 0.0], [0.0, -18.0, 0.0], 0.95)
+            .unwrap();
+        ctrl.set_slot_asset(1, "hand_right", Some("Left Hand")).unwrap();
+        ctrl.set_slot_transform(1, [-0.62, -0.08, 0.25], [0.0, 22.0, 0.0], 0.85)
+            .unwrap();
+        ctrl.set_slot_asset(2, "prop_pen", Some("Stylus")).unwrap();
+        ctrl.set_slot_socket(2, HandSocketKind::Pinch, Some(1)).unwrap();
+        ctrl.set_slot_asset(3, "prop_cup", Some("Cup")).unwrap();
+        ctrl.set_slot_transform(3, [0.0, -0.34, 0.55], [0.0, 15.0, 0.0], 1.0)
+            .unwrap();
+
+        let mut state = ctrl.state().clone();
+        state.asset.hand_pose = pose;
+        state.asset.ground_plane_enabled = true;
+        state.camera.distance = 4.6;
+        state.camera.pitch_deg = 16.0;
+        state.lighting.lights[0].azimuth_deg = 42.0;
+        state.lighting.lights[0].elevation_deg = 38.0;
+
+        let frame = engine.render_to_rgba8(&state, 640, 480, false).unwrap();
+        assert_eq!(frame.rgba8.len(), 640 * 480 * 4);
+        assert!(frame.rgba8.chunks_exact(4).any(|p| p[0] > 120 || p[1] > 120));
+
+        let out_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("target")
+            .join("tmp");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let out_png = out_dir.join("wave2_4slot_left_pinch.png");
+        let png_bytes = encode_rgba8_png(frame.width, frame.height, &frame.rgba8).unwrap();
+        std::fs::write(&out_png, png_bytes).unwrap();
+        assert!(out_png.is_file());
+        let _ = std::fs::remove_dir_all(&empty_dir);
+    }
 }

@@ -1,22 +1,28 @@
 import React, { useState } from "react";
+import { middleTruncate } from "../lib/uiHelpers";
 import {
   HAND_PRESETS,
+  PROP_MODELS,
+  type CustomHandPoseSummary,
   type HandFingerIndex,
   type HandPartSelection,
   type HandPoseState,
   type HandPresetId,
 } from "../types/heliodon";
 import { HandPartMatrix } from "./HandPartMatrix";
-import { IconChevronDown, IconChevronRight, IconReset } from "./Icons";
+import { IconChevronDown, IconChevronRight, IconReset, IconTrash } from "./Icons";
 import { ScrubSlider } from "./ScrubSlider";
 
 export type HandRigSubTab = "macros" | "fingers";
+export type HoldingPropOption = "none" | "prop_pen" | "prop_sphere" | "prop_cup";
 
 interface HandPoseSectionProps {
   variant: "simple" | "advanced";
   handPose: HandPoseState;
   selectedPart: HandPartSelection;
   subTab?: HandRigSubTab;
+  activePropId?: HoldingPropOption;
+  customPoses?: CustomHandPoseSummary[];
   onSubTabChange?: (tab: HandRigSubTab) => void;
   onSelectPart: (part: HandPartSelection) => void;
   onSetParam: (param: string, value: number, finger?: HandFingerIndex | null) => void;
@@ -24,6 +30,10 @@ interface HandPoseSectionProps {
   onResetPose: () => void;
   onGestureStart: () => void;
   onGestureEnd: () => void;
+  onSelectHoldingProp?: (propId: HoldingPropOption) => void;
+  onSaveCustomPose?: (name: string) => void;
+  onApplyCustomPose?: (pose: HandPoseState, name: string) => void;
+  onDeleteCustomPose?: (poseId: string) => void;
 }
 
 const FINGER_NAMES: Readonly<Record<HandFingerIndex, string>> = {
@@ -39,6 +49,8 @@ const HandPoseSectionInner: React.FC<HandPoseSectionProps> = ({
   handPose,
   selectedPart,
   subTab: controlledSubTab,
+  activePropId = "none",
+  customPoses = [],
   onSubTabChange,
   onSelectPart,
   onSetParam,
@@ -46,11 +58,17 @@ const HandPoseSectionInner: React.FC<HandPoseSectionProps> = ({
   onResetPose,
   onGestureStart,
   onGestureEnd,
+  onSelectHoldingProp,
+  onSaveCustomPose,
+  onApplyCustomPose,
+  onDeleteCustomPose,
 }) => {
   const [internalSubTab, setInternalSubTab] = useState<HandRigSubTab>("macros");
   const subTab = controlledSubTab ?? internalSubTab;
   const setSubTab = onSubTabChange ?? setInternalSubTab;
   const [jointsOpen, setJointsOpen] = useState(false);
+  const [customPoseName, setCustomPoseName] = useState("");
+  const [customPoseSearch, setCustomPoseSearch] = useState("");
 
   const limits = handPose.anatomical_limits;
   const activeFingerIdx: HandFingerIndex | null =
@@ -434,6 +452,109 @@ const HandPoseSectionInner: React.FC<HandPoseSectionProps> = ({
             <span>Anatomical Limits</span>
           </label>
         </>
+      )}
+
+      {onSelectHoldingProp && (
+        <div className="hand-sub-divider">
+          <div className="section-row-between">
+            <span className="section-label">Holding Prop</span>
+          </div>
+          <div className="seg-group full-width" role="group" aria-label="Holding Prop">
+            <button
+              type="button"
+              className={`seg-btn ${activePropId === "none" ? "is-active" : ""}`}
+              onClick={() => onSelectHoldingProp("none")}
+            >
+              None
+            </button>
+            {PROP_MODELS.map((prop) => (
+              <button
+                key={prop.id}
+                type="button"
+                className={`seg-btn ${activePropId === prop.id ? "is-active" : ""}`}
+                onClick={() => onSelectHoldingProp(prop.id)}
+              >
+                {prop.shortLabel}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {onSaveCustomPose && onApplyCustomPose && onDeleteCustomPose && (
+        <div className="hand-sub-divider">
+          <div className="section-row-between">
+            <span className="section-label">Custom Poses ({customPoses.length})</span>
+          </div>
+          <div className="row-inline">
+            <input
+              type="text"
+              className="text-input"
+              aria-label="Custom Hand Pose Name"
+              placeholder="Pose name"
+              value={customPoseName}
+              onChange={(e) => setCustomPoseName(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && customPoseName.trim()) {
+                  onSaveCustomPose(customPoseName.trim());
+                  setCustomPoseName("");
+                }
+              }}
+            />
+            <button
+              type="button"
+              className="btn-secondary btn-xs"
+              disabled={!customPoseName.trim()}
+              onClick={() => {
+                if (!customPoseName.trim()) return;
+                onSaveCustomPose(customPoseName.trim());
+                setCustomPoseName("");
+              }}
+            >
+              Save
+            </button>
+          </div>
+          {customPoses.length >= 10 && (
+            <input
+              type="search"
+              className="list-search-input"
+              placeholder="Filter custom poses…"
+              aria-label="Filter custom poses"
+              value={customPoseSearch}
+              onChange={(e) => setCustomPoseSearch(e.target.value)}
+            />
+          )}
+          {customPoses.length > 0 && (
+            <div className="custom-pose-list" role="list" aria-label="Saved Custom Hand Poses">
+              {customPoses
+                .filter((cp) =>
+                  !customPoseSearch.trim()
+                    ? true
+                    : cp.name.toLowerCase().includes(customPoseSearch.trim().toLowerCase())
+                )
+                .map((cp) => (
+                  <div key={cp.id} className="preset-row" role="listitem">
+                    <button
+                      type="button"
+                      className="link-btn middle-truncate-label"
+                      title={cp.name}
+                      onClick={() => onApplyCustomPose(cp.pose, cp.name)}
+                    >
+                      {middleTruncate(cp.name, 22)}
+                    </button>
+                    <button
+                      type="button"
+                      className="mini-toggle"
+                      aria-label={`Delete ${cp.name}`}
+                      onClick={() => onDeleteCustomPose(cp.id)}
+                    >
+                      <IconTrash size={12} />
+                    </button>
+                  </div>
+                ))}
+            </div>
+          )}
+        </div>
       )}
     </section>
   );

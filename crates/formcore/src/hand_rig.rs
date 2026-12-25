@@ -2,7 +2,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::state::{viewport_3d_rect, HeliodonState, StateController, StateError, TurntableDeg};
+use crate::state::{
+    viewport_3d_rect, HandSocketKind, HeliodonState, StateController, StateError, TurntableDeg,
+};
 use crate::uniforms::{
     DualQuat, SkinningUniforms, IDENTITY_DUAL_QUAT, MAX_JOINTS, RIG_TIER_SKINNED_64,
     SKIN_FLAG_MIRROR_X,
@@ -1703,6 +1705,208 @@ pub fn solve_thumb_ik_screen_drag(
         tip_view_depth,
         snapped_finger,
         reach_error,
+    }
+}
+
+/// Returns the recommended built-in hand pose preset ID for a working prop.
+pub fn recommended_hand_preset_for_prop(asset_id: &str) -> Option<&'static str> {
+    match asset_id {
+        "prop_pen" => Some("pinch"),
+        "prop_sphere" => Some("grasp"),
+        "prop_cup" => Some("cup"),
+        _ => None,
+    }
+}
+
+/// Returns the default hand socket (`Palm` / `Pinch`) for a working prop.
+pub fn default_socket_for_prop(asset_id: &str) -> HandSocketKind {
+    match asset_id {
+        "prop_pen" => HandSocketKind::Pinch,
+        "prop_sphere" | "prop_cup" => HandSocketKind::Palm,
+        _ => HandSocketKind::None,
+    }
+}
+
+/// Ergonomic local offset/rotation aligning a working prop into the hand socket frame.
+pub fn prop_socket_local_transform(asset_id: &str, socket: HandSocketKind) -> Mat4 {
+    match (asset_id, socket) {
+        ("prop_pen", HandSocketKind::Pinch) => Mat4::from_rotation_translation(
+            Quat::from_euler(
+                glam::EulerRot::YXZ,
+                0.0,
+                (-18.0_f32).to_radians(),
+                (-12.0_f32).to_radians(),
+            )
+            .normalize(),
+            Vec3::new(0.0, 0.04, 0.0),
+        ),
+        ("prop_sphere", HandSocketKind::Palm) => Mat4::from_translation(Vec3::new(0.0, 0.0, 0.045)),
+        ("prop_cup", HandSocketKind::Palm) => Mat4::from_translation(Vec3::new(0.0, 0.015, 0.045)),
+        _ => Mat4::IDENTITY,
+    }
+}
+
+/// Applies direct 1D viewport finger drag (`delta_y` normalized `[-1..1]`):
+/// normal drag adjusts `fingers[f].curl`; `shift_held` adjusts `splay` (or `thumb_opposition` + `splay` for thumb).
+pub fn apply_finger_drag(
+    pose: &mut HandPoseState,
+    finger: HandFinger,
+    delta_y: f32,
+    shift_held: bool,
+) -> Result<(), StateError> {
+    if !delta_y.is_finite() {
+        return Err(StateError::Validation(
+            "finger drag delta_y must be finite".into(),
+        ));
+    }
+    let idx = finger.index();
+    if shift_held {
+        if finger == HandFinger::Thumb {
+            let next_opp = pose.thumb_opposition + delta_y * 1.4;
+            pose.set_param("thumb_opposition", next_opp, None)?;
+            let next_splay = pose.fingers[0].splay + delta_y * 28.0;
+            pose.set_param("splay", next_splay, Some(HandFinger::Thumb))?;
+        } else {
+            let next_splay = pose.fingers[idx].splay + delta_y * 32.0;
+            pose.set_param("splay", next_splay, Some(finger))?;
+        }
+    } else {
+        let next_curl = pose.fingers[idx].curl + delta_y * 1.8;
+        pose.set_param("curl", next_curl, Some(finger))?;
+    }
+    Ok(())
+}
+
+/// Computes a strictly right-handed (`det > 0`) world-space transform for a `Palm` or `Pinch`
+/// hand socket so props attached to either right or mirrored left (`SKIN_FLAG_MIRROR_X`) hands
+/// follow posed wrist/finger motion without inverted winding or NaNs.
+pub fn compute_hand_socket_transform(
+    skeleton: &HandRigSkeleton,
+    socket: HandSocketKind,
+    hand_pose: &HandPoseState,
+    hand_slot_world: Mat4,
+) -> Option<Mat4> {
+    if socket == HandSocketKind::None || !hand_slot_world.is_finite() {
+        return None;
+    }
+
+    let eval = evaluate_hand_rig(skeleton, hand_pose, &TurntableDeg::default());
+    let find_joint = |jid: HandJointId| -> Option<Vec3> {
+        skeleton
+            .joints
+            .iter()
+            .position(|j| j.joint_id == Some(jid))
+            .and_then(|idx| eval.joint_world_positions.get(idx))
+            .map(|p| Vec3::from_array(*p))
+            .filter(|v| v.is_finite())
+    };
+
+    let wrist = find_joint(HandJointId::Wrist).unwrap_or(Vec3::ZERO);
+    let idx_mcp = find_joint(HandJointId::Index01).unwrap_or(wrist + Vec3::new(0.05, 0.16, 0.0));
+    let mid_mcp = find_joint(HandJointId::Middle01).unwrap_or(wrist + Vec3::new(0.0, 0.18, 0.0));
+    let ring_mcp = find_joint(HandJointId::Ring01).unwrap_or(wrist + Vec3::new(-0.04, 0.16, 0.0));
+    let pinky_mcp = find_joint(HandJointId::Pinky01).unwrap_or(wrist + Vec3::new(-0.08, 0.14, 0.0));
+    let thumb_cmc = find_joint(HandJointId::Thumb01)
+        .or_else(|| find_joint(HandJointId::PalmThumb))
+        .unwrap_or(wrist + Vec3::new(0.07, 0.06, 0.0));
+    let thumb_tip = eval.finger_tip_world_positions[0]
+        .map(Vec3::from_array)
+        .filter(|v| v.is_finite())
+        .or_else(|| find_joint(HandJointId::Thumb03))
+        .unwrap_or(thumb_cmc + Vec3::new(0.04, 0.12, 0.06));
+    let index_tip = eval.finger_tip_world_positions[1]
+        .map(Vec3::from_array)
+        .filter(|v| v.is_finite())
+        .or_else(|| find_joint(HandJointId::Index03))
+        .unwrap_or(idx_mcp + Vec3::new(0.0, 0.16, 0.04));
+
+    let (local_anchor, _, mut e_y, mut e_z) = match socket {
+        HandSocketKind::None => return None,
+        HandSocketKind::Palm => {
+            let mut ey = (mid_mcp - wrist).normalize_or_zero();
+            if ey.length_squared() < 1e-6 {
+                ey = Vec3::Y;
+            }
+            let across = idx_mcp - pinky_mcp;
+            let mut palm_dir = across.cross(ey);
+            if hand_pose.mirror_left {
+                palm_dir = -palm_dir;
+            }
+            if palm_dir.length_squared() < 1e-6 {
+                palm_dir = Vec3::Z;
+            }
+            // Orient palm normal toward flexed finger side when discernible.
+            let flex_probe = 0.5 * (index_tip + thumb_tip) - mid_mcp;
+            if flex_probe.dot(palm_dir) < 0.0 {
+                palm_dir = -palm_dir;
+            }
+            let ez = palm_dir.normalize();
+            let mut ex = ey.cross(ez);
+            if ex.length_squared() < 1e-6 {
+                let fallback = if ez.x.abs() > 0.9 { Vec3::Y } else { Vec3::X };
+                ex = fallback.cross(ez);
+            }
+            let ex = ex.normalize();
+            let ey = ez.cross(ex).normalize();
+            let center = wrist * 0.30 + idx_mcp * 0.20 + mid_mcp * 0.30 + ring_mcp * 0.20;
+            let anchor = center + ez * 0.04;
+            (anchor, ex, ey, ez)
+        }
+        HandSocketKind::Pinch => {
+            let anchor = 0.5 * (thumb_tip + index_tip);
+            let web = 0.5 * (idx_mcp + thumb_cmc);
+            let mut ey = (web - anchor).normalize_or_zero();
+            if ey.length_squared() < 1e-6 {
+                ey = Vec3::Y;
+            }
+            let sep = index_tip - thumb_tip;
+            let mut ex_raw = sep - ey * sep.dot(ey);
+            if ex_raw.length_squared() < 1e-6 {
+                let fallback = if ey.x.abs() > 0.9 { Vec3::Z } else { Vec3::X };
+                ex_raw = fallback - ey * fallback.dot(ey);
+            }
+            let ex = ex_raw.normalize();
+            let ez = ex.cross(ey).normalize();
+            let ey = ez.cross(ex).normalize();
+            (anchor, ex, ey, ez)
+        }
+    };
+
+    // Enforce orthonormal right-handed local frame (`det == +1.0`).
+    e_z = e_z.normalize_or_zero();
+    let e_x = e_y.cross(e_z).normalize_or_zero();
+    e_y = e_z.cross(e_x).normalize_or_zero();
+    let local_basis = Mat3::from_cols(e_x, e_y, e_z);
+    if !local_basis.is_finite() || local_basis.determinant() <= 0.5 {
+        return Some(Mat4::from_translation(hand_slot_world.transform_point3(local_anchor)));
+    }
+
+    // Extract strictly positive-determinant rotation and uniform scale from `hand_slot_world`.
+    let hx_raw = hand_slot_world.x_axis.truncate();
+    let hy_raw = hand_slot_world.y_axis.truncate();
+    let world_scale = hx_raw.length().clamp(0.05, 10.0);
+    let hx = hx_raw.normalize_or_zero();
+    let hy_orth = (hy_raw - hx * hy_raw.dot(hx)).normalize_or_zero();
+    let world_rot = if hx.length_squared() > 1e-6 && hy_orth.length_squared() > 1e-6 {
+        let hz = hx.cross(hy_orth).normalize_or_zero();
+        let hy = hz.cross(hx).normalize_or_zero();
+        Mat3::from_cols(hx, hy, hz)
+    } else {
+        Mat3::IDENTITY
+    };
+
+    let world_basis = world_rot * local_basis;
+    let world_origin = hand_slot_world.transform_point3(local_anchor);
+    let out = Mat4::from_cols(
+        (world_basis.x_axis * world_scale).extend(0.0),
+        (world_basis.y_axis * world_scale).extend(0.0),
+        (world_basis.z_axis * world_scale).extend(0.0),
+        world_origin.extend(1.0),
+    );
+    if out.is_finite() && out.determinant() > 0.0 {
+        Some(out)
+    } else {
+        None
     }
 }
 

@@ -14,28 +14,33 @@ use std::time::Duration;
 
 use formcore::capability::SurfaceTargetProfile;
 use formcore::color::{hex_to_linear_rgb, linear_rgb_to_srgb_u8, srgb_u8_to_hex};
+use formcore::hand_rig::{
+    apply_finger_drag, HandFinger, HandPoseState, HandRigSkeleton,
+};
 use formcore::procedural::generate_procedural;
 use formcore::state::{
-    is_valid_logical_asset_id, sanitize_asset_id, spherical_to_dir, GoboMode, HdriSource,
-    LightColorMode, LightEntry, LightKind, MaterialPreset, PerspectiveGridMode, ProjectionMode,
-    RefViewMode, SourceApp, TonemapMode, ValueMode,
+    is_valid_logical_asset_id, sanitize_asset_id, spherical_to_dir, GoboMode, HandSocketKind,
+    HdriSource, LightColorMode, LightEntry, LightKind, MaterialPreset, PerspectiveGridMode,
+    ProjectionMode, RefViewMode, SourceApp, TonemapMode, TransformToolMode, ValueMode,
+    MAX_SCENE_SLOTS,
 };
 use formcore::storage::{
-    apply_preset_to_state, default_heliodon_data_dir, PresetCategory, PresetFile, PresetSourceApp,
-    PresetStore, SessionSync,
+    apply_preset_to_state, default_heliodon_data_dir, HandPoseStore, PresetCategory, PresetFile,
+    PresetSourceApp, PresetStore, SessionSync,
 };
 use formcore::uniforms::GizmoUniforms;
 use formcore::{
     analyze_ref_photo_lighting_and_value, build_gobo_mip_chain_from_png,
     build_matcap_mip_chain_from_png, decode_ref_photo_png, downscale_rgba8_max_dim,
     encode_rgba8_png, encode_rgba8_png_with_state, estimate_key_direction_from_pins,
-    parse_png_heliodon_state_with_fallback, pick_pixel_from_rgba8, prepare_ref_photo_rgba8,
-    sample_canvas_rgba8, CpuTextureMipChain, FormCoreEngine, FormMesh, GizmoController,
-    HeadlessConfig, HeliodonState, StateController,
+    parse_png_heliodon_state_with_fallback, pick_pixel_from_rgba8, pick_scene_slot,
+    prepare_ref_photo_rgba8, sample_canvas_rgba8, CpuTextureMipChain, FormCoreEngine, FormMesh,
+    GizmoController, HeadlessConfig, HeliodonState, StateController,
 };
 use formcore_io::{
-    build_skinned_matrices, import_mesh_from_file, load_asset_from_manifest, load_builtin_shared,
-    load_radiance_hdr, AssetManifest, HdrImage, RigBoneMap, RigRegion,
+    build_skinned_matrices, import_gltf::load_gltf_slice_full, import_mesh_from_file,
+    load_asset_from_manifest, load_builtin_shared, load_radiance_hdr, AssetManifest, HdrImage,
+    MeshOptimizationBudget, RigBoneMap, RigRegion,
 };
 
 pub const FC_ABI_VERSION: u32 = 1;
@@ -125,6 +130,15 @@ enum PendingRefPhotoOp {
     Clear,
 }
 
+#[derive(Clone)]
+enum PendingSlotOp {
+    SetMesh {
+        mesh: Arc<FormMesh>,
+        hand_rig: Option<Arc<HandRigSkeleton>>,
+    },
+    Clear,
+}
+
 #[derive(Clone, Copy)]
 enum SnapshotKind {
     SinglePng,
@@ -142,6 +156,7 @@ struct SnapshotRequest {
     transparent_bg: bool,
     skin_override: Option<formcore::uniforms::SkinningUniforms>,
     pending_mesh: Option<Arc<FormMesh>>,
+    pending_slot_ops: [Option<PendingSlotOp>; MAX_SCENE_SLOTS],
     pending_hdri: Option<HdrImage>,
     pending_gobo: Option<PendingTexOp>,
     pending_matcap: Option<PendingTexOp>,
@@ -152,19 +167,24 @@ struct SnapshotRequest {
 struct SharedState {
     controller: StateController,
     preset_store: PresetStore,
+    hand_pose_store: HandPoseStore,
     session_sync: SessionSync,
     manifest: AssetManifest,
     user_assets_dir: PathBuf,
     loaded_user_assets: Vec<String>,
     rig_map: Option<RigBoneMap>,
     cached_mesh: Arc<FormMesh>,
+    slot_meshes: [Option<Arc<FormMesh>>; MAX_SCENE_SLOTS],
+    slot_hand_rigs: [Option<Arc<HandRigSkeleton>>; MAX_SCENE_SLOTS],
     pending_mesh: Option<Arc<FormMesh>>,
+    pending_slot_ops: [Option<PendingSlotOp>; MAX_SCENE_SLOTS],
     pending_hdri: Option<HdrImage>,
     pending_gobo: Option<PendingTexOp>,
     pending_matcap: Option<PendingTexOp>,
     pending_ref_photo: Option<PendingRefPhotoOp>,
     ref_photo_preview: Option<(u32, u32, Vec<u8>)>,
     gizmo: GizmoController,
+    active_transform_axis: Option<u8>,
     prev_sample_state: Option<HeliodonState>,
     width_px: u32,
     height_px: u32,
@@ -320,22 +340,50 @@ fn complete_snapshot_ids(
     }
 }
 
+type LoadedAssetArcs = (Arc<FormMesh>, Option<RigBoneMap>, Option<Arc<HandRigSkeleton>>);
+
 fn load_asset_shared_fast(
     manifest: &AssetManifest,
     asset_id: &str,
     user_dir: &Path,
-) -> Result<(Arc<FormMesh>, Option<RigBoneMap>), (FcStatus, String)> {
+) -> Result<LoadedAssetArcs, (FcStatus, String)> {
     if matches!(
         asset_id,
         "model1" | "model2" | "model3" | "model4" | "model5" | "hand_right"
     ) {
-        if let Ok(Some((mesh_arc, _))) = load_builtin_shared(asset_id) {
-            return Ok((mesh_arc, None));
+        if let Ok(Some((mesh_arc, hand_rig_arc))) = load_builtin_shared(asset_id) {
+            return Ok((mesh_arc, None, hand_rig_arc));
         }
     }
     let loaded = load_asset_from_manifest(manifest, asset_id, user_dir)
         .map_err(|e| (FcStatus::ErrAssetNotFound, e.to_string()))?;
-    Ok((Arc::new(loaded.mesh), loaded.rig_map))
+    Ok((
+        Arc::new(loaded.mesh),
+        loaded.rig_map,
+        loaded.hand_rig.map(Arc::new),
+    ))
+}
+
+fn apply_pending_slot_ops_to_engine(
+    engine: &mut FormCoreEngine,
+    ops: &mut [Option<PendingSlotOp>; MAX_SCENE_SLOTS],
+) -> Result<(), String> {
+    for (slot_idx, op_slot) in ops.iter_mut().enumerate() {
+        if let Some(op) = op_slot.take() {
+            match op {
+                PendingSlotOp::SetMesh { mesh, hand_rig } => {
+                    engine
+                        .set_slot_mesh_shared(slot_idx, mesh)
+                        .map_err(|e| e.to_string())?;
+                    engine.set_slot_hand_rig(slot_idx, hand_rig);
+                }
+                PendingSlotOp::Clear => {
+                    engine.clear_slot_mesh(slot_idx);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn render_worker_loop(mut engine: FormCoreEngine, shared: Arc<RenderShared>) {
@@ -373,10 +421,12 @@ fn render_worker_loop(mut engine: FormCoreEngine, shared: Arc<RenderShared>) {
                     )
                 });
                 let pending_mesh = guard.pending_mesh.take();
+                let pending_slot_ops = std::mem::take(&mut guard.pending_slot_ops);
                 let pending_hdri = guard.pending_hdri.take();
                 let pending_gobo = guard.pending_gobo.take();
                 let pending_matcap = guard.pending_matcap.take();
                 let pending_ref_photo = guard.pending_ref_photo.take();
+                let active_transform_axis = guard.active_transform_axis;
                 let gizmo_pair: Option<(GizmoUniforms, GizmoUniforms)> =
                     if state.ui.gizmos_visible && state.material.preset != MaterialPreset::MatCap
                     {
@@ -391,10 +441,12 @@ fn render_worker_loop(mut engine: FormCoreEngine, shared: Arc<RenderShared>) {
                     state,
                     skin,
                     pending_mesh,
+                    pending_slot_ops,
                     pending_hdri,
                     pending_gobo,
                     pending_matcap,
                     pending_ref_photo,
+                    active_transform_axis,
                     gizmo_pair,
                     guard.width_px,
                     guard.height_px,
@@ -465,6 +517,16 @@ fn render_worker_loop(mut engine: FormCoreEngine, shared: Arc<RenderShared>) {
                     );
                     continue;
                 }
+            }
+            if let Err(e) = apply_pending_slot_ops_to_engine(&mut engine, &mut req.pending_slot_ops)
+            {
+                complete_snapshot_ids(
+                    &shared,
+                    req.async_job_id,
+                    req.reply,
+                    Err((FcStatus::ErrIo, format!("slot mesh upload failed: {e}"))),
+                );
+                continue;
             }
             let _ = req.dpr;
             let async_job_id = req.async_job_id;
@@ -557,10 +619,12 @@ fn render_worker_loop(mut engine: FormCoreEngine, shared: Arc<RenderShared>) {
             state,
             skin,
             pending_mesh,
+            mut pending_slot_ops,
             pending_hdri,
             pending_gobo,
             pending_matcap,
             pending_ref_photo,
+            active_transform_axis,
             gizmo_pair,
             width,
             height,
@@ -623,6 +687,11 @@ fn render_worker_loop(mut engine: FormCoreEngine, shared: Arc<RenderShared>) {
                     continue;
                 }
             }
+            if let Err(e) = apply_pending_slot_ops_to_engine(&mut engine, &mut pending_slot_ops) {
+                set_last_error(&shared, format!("slot mesh upload failed: {e}"));
+                continue;
+            }
+            engine.set_active_transform_axis(active_transform_axis);
             let gizmos_ref = gizmo_pair.as_ref().map(|(f, b)| (f, b));
             match engine.render_full_to_rgba8_into(
                 &state,
@@ -762,26 +831,32 @@ pub unsafe extern "C" fn fc_create_offscreen(
         let mut initial_state = HeliodonState::default();
         initial_state.sync_meta.source_app = SourceApp::KritaDocker;
 
+        let default_mesh_arc = Arc::new(
+            generate_procedural("proc_sphere")
+                .ok_or_else(|| (FcStatus::ErrAssetNotFound, "proc_sphere missing".into()))?,
+        );
         let shared = Arc::new(RenderShared {
             state: Mutex::new(SharedState {
                 controller: StateController::new(initial_state),
                 preset_store: PresetStore::new(&data_dir),
+                hand_pose_store: HandPoseStore::new(&data_dir),
                 session_sync: SessionSync::new(&data_dir, SourceApp::KritaDocker),
                 manifest,
                 user_assets_dir,
                 loaded_user_assets: Vec::new(),
                 rig_map: None,
-                cached_mesh: Arc::new(
-                    generate_procedural("proc_sphere")
-                        .ok_or_else(|| (FcStatus::ErrAssetNotFound, "proc_sphere missing".into()))?,
-                ),
+                cached_mesh: Arc::clone(&default_mesh_arc),
+                slot_meshes: [Some(default_mesh_arc), None, None, None],
+                slot_hand_rigs: [None, None, None, None],
                 pending_mesh: None,
+                pending_slot_ops: [None, None, None, None],
                 pending_hdri: None,
                 pending_gobo: None,
                 pending_matcap: None,
                 pending_ref_photo: None,
                 ref_photo_preview: None,
                 gizmo: GizmoController::default(),
+                active_transform_axis: None,
                 prev_sample_state: None,
                 width_px,
                 height_px,
@@ -1049,6 +1124,7 @@ pub unsafe extern "C" fn fc_render_snapshot_png(
                 )
             });
             let pending_mesh = guard.pending_mesh.take();
+            let pending_slot_ops = std::mem::take(&mut guard.pending_slot_ops);
             let pending_hdri = guard.pending_hdri.take();
             let pending_gobo = guard.pending_gobo.take();
             let pending_matcap = guard.pending_matcap.take();
@@ -1062,6 +1138,7 @@ pub unsafe extern "C" fn fc_render_snapshot_png(
                 transparent_bg,
                 skin_override,
                 pending_mesh,
+                pending_slot_ops,
                 pending_hdri,
                 pending_gobo,
                 pending_matcap,
@@ -1554,8 +1631,33 @@ pub unsafe extern "C" fn fc_apply_state_json(
                 guard.user_assets_dir.clone(),
             )
         };
-        let loaded_if_changed = if parsed_state.asset.asset_id != prev_asset_id {
-            Some(load_asset_shared_fast(&manifest, &parsed_state.asset.asset_id, &user_assets_dir)?)
+        let mut next_state = parsed_state;
+        let resolved_slots = next_state.resolved_scene_slots();
+        let mut loaded_slots: [Option<LoadedAssetArcs>; MAX_SCENE_SLOTS] =
+            [None, None, None, None];
+        for (i, slot) in resolved_slots.iter().enumerate() {
+            if slot.enabled && !slot.asset_id.is_empty() {
+                let already_loaded = {
+                    let guard = ctx_ref
+                        .shared
+                        .state
+                        .lock()
+                        .map_err(|_| (FcStatus::ErrPanicCaught, "state lock poisoned".into()))?;
+                    guard.slot_meshes[i]
+                        .as_ref()
+                        .is_some_and(|m| m.asset_id == slot.asset_id)
+                };
+                if !already_loaded {
+                    loaded_slots[i] = Some(load_asset_shared_fast(
+                        &manifest,
+                        &slot.asset_id,
+                        &user_assets_dir,
+                    )?);
+                }
+            }
+        }
+        let loaded_if_changed = if next_state.asset.asset_id != prev_asset_id && loaded_slots[0].is_none() {
+            Some(load_asset_shared_fast(&manifest, &next_state.asset.asset_id, &user_assets_dir)?)
         } else {
             None
         };
@@ -1565,12 +1667,35 @@ pub unsafe extern "C" fn fc_apply_state_json(
             .state
             .lock()
             .map_err(|_| (FcStatus::ErrPanicCaught, "state lock poisoned".into()))?;
-        let mut next_state = parsed_state;
-        if let Some((mesh_arc, rig_map)) = loaded_if_changed {
+        for (i, loaded_opt) in loaded_slots.into_iter().enumerate() {
+            if let Some((mesh_arc, rig_map, hand_rig)) = loaded_opt {
+                if i == 0 {
+                    next_state.asset.asset_id = mesh_arc.asset_id.clone();
+                    guard.rig_map = rig_map;
+                    guard.cached_mesh = Arc::clone(&mesh_arc);
+                }
+                guard.slot_meshes[i] = Some(Arc::clone(&mesh_arc));
+                guard.slot_hand_rigs[i] = hand_rig.clone();
+                guard.pending_slot_ops[i] = Some(PendingSlotOp::SetMesh {
+                    mesh: mesh_arc,
+                    hand_rig,
+                });
+            } else if !resolved_slots[i].enabled {
+                guard.slot_meshes[i] = None;
+                guard.slot_hand_rigs[i] = None;
+                guard.pending_slot_ops[i] = Some(PendingSlotOp::Clear);
+            }
+        }
+        if let Some((mesh_arc, rig_map, hand_rig)) = loaded_if_changed {
             next_state.asset.asset_id = mesh_arc.asset_id.clone();
             guard.rig_map = rig_map;
             guard.cached_mesh = Arc::clone(&mesh_arc);
-            guard.pending_mesh = Some(mesh_arc);
+            guard.slot_meshes[0] = Some(Arc::clone(&mesh_arc));
+            guard.slot_hand_rigs[0] = hand_rig.clone();
+            guard.pending_slot_ops[0] = Some(PendingSlotOp::SetMesh {
+                mesh: mesh_arc,
+                hand_rig,
+            });
         }
         *guard.controller.state_mut() = next_state;
         guard.render_requested = true;
@@ -1643,7 +1768,8 @@ pub unsafe extern "C" fn fc_load_asset_by_id(
                 .map_err(|_| (FcStatus::ErrPanicCaught, "state lock poisoned".into()))?;
             (guard.manifest.clone(), guard.user_assets_dir.clone())
         };
-        let (mesh_arc, rig_map) = load_asset_shared_fast(&manifest, asset_id, &user_assets_dir)?;
+        let (mesh_arc, rig_map, hand_rig) =
+            load_asset_shared_fast(&manifest, asset_id, &user_assets_dir)?;
         let resolved_id = mesh_arc.asset_id.clone();
 
         let mut guard = ctx_ref
@@ -1653,8 +1779,18 @@ pub unsafe extern "C" fn fc_load_asset_by_id(
             .map_err(|_| (FcStatus::ErrPanicCaught, "state lock poisoned".into()))?;
         guard.rig_map = rig_map;
         guard.cached_mesh = Arc::clone(&mesh_arc);
-        guard.pending_mesh = Some(mesh_arc);
-        guard.controller.state_mut().asset.asset_id = resolved_id;
+        guard.slot_meshes[0] = Some(Arc::clone(&mesh_arc));
+        guard.slot_hand_rigs[0] = hand_rig.clone();
+        guard.pending_slot_ops[0] = Some(PendingSlotOp::SetMesh {
+            mesh: mesh_arc,
+            hand_rig,
+        });
+        guard.controller.state_mut().asset.asset_id = resolved_id.clone();
+        if !guard.controller.state().scene_slots.is_empty() {
+            let slots = guard.controller.state_mut().ensure_scene_slots();
+            slots[0].enabled = true;
+            slots[0].asset_id = resolved_id;
+        }
         guard.render_requested = true;
         ctx_ref.shared.wake.notify_one();
         Ok(())
@@ -1743,10 +1879,21 @@ pub unsafe extern "C" fn fc_import_asset_file(
                 guard.loaded_user_assets.push(asset_id.clone());
             }
             let mesh_arc = Arc::new(loaded.mesh);
+            let hand_rig = loaded.hand_rig.map(Arc::new);
             guard.rig_map = loaded.rig_map;
             guard.cached_mesh = Arc::clone(&mesh_arc);
-            guard.pending_mesh = Some(mesh_arc);
+            guard.slot_meshes[0] = Some(Arc::clone(&mesh_arc));
+            guard.slot_hand_rigs[0] = hand_rig.clone();
+            guard.pending_slot_ops[0] = Some(PendingSlotOp::SetMesh {
+                mesh: mesh_arc,
+                hand_rig,
+            });
             guard.controller.state_mut().asset.asset_id = asset_id.clone();
+            if !guard.controller.state().scene_slots.is_empty() {
+                let slots = guard.controller.state_mut().ensure_scene_slots();
+                slots[0].enabled = true;
+                slots[0].asset_id = asset_id.clone();
+            }
             guard.render_requested = true;
             ctx_ref.shared.wake.notify_one();
         }
@@ -1974,11 +2121,16 @@ pub unsafe extern "C" fn fc_preset_load(ctx: *mut FcContext, preset_id_utf8: *co
             .state
             .lock()
             .map_err(|_| (FcStatus::ErrPanicCaught, "state lock poisoned".into()))?;
-        if let Some((mesh_arc, rig_map)) = loaded_if_changed {
+        if let Some((mesh_arc, rig_map, hand_rig)) = loaded_if_changed {
             next_state.asset.asset_id = mesh_arc.asset_id.clone();
             guard.rig_map = rig_map;
             guard.cached_mesh = Arc::clone(&mesh_arc);
-            guard.pending_mesh = Some(mesh_arc);
+            guard.slot_meshes[0] = Some(Arc::clone(&mesh_arc));
+            guard.slot_hand_rigs[0] = hand_rig.clone();
+            guard.pending_slot_ops[0] = Some(PendingSlotOp::SetMesh {
+                mesh: mesh_arc,
+                hand_rig,
+            });
         }
         *guard.controller.state_mut() = next_state;
         guard.render_requested = true;
@@ -2062,11 +2214,16 @@ pub unsafe extern "C" fn fc_session_sync_read(ctx: *mut FcContext, out_applied: 
                 .map_err(|_| (FcStatus::ErrPanicCaught, "state lock poisoned".into()))?;
             guard.session_sync = session_sync;
             if let Some(mut new_state) = newer {
-                if let Some((mesh_arc, rig_map)) = loaded_if_changed {
+                if let Some((mesh_arc, rig_map, hand_rig)) = loaded_if_changed {
                     new_state.asset.asset_id = mesh_arc.asset_id.clone();
                     guard.rig_map = rig_map;
                     guard.cached_mesh = Arc::clone(&mesh_arc);
-                    guard.pending_mesh = Some(mesh_arc);
+                    guard.slot_meshes[0] = Some(Arc::clone(&mesh_arc));
+                    guard.slot_hand_rigs[0] = hand_rig.clone();
+                    guard.pending_slot_ops[0] = Some(PendingSlotOp::SetMesh {
+                        mesh: mesh_arc,
+                        hand_rig,
+                    });
                 }
                 *guard.controller.state_mut() = new_state;
                 guard.render_requested = true;
@@ -2224,6 +2381,7 @@ pub unsafe extern "C" fn fc_snapshot_png_begin(
                 )
             });
             let pending_mesh = guard.pending_mesh.take();
+            let pending_slot_ops = std::mem::take(&mut guard.pending_slot_ops);
             let pending_hdri = guard.pending_hdri.take();
             let pending_gobo = guard.pending_gobo.take();
             let pending_matcap = guard.pending_matcap.take();
@@ -2237,6 +2395,7 @@ pub unsafe extern "C" fn fc_snapshot_png_begin(
                 transparent_bg,
                 skin_override,
                 pending_mesh,
+                pending_slot_ops,
                 pending_hdri,
                 pending_gobo,
                 pending_matcap,
@@ -3238,6 +3397,7 @@ fn enqueue_sync_snapshot(
             )
         });
         let pending_mesh = guard.pending_mesh.take();
+        let pending_slot_ops = std::mem::take(&mut guard.pending_slot_ops);
         let pending_hdri = guard.pending_hdri.take();
         let pending_gobo = guard.pending_gobo.take();
         let pending_matcap = guard.pending_matcap.take();
@@ -3251,6 +3411,7 @@ fn enqueue_sync_snapshot(
             transparent_bg,
             skin_override,
             pending_mesh,
+            pending_slot_ops,
             pending_hdri,
             pending_gobo,
             pending_matcap,
@@ -3813,6 +3974,823 @@ pub unsafe extern "C" fn fc_estimate_key_from_pins(
             *out_azimuth_deg = est.azimuth_deg;
             *out_elevation_deg = est.elevation_deg;
         }
+        Ok(())
+    })
+}
+
+static TMP_IMPORT_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Loads raw mesh bytes (`.glb`/`.gltf`/`.obj`/`.fbx`) into `slot_idx` (`0..=3`).
+///
+/// # Safety
+/// `ctx`, `ext_utf8`, `bytes` must be valid; `asset_id_utf8` may be null or NUL-terminated.
+#[no_mangle]
+pub unsafe extern "C" fn fc_load_slot_mesh_bytes(
+    ctx: *mut FcContext,
+    slot_idx: u32,
+    ext_utf8: *const c_char,
+    bytes: *const u8,
+    bytes_len: usize,
+    asset_id_utf8: *const c_char,
+) -> FcStatus {
+    catch_status(ctx, || {
+        if ctx.is_null() || ext_utf8.is_null() || bytes.is_null() {
+            return Err((FcStatus::ErrNullPtr, "null pointer in fc_load_slot_mesh_bytes".into()));
+        }
+        let s_idx = slot_idx as usize;
+        if s_idx >= MAX_SCENE_SLOTS {
+            return Err((FcStatus::ErrInvalidArg, format!("slot_idx {slot_idx} out of range")));
+        }
+        if bytes_len == 0 || bytes_len > isize::MAX as usize {
+            return Err((FcStatus::ErrInvalidArg, "invalid mesh byte length".into()));
+        }
+        // SAFETY: `ext_utf8` validated non-null.
+        let ext = unsafe { read_c_str(ext_utf8)? }.trim().trim_start_matches('.').to_ascii_lowercase();
+        let asset_id = if asset_id_utf8.is_null() {
+            format!("slot_{slot_idx}_custom")
+        } else {
+            // SAFETY: `asset_id_utf8` non-null.
+            let raw = unsafe { read_c_str(asset_id_utf8)? };
+            if raw.trim().is_empty() {
+                format!("slot_{slot_idx}_custom")
+            } else {
+                sanitize_asset_id(raw)
+            }
+        };
+        // SAFETY: `bytes` readable for `bytes_len` bytes.
+        let slice = unsafe { std::slice::from_raw_parts(bytes, bytes_len) };
+
+        let (mesh, hand_rig) = match ext.as_str() {
+            "glb" | "gltf" => {
+                let (m, _rig, hand_rig, _rep) = load_gltf_slice_full(
+                    slice,
+                    &asset_id,
+                    None,
+                    MeshOptimizationBudget::default(),
+                )
+                .map_err(|e| (FcStatus::ErrIo, e.to_string()))?;
+                (m, hand_rig.map(Arc::new))
+            }
+            "obj" | "fbx" => {
+                let seq = TMP_IMPORT_SEQ.fetch_add(1, Ordering::Relaxed);
+                let tmp_path = std::env::temp_dir().join(format!(
+                    "fc_slot_mesh_{}_{}.{ext}",
+                    std::process::id(),
+                    seq
+                ));
+                std::fs::write(&tmp_path, slice)
+                    .map_err(|e| (FcStatus::ErrIo, format!("temp write failed: {e}")))?;
+                let res = import_mesh_from_file(&tmp_path, Some(&asset_id), None);
+                let _ = std::fs::remove_file(&tmp_path);
+                let loaded = res.map_err(|e| (FcStatus::ErrIo, e.to_string()))?;
+                (loaded.mesh, loaded.hand_rig.map(Arc::new))
+            }
+            other => {
+                return Err((
+                    FcStatus::ErrUnsupported,
+                    format!("unsupported slot mesh extension '{other}'"),
+                ))
+            }
+        };
+
+        let mesh_arc = Arc::new(mesh);
+        let final_id = mesh_arc.asset_id.clone();
+        // SAFETY: `ctx` verified non-null.
+        let ctx_ref = unsafe { &*ctx };
+        let mut guard = ctx_ref
+            .shared
+            .state
+            .lock()
+            .map_err(|_| (FcStatus::ErrPanicCaught, "state lock poisoned".into()))?;
+        if !guard.loaded_user_assets.contains(&final_id) {
+            guard.loaded_user_assets.push(final_id.clone());
+        }
+        guard
+            .controller
+            .set_slot_asset(s_idx, &final_id, Some(&final_id))
+            .map_err(|e| (FcStatus::ErrInvalidArg, e.to_string()))?;
+        if s_idx == 0 {
+            guard.cached_mesh = Arc::clone(&mesh_arc);
+        }
+        guard.slot_meshes[s_idx] = Some(Arc::clone(&mesh_arc));
+        guard.slot_hand_rigs[s_idx] = hand_rig.clone();
+        guard.pending_slot_ops[s_idx] = Some(PendingSlotOp::SetMesh {
+            mesh: mesh_arc,
+            hand_rig,
+        });
+        guard.render_requested = true;
+        ctx_ref.shared.wake.notify_one();
+        Ok(())
+    })
+}
+
+/// Loads a built-in, procedural, or user-supplied logical `asset_id` into scene slot `0..=3`.
+///
+/// # Safety
+/// `ctx` and `asset_id_utf8` must be valid pointers.
+#[no_mangle]
+pub unsafe extern "C" fn fc_load_slot_builtin_asset(
+    ctx: *mut FcContext,
+    slot_idx: u32,
+    asset_id_utf8: *const c_char,
+) -> FcStatus {
+    catch_status(ctx, || {
+        if ctx.is_null() {
+            return Err((FcStatus::ErrNullPtr, "ctx is null".into()));
+        }
+        let s_idx = slot_idx as usize;
+        if s_idx >= MAX_SCENE_SLOTS {
+            return Err((FcStatus::ErrInvalidArg, format!("slot_idx {slot_idx} out of range")));
+        }
+        // SAFETY: `asset_id_utf8` validated non-null inside `read_c_str`.
+        let asset_id = unsafe { read_c_str(asset_id_utf8)? };
+        if !is_valid_logical_asset_id(asset_id) {
+            return Err((
+                FcStatus::ErrInvalidArg,
+                "asset_id must match [A-Za-z0-9_-]{1,128}".into(),
+            ));
+        }
+        // SAFETY: `ctx` verified non-null.
+        let ctx_ref = unsafe { &*ctx };
+        let (manifest, user_assets_dir) = {
+            let guard = ctx_ref
+                .shared
+                .state
+                .lock()
+                .map_err(|_| (FcStatus::ErrPanicCaught, "state lock poisoned".into()))?;
+            (guard.manifest.clone(), guard.user_assets_dir.clone())
+        };
+        let (mesh_arc, rig_map, hand_rig) =
+            load_asset_shared_fast(&manifest, asset_id, &user_assets_dir)?;
+        let resolved_id = mesh_arc.asset_id.clone();
+
+        let mut guard = ctx_ref
+            .shared
+            .state
+            .lock()
+            .map_err(|_| (FcStatus::ErrPanicCaught, "state lock poisoned".into()))?;
+        guard
+            .controller
+            .set_slot_asset(s_idx, &resolved_id, Some(&resolved_id))
+            .map_err(|e| (FcStatus::ErrInvalidArg, e.to_string()))?;
+        if s_idx == 0 {
+            guard.rig_map = rig_map;
+            guard.cached_mesh = Arc::clone(&mesh_arc);
+        }
+        guard.slot_meshes[s_idx] = Some(Arc::clone(&mesh_arc));
+        guard.slot_hand_rigs[s_idx] = hand_rig.clone();
+        guard.pending_slot_ops[s_idx] = Some(PendingSlotOp::SetMesh {
+            mesh: mesh_arc,
+            hand_rig,
+        });
+        guard.render_requested = true;
+        ctx_ref.shared.wake.notify_one();
+        Ok(())
+    })
+}
+
+/// Clears scene slot `slot_idx` (`0..=3`) and resets any socket links targeting it.
+///
+/// # Safety
+/// `ctx` must be a live `FcContext` pointer.
+#[no_mangle]
+pub unsafe extern "C" fn fc_clear_slot(ctx: *mut FcContext, slot_idx: u32) -> FcStatus {
+    catch_status(ctx, || {
+        if ctx.is_null() {
+            return Err((FcStatus::ErrNullPtr, "ctx is null".into()));
+        }
+        let s_idx = slot_idx as usize;
+        if s_idx >= MAX_SCENE_SLOTS {
+            return Err((FcStatus::ErrInvalidArg, format!("slot_idx {slot_idx} out of range")));
+        }
+        // SAFETY: `ctx` verified non-null.
+        let ctx_ref = unsafe { &*ctx };
+        let mut guard = ctx_ref
+            .shared
+            .state
+            .lock()
+            .map_err(|_| (FcStatus::ErrPanicCaught, "state lock poisoned".into()))?;
+        guard
+            .controller
+            .clear_slot(s_idx)
+            .map_err(|e| (FcStatus::ErrInvalidArg, e.to_string()))?;
+        guard.slot_meshes[s_idx] = None;
+        guard.slot_hand_rigs[s_idx] = None;
+        guard.pending_slot_ops[s_idx] = Some(PendingSlotOp::Clear);
+        guard.render_requested = true;
+        ctx_ref.shared.wake.notify_one();
+        Ok(())
+    })
+}
+
+/// Sets local `position`, `rotation_deg`, and uniform `scale` for scene slot `0..=3`.
+///
+/// # Safety
+/// `ctx` must be a live `FcContext` pointer.
+#[no_mangle]
+pub unsafe extern "C" fn fc_set_slot_transform(
+    ctx: *mut FcContext,
+    slot_idx: u32,
+    pos_x: f32,
+    pos_y: f32,
+    pos_z: f32,
+    rot_x_deg: f32,
+    rot_y_deg: f32,
+    rot_z_deg: f32,
+    scale: f32,
+) -> FcStatus {
+    catch_status(ctx, || {
+        if ctx.is_null() {
+            return Err((FcStatus::ErrNullPtr, "ctx is null".into()));
+        }
+        let s_idx = slot_idx as usize;
+        if s_idx >= MAX_SCENE_SLOTS {
+            return Err((FcStatus::ErrInvalidArg, format!("slot_idx {slot_idx} out of range")));
+        }
+        // SAFETY: `ctx` verified non-null.
+        let ctx_ref = unsafe { &*ctx };
+        let mut guard = ctx_ref
+            .shared
+            .state
+            .lock()
+            .map_err(|_| (FcStatus::ErrPanicCaught, "state lock poisoned".into()))?;
+        guard
+            .controller
+            .set_slot_transform(
+                s_idx,
+                [pos_x, pos_y, pos_z],
+                [rot_x_deg, rot_y_deg, rot_z_deg],
+                scale,
+            )
+            .map_err(|e| (FcStatus::ErrInvalidArg, e.to_string()))?;
+        guard.render_requested = true;
+        ctx_ref.shared.wake.notify_one();
+        Ok(())
+    })
+}
+
+/// Attaches or detaches slot `0..=3` to/from a `HandSocketKind` (`0=None, 1=Palm, 2=Pinch`).
+///
+/// # Safety
+/// `ctx` must be a live `FcContext` pointer.
+#[no_mangle]
+pub unsafe extern "C" fn fc_set_slot_socket(
+    ctx: *mut FcContext,
+    slot_idx: u32,
+    socket_kind: u32,
+    host_slot_idx: i32,
+) -> FcStatus {
+    catch_status(ctx, || {
+        if ctx.is_null() {
+            return Err((FcStatus::ErrNullPtr, "ctx is null".into()));
+        }
+        let s_idx = slot_idx as usize;
+        if s_idx >= MAX_SCENE_SLOTS {
+            return Err((FcStatus::ErrInvalidArg, format!("slot_idx {slot_idx} out of range")));
+        }
+        let socket = HandSocketKind::from_u32(socket_kind)
+            .ok_or_else(|| (FcStatus::ErrInvalidArg, format!("invalid socket_kind {socket_kind}")))?;
+        let host = if host_slot_idx < 0 {
+            None
+        } else if (host_slot_idx as usize) < MAX_SCENE_SLOTS {
+            Some(host_slot_idx as u8)
+        } else {
+            return Err((
+                FcStatus::ErrInvalidArg,
+                format!("invalid host_slot_idx {host_slot_idx}"),
+            ));
+        };
+        // SAFETY: `ctx` verified non-null.
+        let ctx_ref = unsafe { &*ctx };
+        let mut guard = ctx_ref
+            .shared
+            .state
+            .lock()
+            .map_err(|_| (FcStatus::ErrPanicCaught, "state lock poisoned".into()))?;
+        guard
+            .controller
+            .set_slot_socket(s_idx, socket, host)
+            .map_err(|e| (FcStatus::ErrInvalidArg, e.to_string()))?;
+        guard.render_requested = true;
+        ctx_ref.shared.wake.notify_one();
+        Ok(())
+    })
+}
+
+/// Sets the active selected scene slot (`0..=3`).
+///
+/// # Safety
+/// `ctx` must be a live `FcContext` pointer.
+#[no_mangle]
+pub unsafe extern "C" fn fc_set_active_slot(ctx: *mut FcContext, slot_idx: u32) -> FcStatus {
+    catch_status(ctx, || {
+        if ctx.is_null() {
+            return Err((FcStatus::ErrNullPtr, "ctx is null".into()));
+        }
+        // SAFETY: `ctx` verified non-null.
+        let ctx_ref = unsafe { &*ctx };
+        let mut guard = ctx_ref
+            .shared
+            .state
+            .lock()
+            .map_err(|_| (FcStatus::ErrPanicCaught, "state lock poisoned".into()))?;
+        guard
+            .controller
+            .set_active_slot(slot_idx as usize)
+            .map_err(|e| (FcStatus::ErrInvalidArg, e.to_string()))?;
+        guard.render_requested = true;
+        ctx_ref.shared.wake.notify_one();
+        Ok(())
+    })
+}
+
+/// Sets the diegetic transform handle mode (`0=None, 1=Move, 2=Rotate, 3=Scale`).
+///
+/// # Safety
+/// `ctx` must be a live `FcContext` pointer.
+#[no_mangle]
+pub unsafe extern "C" fn fc_set_transform_mode(ctx: *mut FcContext, mode: u32) -> FcStatus {
+    catch_status(ctx, || {
+        if ctx.is_null() {
+            return Err((FcStatus::ErrNullPtr, "ctx is null".into()));
+        }
+        let parsed = TransformToolMode::from_u32(mode)
+            .ok_or_else(|| (FcStatus::ErrInvalidArg, format!("invalid transform mode {mode}")))?;
+        // SAFETY: `ctx` verified non-null.
+        let ctx_ref = unsafe { &*ctx };
+        let mut guard = ctx_ref
+            .shared
+            .state
+            .lock()
+            .map_err(|_| (FcStatus::ErrPanicCaught, "state lock poisoned".into()))?;
+        guard.controller.set_transform_mode(parsed);
+        if parsed == TransformToolMode::None {
+            guard.active_transform_axis = None;
+        }
+        guard.render_requested = true;
+        ctx_ref.shared.wake.notify_one();
+        Ok(())
+    })
+}
+
+/// Raycasts active 4-slot scene meshes and writes the hit slot (`0..=3`, or `-1` if none).
+///
+/// # Safety
+/// `ctx` and `out_slot_idx` must be valid pointers.
+#[no_mangle]
+pub unsafe extern "C" fn fc_pick_scene_slot(
+    ctx: *mut FcContext,
+    x_logical: f32,
+    y_logical: f32,
+    view_w: f32,
+    view_h: f32,
+    out_slot_idx: *mut i32,
+) -> FcStatus {
+    catch_status(ctx, || {
+        if ctx.is_null() || out_slot_idx.is_null() {
+            return Err((FcStatus::ErrNullPtr, "null pointer in fc_pick_scene_slot".into()));
+        }
+        if !x_logical.is_finite() || !y_logical.is_finite() || !view_w.is_finite() || !view_h.is_finite() {
+            return Err((FcStatus::ErrInvalidArg, "non-finite coords in fc_pick_scene_slot".into()));
+        }
+        // SAFETY: `ctx` verified non-null.
+        let ctx_ref = unsafe { &*ctx };
+        let mut guard = ctx_ref
+            .shared
+            .state
+            .lock()
+            .map_err(|_| (FcStatus::ErrPanicCaught, "state lock poisoned".into()))?;
+        let state_snap = guard.controller.state().clone();
+        let slot_worlds =
+            FormCoreEngine::resolve_slot_world_matrices_from_rigs(&state_snap, &guard.slot_hand_rigs);
+        let mesh_refs: [Option<&FormMesh>; MAX_SCENE_SLOTS] =
+            std::array::from_fn(|i| guard.slot_meshes[i].as_deref());
+        let picked = pick_scene_slot(
+            x_logical,
+            y_logical,
+            view_w,
+            view_h,
+            &state_snap,
+            &mesh_refs,
+            &slot_worlds,
+        );
+        if let Some(slot_u8) = picked {
+            let _ = guard.controller.set_active_slot(slot_u8 as usize);
+            guard.render_requested = true;
+            ctx_ref.shared.wake.notify_one();
+        }
+        // SAFETY: `out_slot_idx` verified non-null.
+        unsafe { *out_slot_idx = picked.map(|s| s as i32).unwrap_or(-1) };
+        Ok(())
+    })
+}
+
+/// Begins dragging a diegetic `Move / Rotate / Scale` axis handle (`0=X, 1=Y, 2=Z`, or `-1` on empty space).
+///
+/// # Safety
+/// `ctx` and `out_axis` must be valid pointers.
+#[no_mangle]
+pub unsafe extern "C" fn fc_transform_drag_begin(
+    ctx: *mut FcContext,
+    x_logical: f32,
+    y_logical: f32,
+    view_w: f32,
+    view_h: f32,
+    out_axis: *mut i32,
+) -> FcStatus {
+    catch_status(ctx, || {
+        if ctx.is_null() || out_axis.is_null() {
+            return Err((FcStatus::ErrNullPtr, "null pointer in fc_transform_drag_begin".into()));
+        }
+        if !x_logical.is_finite() || !y_logical.is_finite() || !view_w.is_finite() || !view_h.is_finite() {
+            return Err((FcStatus::ErrInvalidArg, "non-finite coords in fc_transform_drag_begin".into()));
+        }
+        // SAFETY: `ctx` verified non-null.
+        let ctx_ref = unsafe { &*ctx };
+        let mut guard = ctx_ref
+            .shared
+            .state
+            .lock()
+            .map_err(|_| (FcStatus::ErrPanicCaught, "state lock poisoned".into()))?;
+        let state_snap = guard.controller.state().clone();
+        let slot_worlds =
+            FormCoreEngine::resolve_slot_world_matrices_from_rigs(&state_snap, &guard.slot_hand_rigs);
+        let SharedState {
+            ref mut gizmo,
+            ref mut controller,
+            ..
+        } = *guard;
+        let axis = gizmo.begin_transform_drag_in_slots(
+            controller,
+            x_logical,
+            y_logical,
+            view_w,
+            view_h,
+            &slot_worlds,
+        );
+        guard.active_transform_axis = axis.map(|a| a as u8);
+        if axis.is_some() {
+            guard.render_requested = true;
+            ctx_ref.shared.wake.notify_one();
+        }
+        // SAFETY: `out_axis` verified non-null.
+        unsafe { *out_axis = axis.map(|a| a as i32).unwrap_or(-1) };
+        Ok(())
+    })
+}
+
+/// Continues an active diegetic transform drag (`shift_held` enables snapping).
+///
+/// # Safety
+/// `ctx` and `out_changed` must be valid pointers.
+#[no_mangle]
+pub unsafe extern "C" fn fc_transform_drag_move(
+    ctx: *mut FcContext,
+    x_logical: f32,
+    y_logical: f32,
+    view_w: f32,
+    view_h: f32,
+    shift_held: bool,
+    out_changed: *mut bool,
+) -> FcStatus {
+    catch_status(ctx, || {
+        if ctx.is_null() || out_changed.is_null() {
+            return Err((FcStatus::ErrNullPtr, "null pointer in fc_transform_drag_move".into()));
+        }
+        if !x_logical.is_finite() || !y_logical.is_finite() || !view_w.is_finite() || !view_h.is_finite() {
+            return Err((FcStatus::ErrInvalidArg, "non-finite coords in fc_transform_drag_move".into()));
+        }
+        // SAFETY: `ctx` verified non-null.
+        let ctx_ref = unsafe { &*ctx };
+        let mut guard = ctx_ref
+            .shared
+            .state
+            .lock()
+            .map_err(|_| (FcStatus::ErrPanicCaught, "state lock poisoned".into()))?;
+        let state_snap = guard.controller.state().clone();
+        let slot_worlds =
+            FormCoreEngine::resolve_slot_world_matrices_from_rigs(&state_snap, &guard.slot_hand_rigs);
+        let SharedState {
+            ref mut gizmo,
+            ref mut controller,
+            ..
+        } = *guard;
+        let changed = gizmo.update_transform_drag_in_slots(
+            controller,
+            x_logical,
+            y_logical,
+            view_w,
+            view_h,
+            &slot_worlds,
+            shift_held,
+        );
+        if changed {
+            guard.render_requested = true;
+            ctx_ref.shared.wake.notify_one();
+        }
+        // SAFETY: `out_changed` verified non-null.
+        unsafe { *out_changed = changed };
+        Ok(())
+    })
+}
+
+/// Ends an active diegetic transform drag and commits one coalesced Undo snapshot.
+///
+/// # Safety
+/// `ctx` must be live; `out_committed` may be null or writable.
+#[no_mangle]
+pub unsafe extern "C" fn fc_transform_drag_end(
+    ctx: *mut FcContext,
+    out_committed: *mut bool,
+) -> FcStatus {
+    catch_status(ctx, || {
+        if ctx.is_null() {
+            return Err((FcStatus::ErrNullPtr, "ctx is null".into()));
+        }
+        // SAFETY: `ctx` verified non-null.
+        let ctx_ref = unsafe { &*ctx };
+        let mut guard = ctx_ref
+            .shared
+            .state
+            .lock()
+            .map_err(|_| (FcStatus::ErrPanicCaught, "state lock poisoned".into()))?;
+        let SharedState {
+            ref mut gizmo,
+            ref mut controller,
+            ..
+        } = *guard;
+        let committed = gizmo.end_transform_drag(controller);
+        guard.active_transform_axis = None;
+        guard.render_requested = true;
+        ctx_ref.shared.wake.notify_one();
+        if !out_committed.is_null() {
+            // SAFETY: `out_committed` checked non-null.
+            unsafe { *out_committed = committed };
+        }
+        Ok(())
+    })
+}
+
+/// Applies a UTF-8 `HandPoseState` JSON onto the active rig and marks dirty.
+///
+/// # Safety
+/// `ctx` and `json_utf8` must be valid pointers.
+#[no_mangle]
+pub unsafe extern "C" fn fc_set_hand_pose_json(
+    ctx: *mut FcContext,
+    json_utf8: *const c_char,
+    json_len: usize,
+) -> FcStatus {
+    catch_status(ctx, || {
+        if ctx.is_null() || json_utf8.is_null() {
+            return Err((FcStatus::ErrNullPtr, "null pointer in fc_set_hand_pose_json".into()));
+        }
+        let s = if json_len == 0 {
+            // SAFETY: `json_utf8` NUL-terminated when `json_len == 0`.
+            unsafe { read_c_str(json_utf8)? }
+        } else {
+            if json_len > isize::MAX as usize {
+                return Err((FcStatus::ErrInvalidArg, "json_len exceeds isize::MAX".into()));
+            }
+            // SAFETY: `json_utf8` readable for `json_len` bytes.
+            let slice = unsafe { std::slice::from_raw_parts(json_utf8.cast::<u8>(), json_len) };
+            std::str::from_utf8(slice)
+                .map_err(|_| (FcStatus::ErrInvalidUtf8, "invalid UTF-8 JSON".into()))?
+        };
+        let pose: HandPoseState =
+            serde_json::from_str(s).map_err(|e| (FcStatus::ErrJsonParse, e.to_string()))?;
+        pose.validate()
+            .map_err(|e| (FcStatus::ErrInvalidArg, e.to_string()))?;
+        // SAFETY: `ctx` verified non-null.
+        let ctx_ref = unsafe { &*ctx };
+        let mut guard = ctx_ref
+            .shared
+            .state
+            .lock()
+            .map_err(|_| (FcStatus::ErrPanicCaught, "state lock poisoned".into()))?;
+        guard.controller.push_undo_checkpoint();
+        guard.controller.state_mut().asset.hand_pose = pose;
+        guard.render_requested = true;
+        ctx_ref.shared.wake.notify_one();
+        Ok(())
+    })
+}
+
+/// Serializes the active `HandPoseState` as UTF-8 JSON into `out_buf`.
+///
+/// # Safety
+/// `ctx` must be live; `out_buf` and `out_written` validated in `write_utf8_buf`.
+#[no_mangle]
+pub unsafe extern "C" fn fc_get_hand_pose_json(
+    ctx: *const FcContext,
+    out_buf: *mut c_char,
+    buf_len: usize,
+    out_written: *mut usize,
+) -> FcStatus {
+    catch_status(ctx, || {
+        if ctx.is_null() {
+            return Err((FcStatus::ErrNullPtr, "ctx is null".into()));
+        }
+        // SAFETY: `ctx` verified non-null.
+        let ctx_ref = unsafe { &*ctx };
+        let json = {
+            let guard = ctx_ref
+                .shared
+                .state
+                .lock()
+                .map_err(|_| (FcStatus::ErrPanicCaught, "state lock poisoned".into()))?;
+            serde_json::to_string(&guard.controller.state().asset.hand_pose)
+                .map_err(|e| (FcStatus::ErrJsonParse, e.to_string()))?
+        };
+        // SAFETY: Buffer validation inside `write_utf8_buf`.
+        unsafe { write_utf8_buf(&json, out_buf, buf_len, out_written) }
+    })
+}
+
+/// Applies one of the 8 built-in hand presets (`relaxed`, `open`, `fist`, `point`, `pinch`, `peace`, `grasp`, `cup`).
+///
+/// # Safety
+/// `ctx` and `preset_id_utf8` must be valid pointers.
+#[no_mangle]
+pub unsafe extern "C" fn fc_apply_hand_preset(
+    ctx: *mut FcContext,
+    preset_id_utf8: *const c_char,
+) -> FcStatus {
+    catch_status(ctx, || {
+        if ctx.is_null() {
+            return Err((FcStatus::ErrNullPtr, "ctx is null".into()));
+        }
+        // SAFETY: `preset_id_utf8` validated inside `read_c_str`.
+        let preset_id = unsafe { read_c_str(preset_id_utf8)? };
+        // SAFETY: `ctx` verified non-null.
+        let ctx_ref = unsafe { &*ctx };
+        let mut guard = ctx_ref
+            .shared
+            .state
+            .lock()
+            .map_err(|_| (FcStatus::ErrPanicCaught, "state lock poisoned".into()))?;
+        guard.controller.push_undo_checkpoint();
+        guard
+            .controller
+            .state_mut()
+            .asset
+            .hand_pose
+            .apply_preset(preset_id)
+            .map_err(|e| (FcStatus::ErrInvalidArg, e.to_string()))?;
+        guard.render_requested = true;
+        ctx_ref.shared.wake.notify_one();
+        Ok(())
+    })
+}
+
+/// Direct 1D finger drag (`finger_idx` `0..=4`, normal drag = Curl, `shift_held` = Splay/Opposition).
+///
+/// # Safety
+/// `ctx` must be a live `FcContext` pointer.
+#[no_mangle]
+pub unsafe extern "C" fn fc_hand_finger_drag(
+    ctx: *mut FcContext,
+    finger_idx: u32,
+    delta_y: f32,
+    shift_held: bool,
+) -> FcStatus {
+    catch_status(ctx, || {
+        if ctx.is_null() {
+            return Err((FcStatus::ErrNullPtr, "ctx is null".into()));
+        }
+        let finger = HandFinger::from_u8(finger_idx as u8)
+            .ok_or_else(|| (FcStatus::ErrInvalidArg, format!("invalid finger_idx {finger_idx}")))?;
+        // SAFETY: `ctx` verified non-null.
+        let ctx_ref = unsafe { &*ctx };
+        let mut guard = ctx_ref
+            .shared
+            .state
+            .lock()
+            .map_err(|_| (FcStatus::ErrPanicCaught, "state lock poisoned".into()))?;
+        guard.controller.push_undo_checkpoint();
+        apply_finger_drag(
+            &mut guard.controller.state_mut().asset.hand_pose,
+            finger,
+            delta_y,
+            shift_held,
+        )
+        .map_err(|e| (FcStatus::ErrInvalidArg, e.to_string()))?;
+        guard.render_requested = true;
+        ctx_ref.shared.wake.notify_one();
+        Ok(())
+    })
+}
+
+/// Atomically saves the active `HandPoseState` to `<data_dir>/hand_poses/<uuid>.json`.
+///
+/// # Safety
+/// `ctx` and `name_utf8` must be valid; `out_id_buf` must be null or writable for `out_cap` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn fc_save_custom_hand_pose(
+    ctx: *mut FcContext,
+    name_utf8: *const c_char,
+    out_id_buf: *mut c_char,
+    out_cap: usize,
+) -> FcStatus {
+    catch_status(ctx, || {
+        if ctx.is_null() {
+            return Err((FcStatus::ErrNullPtr, "ctx is null".into()));
+        }
+        // SAFETY: `name_utf8` validated inside `read_c_str`.
+        let name = unsafe { read_c_str(name_utf8)? };
+        if !out_id_buf.is_null() && out_cap < 37 {
+            return Err((
+                FcStatus::ErrBufferTooSmall,
+                format!("out_id_buf capacity {out_cap} < 37"),
+            ));
+        }
+        // SAFETY: `ctx` verified non-null.
+        let ctx_ref = unsafe { &*ctx };
+        let (store, pose) = {
+            let guard = ctx_ref
+                .shared
+                .state
+                .lock()
+                .map_err(|_| (FcStatus::ErrPanicCaught, "state lock poisoned".into()))?;
+            (
+                guard.hand_pose_store.clone(),
+                guard.controller.state().asset.hand_pose.clone(),
+            )
+        };
+        let saved = store
+            .save_atomic(name, &pose)
+            .map_err(|e| (FcStatus::ErrInvalidArg, e.to_string()))?;
+        if !out_id_buf.is_null() {
+            // SAFETY: `out_id_buf` checked non-null and >= 37 bytes.
+            unsafe { write_utf8_buf(&saved.id, out_id_buf, out_cap, std::ptr::null_mut())? };
+        }
+        Ok(())
+    })
+}
+
+/// Lists all saved custom hand poses from `<data_dir>/hand_poses/` as a UTF-8 JSON array.
+///
+/// # Safety
+/// `ctx` must be live; `out_buf` and `out_written` validated in `write_utf8_buf`.
+#[no_mangle]
+pub unsafe extern "C" fn fc_list_custom_hand_poses_json(
+    ctx: *const FcContext,
+    out_buf: *mut c_char,
+    buf_len: usize,
+    out_written: *mut usize,
+) -> FcStatus {
+    catch_status(ctx, || {
+        if ctx.is_null() {
+            return Err((FcStatus::ErrNullPtr, "ctx is null".into()));
+        }
+        // SAFETY: `ctx` verified non-null.
+        let ctx_ref = unsafe { &*ctx };
+        let store = {
+            let guard = ctx_ref
+                .shared
+                .state
+                .lock()
+                .map_err(|_| (FcStatus::ErrPanicCaught, "state lock poisoned".into()))?;
+            guard.hand_pose_store.clone()
+        };
+        let list = store
+            .list()
+            .map_err(|e| (FcStatus::ErrIo, e.to_string()))?;
+        let json = serde_json::to_string(&list)
+            .map_err(|e| (FcStatus::ErrJsonParse, e.to_string()))?;
+        // SAFETY: Buffer validation inside `write_utf8_buf`.
+        unsafe { write_utf8_buf(&json, out_buf, buf_len, out_written) }
+    })
+}
+
+/// Deletes a saved custom hand pose by ID from `<data_dir>/hand_poses/`.
+///
+/// # Safety
+/// `ctx` and `pose_id_utf8` must be valid pointers.
+#[no_mangle]
+pub unsafe extern "C" fn fc_delete_custom_hand_pose(
+    ctx: *mut FcContext,
+    pose_id_utf8: *const c_char,
+) -> FcStatus {
+    catch_status(ctx, || {
+        if ctx.is_null() {
+            return Err((FcStatus::ErrNullPtr, "ctx is null".into()));
+        }
+        // SAFETY: `pose_id_utf8` validated inside `read_c_str`.
+        let pose_id = unsafe { read_c_str(pose_id_utf8)? };
+        // SAFETY: `ctx` verified non-null.
+        let ctx_ref = unsafe { &*ctx };
+        let store = {
+            let guard = ctx_ref
+                .shared
+                .state
+                .lock()
+                .map_err(|_| (FcStatus::ErrPanicCaught, "state lock poisoned".into()))?;
+            guard.hand_pose_store.clone()
+        };
+        store
+            .delete(pose_id)
+            .map_err(|e| (FcStatus::ErrIo, e.to_string()))?;
         Ok(())
     })
 }

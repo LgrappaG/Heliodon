@@ -171,6 +171,35 @@ def test_headless_347x513_and_wave2_ergonomics() -> None:
             assert abs(az_f - az_r) > 60.0
             bridge.clear_ref_photo()
 
+            # Wave 2: 4-Slot Scene, Socketed Prop, Diegetic Transform, Hand Rig & Custom Poses
+            bridge.load_slot_builtin_asset(0, "model1")
+            bridge.load_slot_builtin_asset(1, "hand_right")
+            bridge.load_slot_builtin_asset(2, "prop_pen")
+            bridge.set_slot_transform(1, (0.55, 0.0, 0.0), (0.0, 15.0, 0.0), 0.9)
+            bridge.set_slot_socket(2, 2, 1)  # Pinch on Slot 1
+            bridge.apply_hand_preset("pinch")
+            bridge.hand_finger_drag(1, 0.15, shift_held=False)
+            pose_dict = bridge.get_hand_pose()
+            pose_dict["mirror_left"] = True
+            bridge.set_hand_pose(pose_dict)
+            assert bridge.get_hand_pose()["mirror_left"] is True
+
+            saved_pose_id = bridge.save_custom_hand_pose("Krita Smoke Pinch")
+            listed_poses = bridge.list_custom_hand_poses()
+            assert any(p["id"] == saved_pose_id for p in listed_poses)
+            bridge.delete_custom_hand_pose(saved_pose_id)
+
+            bridge.set_active_slot(1)
+            bridge.set_transform_mode(1)  # Move
+            picked = bridge.pick_scene_slot(173.0, 256.0, 347.0, 513.0)
+            assert picked in (-1, 0, 1, 2)
+            _axis = bridge.transform_drag_begin(173.0, 256.0, 347.0, 513.0)
+            _changed = bridge.transform_drag_move(190.0, 250.0, 347.0, 513.0, shift_held=True)
+            _committed = bridge.transform_drag_end()
+            bridge.set_transform_mode(0)
+            bridge.clear_slot(2)
+            bridge.clear_slot(1)
+
 
 if __name__ == "__main__":
     test_header_symbol_parity()

@@ -617,8 +617,8 @@ button:active:not(:disabled):not(.pro-scrub-val):not(.no-press-scale) {
   display: flex;
   flex-wrap: nowrap;
   align-items: center;
-  gap: 4px;
-  padding: 4px 6px;
+  gap: 2px;
+  padding: 4px 5px;
   border-radius: var(--radius-panel);
   background: color-mix(in srgb, var(--bg-surface) 92%, transparent);
   border: 1px solid var(--border-hairline);
@@ -639,18 +639,22 @@ button:active:not(:disabled):not(.pro-scrub-val):not(.no-press-scale) {
   flex-shrink: 0;
 }
 
+.hud-floating-bar .seg-btn {
+  padding: 0 6px;
+}
+
 .hud-btn {
   height: 26px;
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  padding: 0 8px;
+  gap: 4px;
+  padding: 0 5px;
   border-radius: var(--radius-control);
   border: 1px solid transparent;
   background: transparent;
   color: var(--text-secondary);
   font-family: var(--font-sans);
-  font-size: 11.5px;
+  font-size: 11px;
   font-weight: 500;
   white-space: nowrap;
   cursor: pointer;
@@ -673,7 +677,7 @@ button:active:not(:disabled):not(.pro-scrub-val):not(.no-press-scale) {
   width: 1px;
   height: 16px;
   background: var(--border-hairline);
-  margin: 0 2px;
+  margin: 0 1px;
   flex-shrink: 0;
 }
 
@@ -3010,4 +3014,194 @@ button:active:not(:disabled):not(.pro-scrub-val):not(.no-press-scale) {
   .viewport-toast {
     animation: none;
   }
+}
+
+/* Wave 2: 4-Slot Scene Strip, Hand Sockets, Transform Mode & Custom Poses */
+.slot-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 4px;
+}
+
+.slot-chip {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--hairline-alpha);
+  background: var(--bg-input);
+  transition: border-color var(--dur-fast) ease, background-color var(--dur-fast) ease;
+}
+
+.slot-chip.is-empty {
+  border-style: dashed;
+  background: transparent;
+}
+
+.slot-chip.is-active {
+  border-color: var(--accent-primary);
+  background: var(--accent-soft);
+}
+
+.slot-chip-btn {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 5px;
+  border: none;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 10.5px;
+  font-weight: 500;
+  cursor: pointer;
+  text-align: left;
+}
+
+.slot-chip-num {
+  flex: 0 0 auto;
+  font-size: 10px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+}
+
+.slot-chip.is-active .slot-chip-num {
+  color: var(--text-primary);
+}
+
+.slot-chip-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.slot-chip-clear {
+  flex: 0 0 auto;
+  width: 16px;
+  height: 20px;
+  padding: 0;
+  border: none;
+  border-left: 1px solid var(--hairline-alpha);
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.slot-chip-clear:hover {
+  color: var(--text-primary);
+}
+
+.slot-transform-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--hairline-alpha);
+}
+
+.slot-xyz-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 4px;
+}
+
+.socket-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 4px;
+}
+
+.transform-seg {
+  display: inline-flex;
+  align-items: center;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--hairline-alpha);
+  background: var(--bg-input);
+  overflow: hidden;
+}
+
+.transform-seg-btn {
+  border: none;
+  border-right: 1px solid var(--hairline-alpha);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 500;
+  padding: 3px 7px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.transform-seg-btn:last-child {
+  border-right: none;
+}
+
+.transform-seg-btn:hover {
+  color: var(--text-primary);
+  background: var(--bg-hover);
+}
+
+.transform-seg-btn.is-active {
+  background: var(--accent-soft);
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.hand-sub-divider {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--hairline-alpha);
+}
+
+.custom-pose-save-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.custom-pose-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  max-height: 150px;
+  overflow-y: auto;
+}
+
+.custom-pose-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 4px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--hairline-alpha);
+  background: var(--bg-input);
+}
+
+.custom-pose-apply-btn {
+  flex: 1 1 auto;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 11px;
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+  padding: 2px 2px;
+}
+
+.custom-pose-apply-btn:hover {
+  color: var(--accent-primary);
 }

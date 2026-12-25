@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 import tempfile
@@ -780,6 +781,143 @@ def test_wave1b_turn2_krita_guides_320px_and_non_head_guard() -> None:
 
             all_labels = [lbl.text().lower() for lbl in docker.findChildren(QLabel)]
             assert not any("diptych" in t or "underlay" in t or "pin h" in t for t in all_labels)
+        finally:
+            if docker is not None:
+                docker.close()
+                docker._shutdown_bridge()
+            if prev_appdata is None:
+                os.environ.pop("APPDATA", None)
+            else:
+                os.environ["APPDATA"] = prev_appdata
+
+
+def test_wave2_krita_320px_hand_rig_parity() -> None:
+    app = _app()
+    from krita_heliodon.qt_compat import QLabel
+
+    prev_appdata = os.environ.get("APPDATA")
+    with tempfile.TemporaryDirectory(prefix="heliodon_wave2_krita_rig_") as tmp_dir:
+        os.environ["APPDATA"] = tmp_dir
+        docker: HeliodonDocker | None = None
+        try:
+            docker = HeliodonDocker()
+            docker.resize(320, 680)
+            docker.show()
+            app.processEvents()
+
+            docker._on_select_asset("hand_right")
+            docker._sheet.set_detent("expanded", docker._stage.height(), animate=False)
+            app.processEvents()
+
+            # Simple mode: Hand Pose controls visible and within 320px
+            assert docker._sheet._s_hand_box.isVisibleTo(docker._sheet)
+            assert docker._sheet._simple_scroll.widget().minimumSizeHint().width() <= 320
+
+            # Switch to Advanced -> Rig tab: 8 presets, macros, finger selector, prop, custom poses
+            docker._toggle_ui_mode()
+            docker._sheet.set_active_tab("rig")
+            app.processEvents()
+
+            assert docker._sheet._r_hand_box.isVisibleTo(docker._sheet)
+            assert not docker._sheet._r_head_box.isVisibleTo(docker._sheet)
+            assert len(docker._sheet._r_hand_preset_btns) == 8
+            assert len(docker._sheet._r_part_btns) == 6
+            assert set(docker._sheet._r_prop_btns.keys()) == {
+                "none",
+                "prop_pen",
+                "prop_sphere",
+                "prop_cup",
+            }
+
+            # Apply preset, hold prop, save & apply & delete custom pose
+            docker._sheet._r_hand_preset_btns["pinch"].click()
+            app.processEvents()
+            docker._sheet._r_prop_btns["prop_pen"].click()
+            app.processEvents()
+            st = docker._bridge.export_state()
+            assert any(
+                sl.get("enabled") and sl.get("asset_id") == "prop_pen"
+                for sl in st.get("scene_slots", [])
+            )
+
+            docker._on_save_custom_hand_pose("Brush Hold")
+            app.processEvents()
+            assert len(docker._cached_custom_hand_poses) == 1
+            pose_id = str(docker._cached_custom_hand_poses[0]["id"])
+            docker._on_apply_custom_hand_pose(pose_id)
+            app.processEvents()
+            docker._on_delete_custom_hand_pose(pose_id)
+            app.processEvents()
+            assert len(docker._cached_custom_hand_poses) == 0
+
+            # Verify 320px budget on Rig and all Adv tabs (no forbidden labels)
+            for tab_id, page_layout in docker._sheet._tab_pages.items():
+                pw = page_layout.parentWidget()
+                assert pw is not None
+                assert pw.minimumSizeHint().width() <= 320, f"Tab {tab_id} overflowed 320px"
+            all_labels = [lbl.text().lower() for lbl in docker.findChildren(QLabel)]
+            assert not any("diptych" in t or "underlay" in t or "pin h" in t for t in all_labels)
+        finally:
+            if docker is not None:
+                docker.close()
+                docker._shutdown_bridge()
+            if prev_appdata is None:
+                os.environ.pop("APPDATA", None)
+            else:
+                os.environ["APPDATA"] = prev_appdata
+
+
+def test_wave2_krita_atelier_bridge_atomic_rename_and_loop_free() -> None:
+    app = _app()
+    prev_appdata = os.environ.get("APPDATA")
+    with tempfile.TemporaryDirectory(prefix="heliodon_wave2_bridge_") as tmp_dir:
+        os.environ["APPDATA"] = tmp_dir
+        docker: HeliodonDocker | None = None
+        try:
+            docker = HeliodonDocker()
+            docker.resize(320, 680)
+            docker.show()
+            app.processEvents()
+
+            # Verify parent directory watch is registered rather than session.json file directly
+            assert str(docker._data_dir) in docker._watcher.directories()
+            assert not docker._watcher.files()
+
+            # Enable Atelier Bridge -> mutate stamps source_app="krita_docker"
+            docker._on_state_patch(
+                lambda s: {
+                    **s,
+                    "sync_meta": {**s.get("sync_meta", {}), "live_sync_enabled": True},
+                },
+                False,
+            )
+            app.processEvents()
+            sess_path = docker._data_dir / "session.json"
+            assert sess_path.is_file()
+            written = json.loads(sess_path.read_text(encoding="utf-8"))
+            assert written["sync_meta"]["source_app"] == "krita_docker"
+
+            # Self-written update must NOT echo back
+            assert docker._session_bridge.check_and_apply_remote() is None
+
+            # Simulated PC atomic rename (.tmp -> session.json) with newer revision applies cleanly
+            remote_state = docker._bridge.export_state()
+            remote_state["sync_meta"]["source_app"] = "desktop_pc"
+            remote_state["sync_meta"]["revision"] = int(remote_state["sync_meta"].get("revision", 0)) + 25
+            remote_state["camera"]["yaw_deg"] = 67.5
+            tmp_session = docker._data_dir / "session.json.tmp"
+            tmp_session.write_text(json.dumps(remote_state, indent=2), encoding="utf-8")
+            os.replace(tmp_session, sess_path)
+
+            src = docker._session_bridge.check_and_apply_remote()
+            assert src == "desktop_pc"
+            applied = docker._bridge.export_state()
+            assert abs(float(applied["camera"]["yaw_deg"]) - 67.5) < 0.05
+
+            # Hiding docker disarms watchers cleanly (0% idle)
+            docker.hide()
+            app.processEvents()
+            assert len(docker._watcher.directories()) == 0
         finally:
             if docker is not None:
                 docker.close()

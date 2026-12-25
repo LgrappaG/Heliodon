@@ -7,6 +7,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use bytemuck::bytes_of;
+use glam::{Mat3, Mat4, Vec3};
 use wgpu::{
     Adapter, AddressMode, BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayout,
     BindGroupLayoutDescriptor, BindGroupLayoutEntry, BindingResource, BindingType, BlendState,
@@ -29,7 +30,10 @@ use wgpu::TexelCopyBufferInfo;
 
 use crate::capability::{probe_adapter_tier, SurfaceTargetProfile, TierConfig};
 use crate::color::{linear_srgb_to_oklab_l, srgb_to_linear};
-use crate::guides::{build_guide_vertices, GuideVertex};
+use crate::guides::{build_guide_vertices_with_slots, GuideVertex};
+use crate::hand_rig::{
+    compute_hand_socket_transform, evaluate_hand_rig, prop_socket_local_transform, HandRigSkeleton,
+};
 use crate::hdri::{
     build_prefiltered_ibl, cached_procedural_ibl, pack_hdr_rgba16f, pack_hdr_rgba8_tier2,
     PrefilteredIbl,
@@ -40,8 +44,9 @@ use crate::png_card::{encode_rgba8_png_with_state, resolve_contact_sheet_cameras
 use crate::procedural::{generate_ground_plane, generate_procedural, generate_shadow_blocker};
 use crate::sss_lut::{cached_penner_sss_lut, SSS_LUT_HEIGHT, SSS_LUT_WIDTH};
 use crate::state::{
-    viewport_3d_rect, GoboMode, HdriSource, HeliodonState, PerspectiveGridMode, ProjectionMode,
-    RefViewMode, StateController,
+    viewport_3d_rect, GoboMode, HandSocketKind, HdriSource, HeliodonState, PerspectiveGridMode,
+    ProjectionMode, RefViewMode, StateController, TransformToolMode, TurntableDeg,
+    MAX_SCENE_SLOTS,
 };
 use crate::textures::{
     build_gobo_mip_chain_from_png, build_matcap_mip_chain_from_png, cached_builtin_gobo,
@@ -49,9 +54,10 @@ use crate::textures::{
 };
 use crate::uniforms::{
     CameraUniforms, GizmoUniforms, GuideUniforms, LightRigUniforms, MaterialUniforms,
-    PostProcessUniforms, SkinningUniforms, GUIDE_PASS_BACK, GUIDE_PASS_FRONT,
-    MATERIAL_FLAG_GROUND_PLANE, MATERIAL_PRESET_MATTE_CLAY, POST_OVERLAY_GIZMOS_ACTIVE,
-    SKIN_FLAG_MIRROR_X,
+    PostProcessUniforms, SkinningUniforms, SlotTransformUniforms, GUIDE_PASS_BACK,
+    GUIDE_PASS_FRONT, MATERIAL_FLAG_GROUND_PLANE, MATERIAL_PRESET_MATTE_CLAY,
+    POST_OVERLAY_GIZMOS_ACTIVE, SKIN_FLAG_MIRROR_X, SLOT_FLAG_MIRROR_X, SLOT_FLAG_MULTI_ACTIVE,
+    SLOT_FLAG_SELECTED, SLOT_FLAG_SKINNED,
 };
 
 const SHADOW_WGSL: &str = include_str!("../shaders/shadow.wgsl");
@@ -321,13 +327,57 @@ struct RenderTargets {
     ref_tex_generation: u64,
 }
 
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf29ce484222325_u64;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn mat4_normal_matrix(world: Mat4) -> [[f32; 4]; 4] {
+    let m3 = Mat3::from_mat4(world);
+    if m3.determinant().abs() < 1e-8 || !m3.is_finite() {
+        return crate::uniforms::IDENTITY_MAT4;
+    }
+    let inv_t = m3.inverse().transpose();
+    if !inv_t.is_finite() {
+        return crate::uniforms::IDENTITY_MAT4;
+    }
+    Mat4::from_mat3(inv_t).to_cols_array_2d()
+}
+
+fn merge_bounding_spheres(acc: Option<(Vec3, f32)>, c: Vec3, r: f32) -> (Vec3, f32) {
+    let Some((c0, r0)) = acc else {
+        return (c, r);
+    };
+    let d = c - c0;
+    let dist = d.length();
+    if dist + r <= r0 {
+        return (c0, r0);
+    }
+    if dist + r0 <= r {
+        return (c, r);
+    }
+    let new_r = 0.5 * (dist + r0 + r);
+    let new_c = if dist > 1e-6 {
+        c0 + d * ((new_r - r0) / dist)
+    } else {
+        c0
+    };
+    (new_c, new_r)
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct ShadowPassKey {
-    mesh_generation: u64,
+    slot_generations: [u64; MAX_SCENE_SLOTS],
+    slot_enabled_mask: u8,
+    slot_xform_hashes: [u64; MAX_SCENE_SLOTS],
+    slot_skin_hashes: [u64; MAX_SCENE_SLOTS],
     ground_plane_enabled: bool,
     key_casts_shadow: bool,
     key_light_view_proj: [u8; 64],
-    skinning: [u8; 2064],
     blocker_enabled: bool,
     blocker_key: Option<(i32, i32, i32)>,
     shadow_map_size: u32,
@@ -335,7 +385,10 @@ struct ShadowPassKey {
 
 #[derive(Clone, PartialEq, Eq)]
 struct ForwardPassKey {
-    mesh_generation: u64,
+    slot_generations: [u64; MAX_SCENE_SLOTS],
+    slot_enabled_mask: u8,
+    slot_xform_bytes: [[u8; 144]; MAX_SCENE_SLOTS],
+    slot_skin_hashes: [u64; MAX_SCENE_SLOTS],
     ground_plane_enabled: bool,
     shadow_pass_version: u64,
     hdri_source_key: (bool, usize, u64),
@@ -344,7 +397,6 @@ struct ForwardPassKey {
     cam_bytes: [u8; 256],
     rig_bytes: [u8; 528],
     mat_bytes: [u8; 96],
-    skin_bytes: [u8; 2064],
     width: u32,
     height: u32,
     vp_3d: (u32, u32, u32, u32),
@@ -354,6 +406,10 @@ struct ForwardPassKey {
 #[derive(Clone, PartialEq, Eq)]
 struct GuideCacheKey {
     asset_id: String,
+    active_slot: u8,
+    slot_worlds_bits: [[u32; 16]; MAX_SCENE_SLOTS],
+    transform_mode: u32,
+    active_transform_axis: Option<u8>,
     turntable_bits: [u32; 3],
     loomis_enabled: bool,
     loomis_offset_y_bits: u32,
@@ -397,13 +453,16 @@ pub struct FormCoreEngine {
     camera_buf: Buffer,
     light_rig_buf: Buffer,
     material_buf: Buffer,
-    skinning_buf: Buffer,
+    slot_skinning_bufs: [Buffer; MAX_SCENE_SLOTS],
+    slot_xform_bufs: [Buffer; MAX_SCENE_SLOTS],
     post_buf: Buffer,
 
     #[allow(dead_code)]
     ground_material_buf: Buffer,
     #[allow(dead_code)]
     identity_skin_buf: Buffer,
+    #[allow(dead_code)]
+    identity_xform_buf: Buffer,
     gizmo_front_buf: Buffer,
     gizmo_back_buf: Buffer,
     #[allow(dead_code)]
@@ -411,7 +470,7 @@ pub struct FormCoreEngine {
     #[allow(dead_code)]
     guide_back_buf: Buffer,
 
-    scene_bg: BindGroup,
+    slot_scene_bgs: [BindGroup; MAX_SCENE_SLOTS],
     ground_scene_bg: BindGroup,
     lighting_tex_bgl: BindGroupLayout,
     ibl_views: [Option<(TextureView, TextureView)>; 4],
@@ -454,9 +513,10 @@ pub struct FormCoreEngine {
     guide_pipeline_back: RenderPipeline,
     resolve_pipeline: RenderPipeline,
 
-    cpu_mesh: Arc<FormMesh>,
-    mesh: MeshBuffers,
-    mesh_generation: u64,
+    slot_cpu_meshes: [Option<Arc<FormMesh>>; MAX_SCENE_SLOTS],
+    slot_meshes: [Option<MeshBuffers>; MAX_SCENE_SLOTS],
+    slot_hand_rigs: [Option<Arc<HandRigSkeleton>>; MAX_SCENE_SLOTS],
+    slot_generations: [u64; MAX_SCENE_SLOTS],
     shadow_view_generation: u64,
     custom_hdri_generation: u64,
     custom_gobo_generation: u64,
@@ -467,12 +527,14 @@ pub struct FormCoreEngine {
     blocker_key: Option<(i32, i32, i32)>,
     guide_vbuf: Option<(Buffer, usize)>,
     guide_vbuf_count: u32,
+    active_transform_axis: Option<u8>,
     last_guide_key: Option<GuideCacheKey>,
     last_cam_u: Option<[u8; 256]>,
     last_rig_u: Option<[u8; 528]>,
     last_mat_u: Option<[u8; 96]>,
     last_post_u: Option<[u8; 128]>,
-    last_skinning: Option<SkinningUniforms>,
+    last_slot_skinning: [Option<SkinningUniforms>; MAX_SCENE_SLOTS],
+    last_slot_xform: [Option<[u8; 144]>; MAX_SCENE_SLOTS],
     last_shadow_key: Option<ShadowPassKey>,
     last_forward_key: Option<Box<ForwardPassKey>>,
     targets: Option<RenderTargets>,
@@ -603,8 +665,18 @@ impl FormCoreEngine {
             create_uniform_buf("light-rig-uniforms", std::mem::size_of::<LightRigUniforms>());
         let material_buf =
             create_uniform_buf("material-uniforms", std::mem::size_of::<MaterialUniforms>());
-        let skinning_buf =
-            create_uniform_buf("skinning-uniforms", std::mem::size_of::<SkinningUniforms>());
+        let slot_skinning_bufs: [Buffer; MAX_SCENE_SLOTS] = std::array::from_fn(|i| {
+            create_uniform_buf(
+                &format!("slot-skinning-uniforms-{i}"),
+                std::mem::size_of::<SkinningUniforms>(),
+            )
+        });
+        let slot_xform_bufs: [Buffer; MAX_SCENE_SLOTS] = std::array::from_fn(|i| {
+            create_uniform_buf(
+                &format!("slot-xform-uniforms-{i}"),
+                std::mem::size_of::<SlotTransformUniforms>(),
+            )
+        });
         let post_buf = create_uniform_buf(
             "post-process-uniforms",
             std::mem::size_of::<PostProcessUniforms>(),
@@ -616,6 +688,10 @@ impl FormCoreEngine {
         let identity_skin_buf = create_uniform_buf(
             "identity-skinning-uniforms",
             std::mem::size_of::<SkinningUniforms>(),
+        );
+        let identity_xform_buf = create_uniform_buf(
+            "identity-xform-uniforms",
+            std::mem::size_of::<SlotTransformUniforms>(),
         );
         let gizmo_front_buf = create_uniform_buf(
             "gizmo-front-uniforms",
@@ -655,6 +731,14 @@ impl FormCoreEngine {
         queue.write_buffer(&ground_material_buf, 0, bytes_of(&ground_mat));
         let identity_skin = SkinningUniforms::default();
         queue.write_buffer(&identity_skin_buf, 0, bytes_of(&identity_skin));
+        let identity_xform = SlotTransformUniforms::default();
+        queue.write_buffer(&identity_xform_buf, 0, bytes_of(&identity_xform));
+        for buf in &slot_skinning_bufs {
+            queue.write_buffer(buf, 0, bytes_of(&identity_skin));
+        }
+        for buf in &slot_xform_bufs {
+            queue.write_buffer(buf, 0, bytes_of(&identity_xform));
+        }
 
         let scene_bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
             label: Some("scene-bgl"),
@@ -699,30 +783,46 @@ impl FormCoreEngine {
                     },
                     count: None,
                 },
+                BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: ShaderStages::VERTEX_FRAGMENT,
+                    ty: BindingType::Buffer {
+                        ty: BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
 
-        let scene_bg = device.create_bind_group(&BindGroupDescriptor {
-            label: Some("scene-bg"),
-            layout: &scene_bgl,
-            entries: &[
-                BindGroupEntry {
-                    binding: 0,
-                    resource: camera_buf.as_entire_binding(),
-                },
-                BindGroupEntry {
-                    binding: 1,
-                    resource: light_rig_buf.as_entire_binding(),
-                },
-                BindGroupEntry {
-                    binding: 2,
-                    resource: material_buf.as_entire_binding(),
-                },
-                BindGroupEntry {
-                    binding: 3,
-                    resource: skinning_buf.as_entire_binding(),
-                },
-            ],
+        let slot_scene_bgs: [BindGroup; MAX_SCENE_SLOTS] = std::array::from_fn(|i| {
+            device.create_bind_group(&BindGroupDescriptor {
+                label: Some(&format!("slot-scene-bg-{i}")),
+                layout: &scene_bgl,
+                entries: &[
+                    BindGroupEntry {
+                        binding: 0,
+                        resource: camera_buf.as_entire_binding(),
+                    },
+                    BindGroupEntry {
+                        binding: 1,
+                        resource: light_rig_buf.as_entire_binding(),
+                    },
+                    BindGroupEntry {
+                        binding: 2,
+                        resource: material_buf.as_entire_binding(),
+                    },
+                    BindGroupEntry {
+                        binding: 3,
+                        resource: slot_skinning_bufs[i].as_entire_binding(),
+                    },
+                    BindGroupEntry {
+                        binding: 4,
+                        resource: slot_xform_bufs[i].as_entire_binding(),
+                    },
+                ],
+            })
         });
 
         let ground_scene_bg = device.create_bind_group(&BindGroupDescriptor {
@@ -744,6 +844,10 @@ impl FormCoreEngine {
                 BindGroupEntry {
                     binding: 3,
                     resource: identity_skin_buf.as_entire_binding(),
+                },
+                BindGroupEntry {
+                    binding: 4,
+                    resource: identity_xform_buf.as_entire_binding(),
                 },
             ],
         });
@@ -1413,15 +1517,17 @@ impl FormCoreEngine {
             camera_buf,
             light_rig_buf,
             material_buf,
-            skinning_buf,
+            slot_skinning_bufs,
+            slot_xform_bufs,
             post_buf,
             ground_material_buf,
             identity_skin_buf,
+            identity_xform_buf,
             gizmo_front_buf,
             gizmo_back_buf,
             guide_front_buf,
             guide_back_buf,
-            scene_bg,
+            slot_scene_bgs,
             ground_scene_bg,
             lighting_tex_bgl,
             ibl_views,
@@ -1459,9 +1565,10 @@ impl FormCoreEngine {
             guide_pipeline_front,
             guide_pipeline_back,
             resolve_pipeline,
-            cpu_mesh: Arc::new(default_mesh),
-            mesh,
-            mesh_generation: 1,
+            slot_cpu_meshes: [Some(Arc::new(default_mesh)), None, None, None],
+            slot_meshes: [Some(mesh), None, None, None],
+            slot_hand_rigs: [None, None, None, None],
+            slot_generations: [1, 0, 0, 0],
             shadow_view_generation: 1,
             custom_hdri_generation: 0,
             custom_gobo_generation: 0,
@@ -1472,12 +1579,14 @@ impl FormCoreEngine {
             blocker_key: None,
             guide_vbuf: None,
             guide_vbuf_count: 0,
+            active_transform_axis: None,
             last_guide_key: None,
             last_cam_u: None,
             last_rig_u: None,
             last_mat_u: None,
             last_post_u: None,
-            last_skinning: None,
+            last_slot_skinning: [None, None, None, None],
+            last_slot_xform: [None, None, None, None],
             last_shadow_key: None,
             last_forward_key: None,
             targets: None,
@@ -2200,11 +2309,94 @@ impl FormCoreEngine {
     }
 
     pub fn loaded_asset_id(&self) -> &str {
-        &self.mesh.asset_id
+        self.slot_meshes[0]
+            .as_ref()
+            .map(|m| m.asset_id.as_str())
+            .unwrap_or("")
     }
 
     pub fn current_mesh(&self) -> &FormMesh {
-        &self.cpu_mesh
+        self.slot_cpu_meshes[0]
+            .as_deref()
+            .expect("slot 0 mesh initialized")
+    }
+
+    pub fn slot_cpu_mesh(&self, slot_idx: usize) -> Option<&FormMesh> {
+        self.slot_cpu_meshes
+            .get(slot_idx)
+            .and_then(|o| o.as_deref())
+    }
+
+    pub fn slot_cpu_meshes(&self) -> [Option<&FormMesh>; MAX_SCENE_SLOTS] {
+        std::array::from_fn(|i| self.slot_cpu_meshes[i].as_deref())
+    }
+
+    pub fn set_active_transform_axis(&mut self, axis: Option<u8>) {
+        self.active_transform_axis = axis;
+    }
+
+    pub fn set_slot_hand_rig(&mut self, slot_idx: usize, rig: Option<Arc<HandRigSkeleton>>) {
+        if slot_idx < MAX_SCENE_SLOTS {
+            self.slot_hand_rigs[slot_idx] = rig;
+            self.last_shadow_key = None;
+            self.last_forward_key = None;
+        }
+    }
+
+    pub fn clear_slot_mesh(&mut self, slot_idx: usize) {
+        if slot_idx < MAX_SCENE_SLOTS {
+            self.slot_meshes[slot_idx] = None;
+            self.slot_cpu_meshes[slot_idx] = None;
+            self.slot_hand_rigs[slot_idx] = None;
+            self.slot_generations[slot_idx] = self.slot_generations[slot_idx].saturating_add(1);
+            self.last_shadow_key = None;
+            self.last_forward_key = None;
+        }
+    }
+
+    pub fn set_slot_mesh(&mut self, slot_idx: usize, mesh: &FormMesh) -> Result<(), RenderError> {
+        if slot_idx >= MAX_SCENE_SLOTS {
+            return Err(RenderError::InvalidDimensions);
+        }
+        self.slot_meshes[slot_idx] = Some(Self::upload_mesh(&self.device, &self.queue, mesh)?);
+        self.slot_cpu_meshes[slot_idx] = Some(Arc::new(mesh.clone()));
+        self.slot_generations[slot_idx] = self.slot_generations[slot_idx].saturating_add(1);
+        self.last_shadow_key = None;
+        self.last_forward_key = None;
+        Ok(())
+    }
+
+    pub fn set_slot_mesh_shared(
+        &mut self,
+        slot_idx: usize,
+        mesh: Arc<FormMesh>,
+    ) -> Result<(), RenderError> {
+        if slot_idx >= MAX_SCENE_SLOTS {
+            return Err(RenderError::InvalidDimensions);
+        }
+        if self.slot_cpu_meshes[slot_idx]
+            .as_ref()
+            .is_some_and(|cur| Arc::ptr_eq(cur, &mesh))
+            && self.slot_meshes[slot_idx]
+                .as_ref()
+                .is_some_and(|m| m.asset_id == mesh.asset_id)
+        {
+            return Ok(());
+        }
+        self.slot_meshes[slot_idx] = Some(Self::upload_mesh(&self.device, &self.queue, &mesh)?);
+        self.slot_cpu_meshes[slot_idx] = Some(mesh);
+        self.slot_generations[slot_idx] = self.slot_generations[slot_idx].saturating_add(1);
+        self.last_shadow_key = None;
+        self.last_forward_key = None;
+        Ok(())
+    }
+
+    pub fn set_mesh(&mut self, mesh: &FormMesh) -> Result<(), RenderError> {
+        self.set_slot_mesh(0, mesh)
+    }
+
+    pub fn set_mesh_shared(&mut self, mesh: Arc<FormMesh>) -> Result<(), RenderError> {
+        self.set_slot_mesh_shared(0, mesh)
     }
 
     fn upload_mesh(device: &Device, queue: &Queue, mesh: &FormMesh) -> Result<MeshBuffers, RenderError> {
@@ -2236,25 +2428,80 @@ impl FormCoreEngine {
         })
     }
 
-    pub fn set_mesh(&mut self, mesh: &FormMesh) -> Result<(), RenderError> {
-        self.mesh = Self::upload_mesh(&self.device, &self.queue, mesh)?;
-        self.cpu_mesh = Arc::new(mesh.clone());
-        self.mesh_generation = self.mesh_generation.saturating_add(1);
-        self.last_shadow_key = None;
-        self.last_forward_key = None;
-        Ok(())
+    /// Computes world matrices for all enabled slots (resolving `Palm`/`Pinch` hand sockets).
+    pub fn resolve_slot_world_matrices(
+        &self,
+        state: &HeliodonState,
+    ) -> [Option<Mat4>; MAX_SCENE_SLOTS] {
+        Self::resolve_slot_world_matrices_from_rigs(state, &self.slot_hand_rigs)
     }
 
-    pub fn set_mesh_shared(&mut self, mesh: Arc<FormMesh>) -> Result<(), RenderError> {
-        if Arc::ptr_eq(&self.cpu_mesh, &mesh) && self.mesh.asset_id == mesh.asset_id {
-            return Ok(());
+    /// Pure CPU helper computing world matrices for all enabled slots given optional hand skeletons.
+    pub fn resolve_slot_world_matrices_from_rigs(
+        state: &HeliodonState,
+        slot_hand_rigs: &[Option<Arc<HandRigSkeleton>>; MAX_SCENE_SLOTS],
+    ) -> [Option<Mat4>; MAX_SCENE_SLOTS] {
+        let slots = state.resolved_scene_slots();
+        let mut worlds: [Option<Mat4>; MAX_SCENE_SLOTS] = [None; MAX_SCENE_SLOTS];
+        let legacy_single = state.scene_slots.is_empty();
+        let scene_tt = state.turntable_matrix();
+
+        // Pass A: non-socketed slots
+        for i in 0..MAX_SCENE_SLOTS {
+            if !slots[i].enabled || slots[i].asset_id.is_empty() {
+                continue;
+            }
+            if slots[i].attach_socket == HandSocketKind::None {
+                worlds[i] = Some(if legacy_single && i == 0 {
+                    scene_tt
+                } else {
+                    scene_tt * slots[i].local_trs_matrix()
+                });
+            }
         }
-        self.mesh = Self::upload_mesh(&self.device, &self.queue, &mesh)?;
-        self.cpu_mesh = mesh;
-        self.mesh_generation = self.mesh_generation.saturating_add(1);
-        self.last_shadow_key = None;
-        self.last_forward_key = None;
-        Ok(())
+
+        // Pass B: hand-socketed prop slots
+        for i in 0..MAX_SCENE_SLOTS {
+            if !slots[i].enabled || slots[i].asset_id.is_empty() {
+                continue;
+            }
+            let socket = slots[i].attach_socket;
+            if socket == HandSocketKind::None {
+                continue;
+            }
+            let host_idx = slots[i]
+                .socket_host_slot
+                .map(|h| h as usize)
+                .filter(|&h| {
+                    h < MAX_SCENE_SLOTS
+                        && h != i
+                        && slots[h].enabled
+                        && slot_hand_rigs[h].is_some()
+                })
+                .or_else(|| {
+                    (0..MAX_SCENE_SLOTS).find(|&h| {
+                        h != i && slots[h].enabled && slot_hand_rigs[h].is_some()
+                    })
+                });
+            if let (Some(h), Some(rig)) = (
+                host_idx,
+                host_idx.and_then(|h| slot_hand_rigs[h].as_ref()),
+            ) {
+                let host_world = worlds[h].unwrap_or_else(|| scene_tt * slots[h].local_trs_matrix());
+                if let Some(socket_world) = compute_hand_socket_transform(
+                    rig,
+                    socket,
+                    &state.asset.hand_pose,
+                    host_world,
+                ) {
+                    let local_prop = prop_socket_local_transform(&slots[i].asset_id, socket);
+                    worlds[i] = Some(socket_world * local_prop * slots[i].local_trs_matrix());
+                    continue;
+                }
+            }
+            worlds[i] = Some(scene_tt * slots[i].local_trs_matrix());
+        }
+        worlds
     }
 
     /// Releases transient offscreen render targets and staging buffers while keeping pipelines & mesh resident.
@@ -2614,9 +2861,17 @@ impl FormCoreEngine {
         if width == 0 || height == 0 || width > max_dim || height > max_dim {
             return Err(RenderError::InvalidDimensions);
         }
-        if self.mesh.asset_id != state.asset.asset_id {
-            if let Some(m) = generate_procedural(&state.asset.asset_id) {
-                self.set_mesh(&m)?;
+
+        let resolved_slots = state.resolved_scene_slots();
+        for (i, slot) in resolved_slots.iter().enumerate() {
+            if !slot.enabled || slot.asset_id.is_empty() {
+                continue;
+            }
+            let current_id = self.slot_meshes[i].as_ref().map(|m| m.asset_id.as_str());
+            if current_id != Some(slot.asset_id.as_str()) {
+                if let Some(m) = generate_procedural(&slot.asset_id) {
+                    self.set_slot_mesh(i, &m)?;
+                }
             }
         }
 
@@ -2674,12 +2929,26 @@ impl FormCoreEngine {
             state.reference.split_pos.clamp(0.20, 0.80)
         };
 
+        let slot_worlds = self.resolve_slot_world_matrices(state);
+        let slot_worlds_bits: [[u32; 16]; MAX_SCENE_SLOTS] = std::array::from_fn(|i| {
+            slot_worlds[i]
+                .unwrap_or(Mat4::IDENTITY)
+                .to_cols_array()
+                .map(|v| v.to_bits())
+        });
+
+        let active_slot_idx = (state.active_slot as usize).min(MAX_SCENE_SLOTS - 1);
         let guides_wanted = allow_overlays
             && (state.guides.loomis_guides_enabled
-                || state.guides.perspective_grid_mode != PerspectiveGridMode::Off);
+                || state.guides.perspective_grid_mode != PerspectiveGridMode::Off
+                || state.transform_mode != TransformToolMode::None);
         if guides_wanted {
             let g_key = GuideCacheKey {
                 asset_id: state.asset.asset_id.clone(),
+                active_slot: state.active_slot,
+                slot_worlds_bits,
+                transform_mode: state.transform_mode.to_u32(),
+                active_transform_axis: self.active_transform_axis,
                 turntable_bits: [
                     state.asset.turntable_deg.yaw.to_bits(),
                     state.asset.turntable_deg.pitch.to_bits(),
@@ -2702,7 +2971,11 @@ impl FormCoreEngine {
                 cam_ortho: matches!(state.camera.projection, ProjectionMode::Ortho),
             };
             if self.last_guide_key.as_ref() != Some(&g_key) {
-                let verts = build_guide_vertices(state);
+                let verts = build_guide_vertices_with_slots(
+                    state,
+                    &slot_worlds,
+                    self.active_transform_axis,
+                );
                 self.guide_vbuf_count = verts.len() as u32;
                 if !verts.is_empty() {
                     let g_bytes = bytemuck::cast_slice(&verts);
@@ -2733,12 +3006,110 @@ impl FormCoreEngine {
         }
         let draw_guides = allow_overlays && self.guide_vbuf_count > 0;
 
+        let legacy_single = state.scene_slots.is_empty();
+        let enabled_count = resolved_slots
+            .iter()
+            .enumerate()
+            .filter(|(i, s)| s.enabled && self.slot_meshes[*i].is_some())
+            .count();
+        let multi_or_xform = allow_overlays
+            && (enabled_count > 1 || state.transform_mode != TransformToolMode::None);
+
+        let mut slot_enabled_mask = 0_u8;
+        let mut slot_mirror = [false; MAX_SCENE_SLOTS];
+        let mut slot_xform_bytes = [[0_u8; 144]; MAX_SCENE_SLOTS];
+        let mut slot_xform_hashes = [0_u64; MAX_SCENE_SLOTS];
+        let mut slot_skin_hashes = [0_u64; MAX_SCENE_SLOTS];
+        let mut scene_bounds: Option<(Vec3, f32)> = None;
+
+        for (i, slot) in resolved_slots.iter().enumerate() {
+            if !slot.enabled || self.slot_meshes[i].is_none() {
+                continue;
+            }
+            slot_enabled_mask |= 1_u8 << i;
+
+            let world = slot_worlds[i].unwrap_or(Mat4::IDENTITY);
+            let center = world.w_axis.truncate();
+            let sx = world.x_axis.truncate().length();
+            let sy = world.y_axis.truncate().length();
+            let sz = world.z_axis.truncate().length();
+            let radius = sx.max(sy).max(sz).max(0.05) * 0.50;
+            scene_bounds = Some(merge_bounding_spheres(scene_bounds, center, radius));
+
+            let skin_u = if let Some(ref rig) = self.slot_hand_rigs[i] {
+                if legacy_single && i == 0 {
+                    skin_override.copied().unwrap_or_else(|| {
+                        evaluate_hand_rig(rig, &state.asset.hand_pose, &state.asset.turntable_deg)
+                            .skinning
+                    })
+                } else {
+                    evaluate_hand_rig(rig, &state.asset.hand_pose, &TurntableDeg::default())
+                        .skinning
+                }
+            } else if i == 0 {
+                if let Some(ov) = skin_override {
+                    *ov
+                } else if legacy_single {
+                    StateController::build_skinning_uniforms_from(state)
+                } else {
+                    SkinningUniforms::default()
+                }
+            } else {
+                SkinningUniforms::default()
+            };
+
+            let is_mirrored_hand = (skin_u.skin_meta[2] & SKIN_FLAG_MIRROR_X) != 0;
+            slot_mirror[i] = is_mirrored_hand;
+
+            let model_mat = if legacy_single && i == 0 {
+                Mat4::IDENTITY
+            } else {
+                world
+            };
+            let mut flags = 0_u32;
+            if self.slot_hand_rigs[i].is_some() || (i == 0 && skin_override.is_some()) {
+                flags |= SLOT_FLAG_SKINNED;
+            }
+            if is_mirrored_hand {
+                flags |= SLOT_FLAG_MIRROR_X;
+            }
+            if multi_or_xform && i == active_slot_idx {
+                flags |= SLOT_FLAG_SELECTED;
+            }
+            if multi_or_xform {
+                flags |= SLOT_FLAG_MULTI_ACTIVE;
+            }
+
+            let xform_u = SlotTransformUniforms {
+                model_matrix: model_mat.to_cols_array_2d(),
+                normal_matrix: mat4_normal_matrix(model_mat),
+                slot_flags: [flags, i as u32, 0, 0],
+            };
+            let x_bytes: [u8; 144] = bytes_of(&xform_u)
+                .try_into()
+                .expect("SlotTransformUniforms 144B");
+            let s_bytes: [u8; 2064] = bytes_of(&skin_u)
+                .try_into()
+                .expect("SkinningUniforms 2064B");
+
+            slot_xform_bytes[i] = x_bytes;
+            slot_xform_hashes[i] = fnv1a_64(&x_bytes);
+            slot_skin_hashes[i] = fnv1a_64(&s_bytes);
+
+            if self.last_slot_xform[i].as_ref() != Some(&x_bytes) {
+                self.queue.write_buffer(&self.slot_xform_bufs[i], 0, &x_bytes);
+                self.last_slot_xform[i] = Some(x_bytes);
+            }
+            if self.last_slot_skinning[i] != Some(skin_u) {
+                self.queue.write_buffer(&self.slot_skinning_bufs[i], 0, &s_bytes);
+                self.last_slot_skinning[i] = Some(skin_u);
+            }
+        }
+
         let cam_u = StateController::build_camera_uniforms_from(state, vp_3d.w, vp_3d.h, dpr);
-        let rig_u = StateController::build_light_rig_uniforms_from(state, &self.tier);
+        let rig_u =
+            StateController::build_light_rig_uniforms_with_bounds(state, &self.tier, scene_bounds);
         let mat_u = StateController::build_material_uniforms_from(state);
-        let skin_u = skin_override
-            .copied()
-            .unwrap_or_else(|| StateController::build_skinning_uniforms_from(state));
         let draw_gizmos = gizmos.is_some_and(|(front, _)| front.gizmo_meta[0] > 0);
         let has_ref_tex = self.ref_photo_view.is_some();
         let ref_aspect = self
@@ -2763,7 +3134,6 @@ impl FormCoreEngine {
         let cam_bytes: [u8; 256] = bytes_of(&cam_u).try_into().expect("CameraUniforms 256B");
         let rig_bytes: [u8; 528] = bytes_of(&rig_u).try_into().expect("LightRigUniforms 528B");
         let mat_bytes: [u8; 96] = bytes_of(&mat_u).try_into().expect("MaterialUniforms 96B");
-        let skin_bytes: [u8; 2064] = bytes_of(&skin_u).try_into().expect("SkinningUniforms 2064B");
         let post_bytes: [u8; 128] = bytes_of(&post_u).try_into().expect("PostProcessUniforms 128B");
 
         if self.last_cam_u.as_ref() != Some(&cam_bytes) {
@@ -2777,10 +3147,6 @@ impl FormCoreEngine {
         if self.last_mat_u.as_ref() != Some(&mat_bytes) {
             self.queue.write_buffer(&self.material_buf, 0, &mat_bytes);
             self.last_mat_u = Some(mat_bytes);
-        }
-        if self.last_skinning != Some(skin_u) {
-            self.queue.write_buffer(&self.skinning_buf, 0, &skin_bytes);
-            self.last_skinning = Some(skin_u);
         }
         if self.last_post_u.as_ref() != Some(&post_bytes) {
             self.queue.write_buffer(&self.post_buf, 0, &post_bytes);
@@ -2803,13 +3169,15 @@ impl FormCoreEngine {
                 && (rig_u.rig_counts[1] >= 4 || rig_u.rig_counts[1] == 0)
         });
         let shadow_key = ShadowPassKey {
-            mesh_generation: self.mesh_generation,
+            slot_generations: self.slot_generations,
+            slot_enabled_mask,
+            slot_xform_hashes,
+            slot_skin_hashes,
             ground_plane_enabled: state.asset.ground_plane_enabled,
             key_casts_shadow,
             key_light_view_proj: bytes_of(&rig_u.key_light_view_proj)
                 .try_into()
                 .expect("mat4 64B"),
-            skinning: skin_bytes,
             blocker_enabled: state.lighting.shadow_blocker.enabled,
             blocker_key,
             shadow_map_size: self.tier.shadow_map_size,
@@ -2838,7 +3206,10 @@ impl FormCoreEngine {
             lighting_bg_key.custom_matcap_gen,
         );
         let forward_key = ForwardPassKey {
-            mesh_generation: self.mesh_generation,
+            slot_generations: self.slot_generations,
+            slot_enabled_mask,
+            slot_xform_bytes,
+            slot_skin_hashes,
             ground_plane_enabled: state.asset.ground_plane_enabled,
             shadow_pass_version: self.shadow_pass_version,
             hdri_source_key,
@@ -2847,7 +3218,6 @@ impl FormCoreEngine {
             cam_bytes,
             rig_bytes,
             mat_bytes,
-            skin_bytes,
             width,
             height,
             vp_3d: (vp_3d.x, vp_3d.y, vp_3d.w, vp_3d.h),
@@ -2904,10 +3274,17 @@ impl FormCoreEngine {
                 multiview_mask: None,
             });
             pass.set_pipeline(&self.shadow_pipeline);
-            pass.set_bind_group(0, &self.scene_bg, &[]);
-            pass.set_vertex_buffer(0, self.mesh.vertex_buf.slice(..));
-            pass.set_index_buffer(self.mesh.index_buf.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(0..self.mesh.index_count, 0, 0..1);
+            for i in 0..MAX_SCENE_SLOTS {
+                if (slot_enabled_mask & (1_u8 << i)) == 0 {
+                    continue;
+                }
+                if let Some(ref mb) = self.slot_meshes[i] {
+                    pass.set_bind_group(0, &self.slot_scene_bgs[i], &[]);
+                    pass.set_vertex_buffer(0, mb.vertex_buf.slice(..));
+                    pass.set_index_buffer(mb.index_buf.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..mb.index_count, 0, 0..1);
+                }
+            }
 
             if state.lighting.shadow_blocker.enabled {
                 if let Some(ref blocker) = self.blocker_mesh {
@@ -2983,17 +3360,24 @@ impl FormCoreEngine {
                 .as_ref()
                 .expect("lighting bind group populated")
                 .1;
-            let subject_pipeline = if (skin_u.skin_meta[2] & SKIN_FLAG_MIRROR_X) != 0 {
-                &self.forward_pipeline_cw
-            } else {
-                &self.forward_pipeline
-            };
-            pass.set_pipeline(subject_pipeline);
-            pass.set_bind_group(0, &self.scene_bg, &[]);
-            pass.set_bind_group(1, lighting_bg, &[]);
-            pass.set_vertex_buffer(0, self.mesh.vertex_buf.slice(..));
-            pass.set_index_buffer(self.mesh.index_buf.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(0..self.mesh.index_count, 0, 0..1);
+            for (i, &is_mirrored) in slot_mirror.iter().enumerate() {
+                if (slot_enabled_mask & (1_u8 << i)) == 0 {
+                    continue;
+                }
+                if let Some(ref mb) = self.slot_meshes[i] {
+                    let subject_pipeline = if is_mirrored {
+                        &self.forward_pipeline_cw
+                    } else {
+                        &self.forward_pipeline
+                    };
+                    pass.set_pipeline(subject_pipeline);
+                    pass.set_bind_group(0, &self.slot_scene_bgs[i], &[]);
+                    pass.set_bind_group(1, lighting_bg, &[]);
+                    pass.set_vertex_buffer(0, mb.vertex_buf.slice(..));
+                    pass.set_index_buffer(mb.index_buf.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..mb.index_count, 0, 0..1);
+                }
+            }
 
             if state.asset.ground_plane_enabled {
                 pass.set_pipeline(&self.forward_pipeline);

@@ -1,10 +1,13 @@
 import {
   computeViewport3dRect,
+  isHandAsset,
+  resolveSceneSlots,
   supportsLoomisGuides,
   type HdriSource,
   type HeliodonState,
   type LightEntry,
   type PickedPixel,
+  type SceneSlotState,
   type ViewportRect,
 } from "../types/heliodon";
 import { linearChannelToSrgb } from "./colorUtils";
@@ -829,6 +832,273 @@ function drawFallbackGuides(
   ctx.restore();
 }
 
+function resolveSlotWorldOrigin(
+  slot: SceneSlotState,
+  slots: SceneSlotState[],
+  state: HeliodonState
+): Vec3 {
+  let base: Vec3 = {
+    x: slot.position[0] || 0,
+    y: slot.position[1] || 0,
+    z: slot.position[2] || 0,
+  };
+  if (slot.attach_socket !== "none") {
+    const hostIdx =
+      slot.socket_host_slot !== null &&
+      slot.socket_host_slot >= 0 &&
+      slot.socket_host_slot < slots.length &&
+      slot.socket_host_slot !== slot.slot_index &&
+      slots[slot.socket_host_slot].enabled &&
+      isHandAsset(slots[slot.socket_host_slot].asset_id)
+        ? slot.socket_host_slot
+        : slots.findIndex(
+            (s) => s.enabled && s.slot_index !== slot.slot_index && isHandAsset(s.asset_id)
+          );
+    if (hostIdx >= 0) {
+      const host = slots[hostIdx];
+      const mirrorSign = state.asset.hand_pose.mirror_left ? -1 : 1;
+      const socketOff =
+        slot.attach_socket === "pinch"
+          ? { x: 0.14 * mirrorSign, y: 0.18, z: 0.12 }
+          : { x: 0.04 * mirrorSign, y: 0.04, z: 0.14 };
+      base = {
+        x: (host.position[0] || 0) + socketOff.x + (slot.position[0] || 0),
+        y: (host.position[1] || 0) + socketOff.y + (slot.position[1] || 0),
+        z: (host.position[2] || 0) + socketOff.z + (slot.position[2] || 0),
+      };
+    }
+  }
+  const yaw = degToRad(state.asset.turntable_deg.yaw);
+  const cosY = Math.cos(yaw);
+  const sinY = Math.sin(yaw);
+  return {
+    x: base.x * cosY + base.z * sinY,
+    y: base.y,
+    z: -base.x * sinY + base.z * cosY,
+  };
+}
+
+function pointToSeg2d(
+  px: number,
+  py: number,
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number
+): number {
+  const vx = bx - ax;
+  const vy = by - ay;
+  const lenSq = vx * vx + vy * vy;
+  if (lenSq <= 1e-4) return Math.hypot(px - ax, py - ay);
+  const t = Math.max(0, Math.min(1, ((px - ax) * vx + (py - ay) * vy) / lenSq));
+  return Math.hypot(px - (ax + vx * t), py - (ay + vy * t));
+}
+
+export function hitTestFallbackSlot(
+  state: HeliodonState,
+  xLogical: number,
+  yLogical: number,
+  viewW: number,
+  viewH: number,
+  hasRefPhoto = false
+): number {
+  const vp3d = computeViewport3dRect(
+    viewW,
+    viewH,
+    state.reference.view_mode,
+    state.reference.split_pos,
+    hasRefPhoto
+  );
+  if (xLogical < vp3d.x || xLogical > vp3d.x + vp3d.w) return -1;
+  const focalMm = Math.max(16, Math.min(200, state.camera.focal_length_mm));
+  const fovRad = 2 * Math.atan(12 / focalMm);
+  const halfH = Math.max(0.35, state.camera.distance * Math.tan(0.5 * fovRad));
+  const pxPerWorld = (vp3d.h * 0.5) / halfH;
+  const slots = resolveSceneSlots(state);
+  let bestSlot = -1;
+  let bestDepth = -Infinity;
+  for (const s of slots) {
+    if (!s.enabled || !s.asset_id) continue;
+    const worldPos = resolveSlotWorldOrigin(s, slots, state);
+    const proj = projectFallbackPoint(worldPos, state, vp3d, fovRad);
+    if (!proj) continue;
+    const baseR = s.asset_id.startsWith("prop_") ? 0.34 : 0.5;
+    const rPx = Math.max(16, baseR * (s.scale || 1) * pxPerWorld);
+    const dist = Math.hypot(xLogical - proj.sx, yLogical - proj.sy);
+    if (dist <= rPx * 1.02 && proj.camDepth > bestDepth) {
+      bestDepth = proj.camDepth;
+      bestSlot = s.slot_index;
+    }
+  }
+  return bestSlot;
+}
+
+export function hitTestFallbackTransformAxis(
+  state: HeliodonState,
+  xLogical: number,
+  yLogical: number,
+  viewW: number,
+  viewH: number,
+  hasRefPhoto = false
+): number {
+  if (state.transform_mode === "none") return -1;
+  const vp3d = computeViewport3dRect(
+    viewW,
+    viewH,
+    state.reference.view_mode,
+    state.reference.split_pos,
+    hasRefPhoto
+  );
+  if (xLogical < vp3d.x || xLogical > vp3d.x + vp3d.w) return -1;
+  const slots = resolveSceneSlots(state);
+  const activeIdx = Math.max(0, Math.min(3, state.active_slot ?? 0));
+  const active = slots[activeIdx]?.enabled ? slots[activeIdx] : slots.find((s) => s.enabled);
+  if (!active) return -1;
+  const focalMm = Math.max(16, Math.min(200, state.camera.focal_length_mm));
+  const fovRad = 2 * Math.atan(12 / focalMm);
+  const center = resolveSlotWorldOrigin(active, slots, state);
+  const cProj = projectFallbackPoint(center, state, vp3d, fovRad);
+  if (!cProj) return -1;
+
+  const axisDirs: Vec3[] = [
+    { x: 1, y: 0, z: 0 },
+    { x: 0, y: 1, z: 0 },
+    { x: 0, y: 0, z: 1 },
+  ];
+  let bestAxis = -1;
+  let bestDist = 14;
+  if (state.transform_mode === "rotate") {
+    const ringR = 0.56;
+    for (let ax = 0; ax < 3; ax++) {
+      const n = axisDirs[ax];
+      const u = Math.abs(n.x) > 0.8 ? { x: 0, y: 1, z: 0 } : { x: 1, y: 0, z: 0 };
+      const v = normalize(cross(n, u));
+      const uOrtho = normalize(cross(v, n));
+      let prev: { sx: number; sy: number } | null = null;
+      for (let s = 0; s <= 32; s++) {
+        const th = (s / 32) * Math.PI * 2;
+        const wp = {
+          x: center.x + (uOrtho.x * Math.cos(th) + v.x * Math.sin(th)) * ringR,
+          y: center.y + (uOrtho.y * Math.cos(th) + v.y * Math.sin(th)) * ringR,
+          z: center.z + (uOrtho.z * Math.cos(th) + v.z * Math.sin(th)) * ringR,
+        };
+        const p = projectFallbackPoint(wp, state, vp3d, fovRad);
+        if (p && prev) {
+          const d = pointToSeg2d(xLogical, yLogical, prev.sx, prev.sy, p.sx, p.sy);
+          if (d < bestDist) {
+            bestDist = d;
+            bestAxis = ax;
+          }
+        }
+        prev = p;
+      }
+    }
+    return bestAxis;
+  }
+
+  for (let ax = 0; ax < 3; ax++) {
+    const tip = {
+      x: center.x + axisDirs[ax].x * 0.62,
+      y: center.y + axisDirs[ax].y * 0.62,
+      z: center.z + axisDirs[ax].z * 0.62,
+    };
+    const tProj = projectFallbackPoint(tip, state, vp3d, fovRad);
+    if (!tProj) continue;
+    const d = pointToSeg2d(xLogical, yLogical, cProj.sx, cProj.sy, tProj.sx, tProj.sy);
+    if (d < bestDist) {
+      bestDist = d;
+      bestAxis = ax;
+    }
+  }
+  return bestAxis;
+}
+
+function drawFallbackTransformGizmo(
+  ctx: CanvasRenderingContext2D,
+  state: HeliodonState,
+  vp3d: ViewportRect,
+  center: Vec3,
+  fovRad: number
+): void {
+  if (state.transform_mode === "none") return;
+  const cProj = projectFallbackPoint(center, state, vp3d, fovRad);
+  if (!cProj) return;
+  const colors = ["#D96B6B", "#6BA87D", "#5E95B8"];
+  const axisDirs: Vec3[] = [
+    { x: 1, y: 0, z: 0 },
+    { x: 0, y: 1, z: 0 },
+    { x: 0, y: 0, z: 1 },
+  ];
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(vp3d.x, vp3d.y, vp3d.w, vp3d.h);
+  ctx.clip();
+  ctx.setLineDash([]);
+  ctx.lineCap = "round";
+
+  if (state.transform_mode === "rotate") {
+    const ringR = 0.56;
+    for (let ax = 0; ax < 3; ax++) {
+      const n = axisDirs[ax];
+      const u = Math.abs(n.x) > 0.8 ? { x: 0, y: 1, z: 0 } : { x: 1, y: 0, z: 0 };
+      const v = normalize(cross(n, u));
+      const uOrtho = normalize(cross(v, n));
+      ctx.strokeStyle = colors[ax];
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      let started = false;
+      for (let s = 0; s <= 40; s++) {
+        const th = (s / 40) * Math.PI * 2;
+        const wp = {
+          x: center.x + (uOrtho.x * Math.cos(th) + v.x * Math.sin(th)) * ringR,
+          y: center.y + (uOrtho.y * Math.cos(th) + v.y * Math.sin(th)) * ringR,
+          z: center.z + (uOrtho.z * Math.cos(th) + v.z * Math.sin(th)) * ringR,
+        };
+        const p = projectFallbackPoint(wp, state, vp3d, fovRad);
+        if (!p) {
+          started = false;
+          continue;
+        }
+        if (!started) {
+          ctx.moveTo(p.sx, p.sy);
+          started = true;
+        } else {
+          ctx.lineTo(p.sx, p.sy);
+        }
+      }
+      ctx.stroke();
+    }
+    ctx.restore();
+    return;
+  }
+
+  for (let ax = 0; ax < 3; ax++) {
+    const tip = {
+      x: center.x + axisDirs[ax].x * 0.62,
+      y: center.y + axisDirs[ax].y * 0.62,
+      z: center.z + axisDirs[ax].z * 0.62,
+    };
+    const tProj = projectFallbackPoint(tip, state, vp3d, fovRad);
+    if (!tProj) continue;
+    ctx.strokeStyle = colors[ax];
+    ctx.fillStyle = colors[ax];
+    ctx.lineWidth = 2.0;
+    ctx.beginPath();
+    ctx.moveTo(cProj.sx, cProj.sy);
+    ctx.lineTo(tProj.sx, tProj.sy);
+    ctx.stroke();
+
+    if (state.transform_mode === "scale") {
+      ctx.fillRect(tProj.sx - 3.5, tProj.sy - 3.5, 7, 7);
+    } else {
+      ctx.beginPath();
+      ctx.arc(tProj.sx, tProj.sy, 3.6, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+  ctx.restore();
+}
+
 export function drawAnalyticalFallback(
   canvas: HTMLCanvasElement,
   state: HeliodonState,
@@ -861,10 +1131,10 @@ export function drawAnalyticalFallback(
   const fovRad = 2 * Math.atan(12 / focalMm);
   const halfH = Math.max(0.35, state.camera.distance * Math.tan(0.5 * fovRad));
   const pxPerWorld = (vp3d.h * 0.5) / halfH;
-  const r = Math.max(24, Math.min(Math.max(vp3d.w, vp3d.h) * 2, Math.round(0.5 * pxPerWorld)));
+  const baseRadiusPx = Math.max(24, Math.min(Math.max(vp3d.w, vp3d.h) * 2, Math.round(0.5 * pxPerWorld)));
   const originProj = projectFallbackPoint({ x: 0, y: 0, z: 0 }, state, vp3d, fovRad);
-  const cx = Math.floor(originProj ? originProj.sx : vp3d.x + vp3d.w * 0.5);
-  const cy = Math.floor(originProj ? originProj.sy : vp3d.y + vp3d.h * 0.5);
+  const originCx = Math.floor(originProj ? originProj.sx : vp3d.x + vp3d.w * 0.5);
+  const originCy = Math.floor(originProj ? originProj.sy : vp3d.y + vp3d.h * 0.5);
 
   ctx.save();
   ctx.beginPath();
@@ -873,25 +1143,21 @@ export function drawAnalyticalFallback(
 
   if (state.asset.ground_plane_enabled) {
     ctx.save();
-    const grad = ctx.createRadialGradient(cx, cy + r * 0.92, r * 0.2, cx, cy + r * 0.92, r * 2.1);
+    const grad = ctx.createRadialGradient(
+      originCx,
+      originCy + baseRadiusPx * 0.92,
+      baseRadiusPx * 0.2,
+      originCx,
+      originCy + baseRadiusPx * 0.92,
+      baseRadiusPx * 2.1
+    );
     grad.addColorStop(0, "rgba(24, 26, 32, 0.52)");
     grad.addColorStop(1, "rgba(24, 26, 32, 0)");
     ctx.fillStyle = grad;
     ctx.beginPath();
-    ctx.ellipse(cx, cy + r * 0.92, r * 2.0, r * 0.42, 0, 0, Math.PI * 2);
+    ctx.ellipse(originCx, originCy + baseRadiusPx * 0.92, baseRadiusPx * 2.0, baseRadiusPx * 0.42, 0, 0, Math.PI * 2);
     ctx.fill();
     ctx.restore();
-  }
-
-  const left = Math.max(vp3d.x, Math.floor(cx - r));
-  const top = Math.max(vp3d.y, Math.floor(cy - r));
-  const rightEdge = Math.min(vp3d.x + vp3d.w, Math.ceil(cx + r));
-  const bottomEdge = Math.min(vp3d.y + vp3d.h, Math.ceil(cy + r));
-  const drawW = rightEdge - left;
-  const drawH = bottomEdge - top;
-  if (drawW <= 4 || drawH <= 4) {
-    ctx.restore();
-    return;
   }
 
   const { right, up, camDir } = getCameraBasis(state.camera.yaw_deg, state.camera.pitch_deg);
@@ -935,10 +1201,8 @@ export function drawAnalyticalFallback(
   const expScale = Math.pow(2, state.lighting.exposure_ev);
   const vm = state.value_study.value_mode;
   const bias = state.value_study.notan_threshold_bias;
-  const assetId = state.asset.asset_id;
   const rough = Math.max(0.06, state.material.roughness);
   const specPower = Math.max(4, Math.round(90 * (1 - rough) * (1 - rough)));
-  const ttYaw = degToRad(state.asset.turntable_deg.yaw);
   const preset = state.material.preset;
   const goboMode = state.lighting.gobo_mode;
   const goboScale = Math.max(0.25, state.lighting.gobo_scale || 1.0);
@@ -1024,21 +1288,137 @@ export function drawAnalyticalFallback(
     return [b * 0.86, b * 0.84, b * 0.8];
   };
 
-  const img = ctx.getImageData(left, top, drawW, drawH);
-  const data = img.data;
+  const slots = resolveSceneSlots(state);
+  const activeIdx = Math.max(0, Math.min(3, state.active_slot ?? 0));
+  const enabledSlots = slots
+    .filter((s) => s.enabled && s.asset_id)
+    .map((s) => {
+      const worldCenter = resolveSlotWorldOrigin(s, slots, state);
+      const proj = projectFallbackPoint(worldCenter, state, vp3d, fovRad);
+      return {
+        slot: s,
+        worldCenter,
+        cx: Math.floor(proj ? proj.sx : originCx),
+        cy: Math.floor(proj ? proj.sy : originCy),
+        camDepth: proj ? proj.camDepth : 0,
+        r: Math.max(14, Math.round(baseRadiusPx * (s.scale || 1))),
+      };
+    })
+    .sort((a, b) => a.camDepth - b.camDepth);
 
-  for (let py = 0; py < drawH; py++) {
-    for (let px = 0; px < drawW; px++) {
-      const rawU = (left + px - cx + 0.5) / r;
-      const u = state.camera.flip_h ? -rawU : rawU;
-      const v = -(top + py - cy + 0.5) / r;
+  const showSelectionRim =
+    !suppressOverlays && (enabledSlots.length > 1 || state.transform_mode !== "none");
 
-      let nx = u;
-      let ny = v;
-      let nz = 0;
-      let inside = false;
+  for (const item of enabledSlots) {
+    const { slot, cx, cy, r } = item;
+    const assetId = slot.asset_id;
+    const ttYaw = degToRad(state.asset.turntable_deg.yaw + (slot.rotation_deg[1] || 0));
+    const left = Math.max(vp3d.x, Math.floor(cx - r));
+    const top = Math.max(vp3d.y, Math.floor(cy - r));
+    const rightEdge = Math.min(vp3d.x + vp3d.w, Math.ceil(cx + r));
+    const bottomEdge = Math.min(vp3d.y + vp3d.h, Math.ceil(cy + r));
+    const drawW = rightEdge - left;
+    const drawH = bottomEdge - top;
+    if (drawW <= 4 || drawH <= 4) {
+      continue;
+    }
 
-      if (assetId === "proc_box") {
+    const img = ctx.getImageData(left, top, drawW, drawH);
+    const data = img.data;
+    const isSelectedSlot = showSelectionRim && slot.slot_index === activeIdx;
+
+    for (let py = 0; py < drawH; py++) {
+      for (let px = 0; px < drawW; px++) {
+        const rawU = (left + px - cx + 0.5) / r;
+        const u = state.camera.flip_h ? -rawU : rawU;
+        const v = -(top + py - cy + 0.5) / r;
+
+        let nx = u;
+        let ny = v;
+        let nz = 0;
+        let inside = false;
+        let edgeDist = 1;
+
+        if (assetId === "prop_pen") {
+          const rotA = -0.58 + degToRad(slot.rotation_deg[2] || 0);
+          const pu = u * Math.cos(rotA) - v * Math.sin(rotA);
+          const pv = u * Math.sin(rotA) + v * Math.cos(rotA);
+          const halfLen = 0.86;
+          if (Math.abs(pv) <= halfLen) {
+            const barrelW = pv < -0.52 ? Math.max(0.015, ((pv + halfLen) / 0.34) * 0.085) : 0.085;
+            if (Math.abs(pu) <= barrelW) {
+              inside = true;
+              nx = pu / Math.max(0.02, barrelW);
+              ny = pv < -0.52 ? -0.35 : 0.08;
+              nz = Math.sqrt(Math.max(0.05, 1 - Math.min(0.95, nx * nx)));
+              edgeDist = Math.min(barrelW - Math.abs(pu), halfLen - Math.abs(pv));
+            }
+          }
+        } else if (assetId === "prop_cup") {
+          const inBody = Math.abs(u + 0.04) <= 0.34 && Math.abs(v) <= 0.42;
+          const hDist = Math.hypot((u - 0.34) / 0.16, v / 0.24);
+          const inHandle = hDist >= 0.58 && hDist <= 1.0 && u >= 0.28;
+          if (inBody) {
+            inside = true;
+            nx = ((u + 0.04) / 0.34) * 0.92;
+            ny = v > 0.35 ? 0.85 : 0.05;
+            nz = Math.sqrt(Math.max(0.05, 1 - Math.min(0.95, nx * nx)));
+            edgeDist = Math.min(0.34 - Math.abs(u + 0.04), 0.42 - Math.abs(v));
+          } else if (inHandle) {
+            inside = true;
+            nx = 0.55;
+            ny = (v / 0.24) * 0.6;
+            nz = Math.sqrt(Math.max(0.05, 1 - Math.min(0.95, nx * nx + ny * ny)));
+            edgeDist = Math.min(hDist - 0.58, 1.0 - hDist);
+          }
+        } else if (assetId === "prop_sphere") {
+          const rx = u / 0.52;
+          const ry = v / 0.52;
+          const rr = rx * rx + ry * ry;
+          if (rr <= 1) {
+            inside = true;
+            nx = rx;
+            ny = ry;
+            nz = Math.sqrt(Math.max(0, 1 - rr));
+            edgeDist = (1 - Math.sqrt(rr)) * 0.52;
+          }
+        } else if (isHandAsset(assetId)) {
+          const mirrorSign = state.asset.hand_pose.mirror_left ? -1 : 1;
+          const hu = u * mirrorSign;
+          const curl = Math.max(0, Math.min(1, state.asset.hand_pose.curl || 0));
+          const spread = state.asset.hand_pose.spread || 0;
+          const opp = state.asset.hand_pose.thumb_opposition || 0;
+          const palmDist = Math.hypot(hu / 0.34, (v + 0.2) / 0.36);
+          if (palmDist <= 1) {
+            inside = true;
+            nx = (hu / 0.34) * 0.82;
+            ny = ((v + 0.2) / 0.36) * 0.6;
+            nz = Math.sqrt(Math.max(0.06, 1 - Math.min(0.94, nx * nx + ny * ny)));
+            edgeDist = (1 - palmDist) * 0.34;
+          } else {
+            const fingerSpecs: Array<[number, number, number, number]> = [
+              [-0.36 + opp * 0.22, -0.04, 0.36 - curl * 0.14, -0.45 + opp * 0.5],
+              [-0.18 - spread * 0.08, 0.14, 0.68 - curl * 0.42, -0.08],
+              [-0.02, 0.16, 0.74 - curl * 0.46, 0.0],
+              [0.14 + spread * 0.06, 0.14, 0.66 - curl * 0.42, 0.07],
+              [0.28 + spread * 0.12, 0.08, 0.52 - curl * 0.35, 0.15],
+            ];
+            for (const [fx, fy, flen, tilt] of fingerSpecs) {
+              const dx = hu - fx;
+              const dy = v - fy;
+              const rx = dx * Math.cos(tilt) - dy * Math.sin(tilt);
+              const ry = dx * Math.sin(tilt) + dy * Math.cos(tilt);
+              if (ry >= -0.04 && ry <= flen && Math.abs(rx) <= 0.068) {
+                inside = true;
+                nx = (rx / 0.068) * 0.86;
+                ny = 0.15;
+                nz = Math.sqrt(Math.max(0.08, 1 - Math.min(0.92, nx * nx)));
+                edgeDist = Math.min(0.068 - Math.abs(rx), flen - ry);
+                break;
+              }
+            }
+          }
+        } else if (assetId === "proc_box") {
         if (Math.abs(u) <= 0.78 && Math.abs(v) <= 0.78) {
           inside = true;
           const rotU = u * Math.cos(ttYaw) + 0.25 * Math.sin(ttYaw);
@@ -1330,6 +1710,11 @@ export function drawAnalyticalFallback(
       }
 
       const idx = (py * drawW + px) * 4;
+      if (isSelectedSlot && (edgeDist < 0.055 || nz < 0.26)) {
+        outR = outR * 0.35 + 58 * 0.65;
+        outG = outG * 0.35 + 116 * 0.65;
+        outB = outB * 0.35 + 138 * 0.65;
+      }
       data[idx] = Math.round(outR);
       data[idx + 1] = Math.round(outG);
       data[idx + 2] = Math.round(outB);
@@ -1337,6 +1722,7 @@ export function drawAnalyticalFallback(
     }
   }
   ctx.putImageData(img, left, top);
+  }
 
   if (state.value_study.squint_enabled) {
     ctx.save();
@@ -1355,6 +1741,11 @@ export function drawAnalyticalFallback(
 
   if (!suppressOverlays) {
     drawFallbackGuides(ctx, state, vp3d);
+    const activeItem =
+      enabledSlots.find((it) => it.slot.slot_index === activeIdx) ?? enabledSlots[0];
+    if (activeItem && state.transform_mode !== "none") {
+      drawFallbackTransformGizmo(ctx, state, vp3d, activeItem.worldCenter, fovRad);
+    }
   }
 
   if (hasRef && refPhoto && viewMode === "overlay") {

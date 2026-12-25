@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { InspectorPanel, type InspectorTab } from "./components/InspectorPanel";
-import type { HandRigSubTab } from "./components/HandPoseSection";
+import type { HandRigSubTab, HoldingPropOption } from "./components/HandPoseSection";
 import { SettingsModal } from "./components/SettingsModal";
 import { StudioTooltipProvider } from "./components/StudioTooltip";
 import {
@@ -15,6 +15,8 @@ import {
   dirToSpherical,
   drawAnalyticalFallback,
   effectiveOrbitRadius,
+  hitTestFallbackSlot,
+  hitTestFallbackTransformAxis,
   pickPixelFromCanvas,
   pickPixelFromRgbaBuffer,
   projectLightToGizmo,
@@ -41,9 +43,11 @@ import {
   clearGoboPng,
   clearMatcapPng,
   clearRefPhoto,
+  clearSlotNative,
   copyContactSheetToClipboard,
   copyPngToClipboard,
   decodeImageFileToRgba8,
+  deleteCustomHandPose,
   deletePreset,
   deleteUserModel,
   estimateKeyFromRefPins,
@@ -55,10 +59,13 @@ import {
   importMatcapPngBytes,
   importMeshBytes,
   isTauriRuntime,
+  listCustomHandPoses,
   listPresets,
   listUserModels,
+  listenAtelierBridgeSync,
   loadPreset,
   loadRefPhotoRgba8,
+  loadSlotBuiltinAsset,
   nativeGizmoPointerDown,
   nativeGizmoPointerEnter,
   nativeGizmoPointerLeave,
@@ -69,9 +76,11 @@ import {
   nativeViewportOverlays,
   parseImportedPresetsJson,
   parsePngStateBytes,
-  pollSessionSync,
+  pickSceneSlotNative,
   renderNativePreviewRgba8,
+  saveCustomHandPose,
   savePresetAtomic,
+  setAtelierBridgeEnabled,
   setRenderQuality,
   setWindowAlwaysOnTop,
   setWindowCompactMode,
@@ -79,6 +88,9 @@ import {
   solveThumbIkDrag,
   startWindowDrag,
   startWindowResizeSE,
+  transformDragBeginNative,
+  transformDragEndNative,
+  transformDragMoveNative,
   trimIdleMemory,
   writeSessionSync,
   type DecodedRefImage,
@@ -87,16 +99,26 @@ import {
   applyHandPresetLocal,
   computeViewport3dRect,
   createDefaultState,
+  createEmptySceneSlot,
+  findHandHostSlot,
   isHandAsset,
+  isPropAsset,
+  materializeSceneSlots,
   normalizeLegacyState,
+  PROP_MODELS,
   resetHandPoseLocal,
+  resolveSceneSlots,
+  slotShortLabel,
+  syncSlot0ToLegacyAsset,
   updateLightById,
+  type CustomHandPoseSummary,
   type GizmoHoverInfo,
   type GuidesState,
   type HandFingerIndex,
   type HandPartSelection,
   type HandPoseState,
   type HandPresetId,
+  type HandSocketKind,
   type HeliodonState,
   type LightEntry,
   type LightKind,
@@ -107,7 +129,9 @@ import {
   type ProjectedFingerCapsule,
   type ProjectedGizmoPoint,
   type ReferencePhotoState,
+  type SceneSlotState,
   type ThemeMode,
+  type TransformToolMode,
   type UserModelInfo,
   type ValueMode,
 } from "./types/heliodon";
@@ -399,7 +423,19 @@ export const App: React.FC = () => {
   const sliderBaselineRef = useRef<HeliodonState | null>(null);
   const wheelUndoTimerRef = useRef<number | null>(null);
   const sessionSyncTimerRef = useRef<number | null>(null);
+  const suppressNextSyncWriteRef = useRef<boolean>(false);
   const settingsSaveTimerRef = useRef<number | null>(null);
+  const [customHandPoses, setCustomHandPoses] = useState<CustomHandPoseSummary[]>([]);
+  const activeTransformDragRef = useRef<{
+    axis: number;
+    mode: TransformToolMode;
+    slotIdx: number;
+    startX: number;
+    startY: number;
+    startSlot: SceneSlotState;
+    inFlight: boolean;
+    pending: { x: number; y: number; w: number; h: number; shiftHeld: boolean } | null;
+  } | null>(null);
   const abSnapshotRef = useRef<{
     lighting: HeliodonState["lighting"];
     material: HeliodonState["material"];
@@ -795,6 +831,9 @@ export const App: React.FC = () => {
     void listPresets()
       .then((items) => setPresets(items))
       .catch(() => setPresets([]));
+    void listCustomHandPoses()
+      .then((items) => setCustomHandPoses(items))
+      .catch(() => setCustomHandPoses([]));
     refreshUserModels();
   }, [commitState, refreshUserModels, scheduleRender]);
 
@@ -839,11 +878,16 @@ export const App: React.FC = () => {
   }, [cancelIdleTrim, scheduleRender]);
 
   useEffect(() => {
+    void setAtelierBridgeEnabled(state.sync_meta.live_sync_enabled).catch(() => {});
     if (!state.sync_meta.live_sync_enabled) {
       if (sessionSyncTimerRef.current !== null) {
         window.clearTimeout(sessionSyncTimerRef.current);
         sessionSyncTimerRef.current = null;
       }
+      return;
+    }
+    if (suppressNextSyncWriteRef.current) {
+      suppressNextSyncWriteRef.current = false;
       return;
     }
     if (gestureActiveRef.current || sliderGestureActiveRef.current) {
@@ -868,20 +912,54 @@ export const App: React.FC = () => {
     if (!state.sync_meta.live_sync_enabled) {
       return;
     }
-    const timer = window.setInterval(() => {
-      void pollSessionSync()
-        .then((remote) => {
-          if (remote && remote.sync_meta.revision > stateRef.current.sync_meta.revision) {
-            stateRef.current = remote;
-            setState(remote);
+    let cancelled = false;
+    let unlisten: (() => void) | null = null;
+    if (isTauriRuntime()) {
+      void listenAtelierBridgeSync((remote, sourceApp) => {
+        if (cancelled) return;
+        if (remote.sync_meta.revision <= stateRef.current.sync_meta.revision) {
+          return;
+        }
+        suppressNextSyncWriteRef.current = true;
+        stateRef.current = remote;
+        setState(remote);
+        dirtyRef.current = true;
+        scheduleRender();
+        showToast(sourceApp === "krita_docker" ? "Synced from Krita" : "Synced from peer");
+      }).then((fn) => {
+        if (cancelled) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
+      });
+    } else {
+      const onStorage = (ev: StorageEvent) => {
+        if (ev.key !== "heliodon_session_sync_v1" || !ev.newValue) return;
+        try {
+          const parsed = normalizeLegacyState(JSON.parse(ev.newValue) as HeliodonState);
+          if (
+            parsed.sync_meta.source_app !== "desktop_pc" &&
+            parsed.sync_meta.revision > stateRef.current.sync_meta.revision
+          ) {
+            suppressNextSyncWriteRef.current = true;
+            stateRef.current = parsed;
+            setState(parsed);
             dirtyRef.current = true;
             scheduleRender();
           }
-        })
-        .catch(() => {});
-    }, 1500);
-    return () => window.clearInterval(timer);
-  }, [state.sync_meta.live_sync_enabled, scheduleRender]);
+        } catch {
+          // ignore malformed storage sync payload
+        }
+      };
+      window.addEventListener("storage", onStorage);
+      unlisten = () => window.removeEventListener("storage", onStorage);
+    }
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [state.sync_meta.live_sync_enabled, scheduleRender, showToast]);
 
   useEffect(() => {
     const idx = state.lighting.lights.findIndex((l) => l.id === selectedLightId);
@@ -1298,8 +1376,43 @@ export const App: React.FC = () => {
       }
       if (e.key === "Escape") {
         setPinModeActive(false);
+        if (stateRef.current.transform_mode !== "none") {
+          e.preventDefault();
+          commitState((s) => ({ ...s, transform_mode: "none" }), false);
+        }
       }
       const sc = settingsRef.current.shortcuts;
+      if (stateRef.current.ui.mode === "advanced" && matchesShortcut(e, sc.transformMove)) {
+        e.preventDefault();
+        commitState(
+          (s) => ({
+            ...s,
+            transform_mode: s.transform_mode === "move" ? "none" : "move",
+          }),
+          false
+        );
+        return;
+      } else if (stateRef.current.ui.mode === "advanced" && matchesShortcut(e, sc.transformRotate)) {
+        e.preventDefault();
+        commitState(
+          (s) => ({
+            ...s,
+            transform_mode: s.transform_mode === "rotate" ? "none" : "rotate",
+          }),
+          false
+        );
+        return;
+      } else if (stateRef.current.ui.mode === "advanced" && matchesShortcut(e, sc.transformScale)) {
+        e.preventDefault();
+        commitState(
+          (s) => ({
+            ...s,
+            transform_mode: s.transform_mode === "scale" ? "none" : "scale",
+          }),
+          false
+        );
+        return;
+      }
       if (matchesShortcut(e, sc.openSettings)) {
         e.preventDefault();
         setSettingsOpen(true);
@@ -1804,6 +1917,100 @@ export const App: React.FC = () => {
         }
       }
 
+      if (
+        button === 0 &&
+        st.ui.mode === "advanced" &&
+        st.transform_mode !== "none" &&
+        !altHeld &&
+        !ctrlHeld
+      ) {
+        const hitAxisFallback = hitTestFallbackTransformAxis(
+          st,
+          xLogical,
+          yLogical,
+          viewW,
+          viewH,
+          Boolean(refImageRef.current)
+        );
+        if (isTauriRuntime() || hitAxisFallback >= 0) {
+          const slots = resolveSceneSlots(st);
+          const activeSlotIdx = Math.max(0, Math.min(3, st.active_slot ?? 0));
+          const activeSlot = slots[activeSlotIdx];
+          if (activeSlot && activeSlot.enabled) {
+            if (isTauriRuntime()) {
+              undoStackRef.current = [...undoStackRef.current.slice(-(MAX_UNDO_STEPS - 1)), st];
+              redoStackRef.current = [];
+              syncUndoCounts();
+              gestureActiveRef.current = true;
+              enterInteractiveScale();
+              activeTransformDragRef.current = {
+                axis: Math.max(0, hitAxisFallback),
+                mode: st.transform_mode,
+                slotIdx: activeSlotIdx,
+                startX: xLogical,
+                startY: yLogical,
+                startSlot: {
+                  ...activeSlot,
+                  position: [...activeSlot.position],
+                  rotation_deg: [...activeSlot.rotation_deg],
+                },
+                inFlight: true,
+                pending: null,
+              };
+              void transformDragBeginNative(st, xLogical, yLogical, viewW, viewH)
+                .then((res) => {
+                  const drag = activeTransformDragRef.current;
+                  if (!drag) return;
+                  drag.inFlight = false;
+                  if (!res || res.axis < 0) {
+                    activeTransformDragRef.current = null;
+                    gestureActiveRef.current = false;
+                    return;
+                  }
+                  drag.axis = res.axis;
+                  if (res.stateJson) {
+                    const parsed = normalizeLegacyState(
+                      JSON.parse(res.stateJson) as HeliodonState
+                    );
+                    stateRef.current = parsed;
+                    setState(parsed);
+                    dirtyRef.current = true;
+                    scheduleRender();
+                  }
+                })
+                .catch(() => {
+                  if (activeTransformDragRef.current) {
+                    activeTransformDragRef.current.inFlight = false;
+                  }
+                });
+              return { mode: "transform" };
+            }
+            if (hitAxisFallback >= 0) {
+              undoStackRef.current = [...undoStackRef.current.slice(-(MAX_UNDO_STEPS - 1)), st];
+              redoStackRef.current = [];
+              syncUndoCounts();
+              gestureActiveRef.current = true;
+              enterInteractiveScale();
+              activeTransformDragRef.current = {
+                axis: hitAxisFallback,
+                mode: st.transform_mode,
+                slotIdx: activeSlotIdx,
+                startX: xLogical,
+                startY: yLogical,
+                startSlot: {
+                  ...activeSlot,
+                  position: [...activeSlot.position],
+                  rotation_deg: [...activeSlot.rotation_deg],
+                },
+                inFlight: false,
+                pending: null,
+              };
+              return { mode: "transform" };
+            }
+          }
+        }
+      }
+
       if (button === 0 && isHandAsset(st.asset.asset_id) && !altHeld && !(ctrlHeld && altHeld)) {
         let bestFinger: HandFingerIndex | null = null;
         let bestScore = Infinity;
@@ -2304,7 +2511,129 @@ export const App: React.FC = () => {
     [commitState, flushThumbIk]
   );
 
+  const flushTransformDrag = useCallback(() => {
+    const drag = activeTransformDragRef.current;
+    if (!drag || drag.inFlight || !drag.pending || !isTauriRuntime()) {
+      return;
+    }
+    const req = drag.pending;
+    drag.pending = null;
+    drag.inFlight = true;
+    void transformDragMoveNative(stateRef.current, req.x, req.y, req.w, req.h, req.shiftHeld)
+      .then((res) => {
+        if (res?.changed && res.stateJson) {
+          const parsed = normalizeLegacyState(JSON.parse(res.stateJson) as HeliodonState);
+          stateRef.current = parsed;
+          setState(parsed);
+          dirtyRef.current = true;
+          scheduleRender();
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        const cur = activeTransformDragRef.current;
+        if (cur) {
+          cur.inFlight = false;
+          if (cur.pending) {
+            flushTransformDrag();
+          }
+        }
+      });
+  }, [scheduleRender]);
+
+  const handleTransformDragMove = useCallback(
+    (
+      xLogical: number,
+      yLogical: number,
+      viewW: number,
+      viewH: number,
+      shiftHeld: boolean
+    ) => {
+      const drag = activeTransformDragRef.current;
+      if (!drag) return;
+      if (isTauriRuntime()) {
+        drag.pending = { x: xLogical, y: yLogical, w: viewW, h: viewH, shiftHeld };
+        flushTransformDrag();
+        return;
+      }
+      const dx = xLogical - drag.startX;
+      const dy = yLogical - drag.startY;
+      const ax = Math.max(0, Math.min(2, drag.axis));
+      const base = drag.startSlot;
+      commitState((s) => {
+        const slots = materializeSceneSlots(s);
+        const target = slots[drag.slotIdx];
+        if (!target) return s;
+        let updated: SceneSlotState = { ...target };
+        if (drag.mode === "move") {
+          const pos: [number, number, number] = [...base.position];
+          const deltaWorld = (ax === 1 ? -dy : dx) * (shiftHeld ? 0.0025 : 0.006);
+          pos[ax] = Math.max(-4, Math.min(4, Number((base.position[ax] + deltaWorld).toFixed(3))));
+          updated = { ...updated, position: pos };
+        } else if (drag.mode === "rotate") {
+          const rot: [number, number, number] = [...base.rotation_deg];
+          const deltaDeg = (dx - dy * 0.5) * (shiftHeld ? 0.25 : 0.65);
+          rot[ax] = Number((base.rotation_deg[ax] + deltaDeg).toFixed(1));
+          updated = { ...updated, rotation_deg: rot };
+        } else if (drag.mode === "scale") {
+          const factor = Math.exp((dx - dy) * (shiftHeld ? 0.002 : 0.005));
+          updated = {
+            ...updated,
+            scale: Math.max(0.2, Math.min(4.0, Number((base.scale * factor).toFixed(3)))),
+          };
+        }
+        slots[drag.slotIdx] = updated;
+        return {
+          ...s,
+          asset: { ...s.asset, asset_id: syncSlot0ToLegacyAsset(s, slots) },
+          scene_slots: slots,
+        };
+      }, false);
+    },
+    [commitState, flushTransformDrag]
+  );
+
+  const handleViewportClick = useCallback(
+    (xLogical: number, yLogical: number, viewW: number, viewH: number) => {
+      const st = stateRef.current;
+      if (st.ui.mode !== "advanced") {
+        return;
+      }
+      if (isTauriRuntime()) {
+        void pickSceneSlotNative(st, xLogical, yLogical, viewW, viewH)
+          .then((picked) => {
+            if (picked >= 0 && picked < 4) {
+              const slots = resolveSceneSlots(stateRef.current);
+              if (slots[picked]?.enabled) {
+                commitState((s) => ({ ...s, active_slot: picked }), false);
+              }
+            } else if (stateRef.current.transform_mode !== "none") {
+              commitState((s) => ({ ...s, transform_mode: "none" }), false);
+            }
+          })
+          .catch(() => {});
+        return;
+      }
+      const picked = hitTestFallbackSlot(
+        st,
+        xLogical,
+        yLogical,
+        viewW,
+        viewH,
+        Boolean(refImageRef.current)
+      );
+      if (picked >= 0 && picked < 4) {
+        commitState((s) => ({ ...s, active_slot: picked }), false);
+      } else if (st.transform_mode !== "none") {
+        commitState((s) => ({ ...s, transform_mode: "none" }), false);
+      }
+    },
+    [commitState]
+  );
+
   const handleViewportPointerUp = useCallback(() => {
+    const wasTransformDrag = activeTransformDragRef.current !== null;
+    activeTransformDragRef.current = null;
     const wasGizmoOrFinger =
       fallbackGizmoRef.current.draggingLightIdx >= 0 || activeFingerDragRef.current !== null;
     activeFingerDragRef.current = null;
@@ -2321,6 +2650,19 @@ export const App: React.FC = () => {
     pendingMoveRef.current = null;
     if (stateRef.current.sync_meta.live_sync_enabled) {
       void writeSessionSync(stateRef.current).catch(() => {});
+    }
+    if (wasTransformDrag && isTauriRuntime()) {
+      void transformDragEndNative(stateRef.current)
+        .then((res) => {
+          if (res?.stateJson) {
+            const parsed = normalizeLegacyState(JSON.parse(res.stateJson) as HeliodonState);
+            stateRef.current = parsed;
+            setState(parsed);
+          }
+          dirtyRef.current = true;
+          scheduleRender();
+        })
+        .catch(() => {});
     }
     if (wasGizmoOrFinger && isTauriRuntime()) {
       const rect = canvasRef.current?.getBoundingClientRect();
@@ -2622,24 +2964,323 @@ export const App: React.FC = () => {
 
   const handleSelectAsset = useCallback(
     (assetId: string) => {
+      const targetSlotIdx =
+        stateRef.current.ui.mode === "advanced"
+          ? Math.max(0, Math.min(3, stateRef.current.active_slot ?? 0))
+          : 0;
+      const defaultOffsets: ReadonlyArray<[number, number, number]> = [
+        [0, 0, 0],
+        [0.85, 0, 0],
+        [-0.85, 0, 0],
+        [0, 0, -0.85],
+      ];
+      commitState((s) => {
+        const slots = materializeSceneSlots(s);
+        const cur = slots[targetSlotIdx];
+        const wasEmpty = !cur.enabled;
+        slots[targetSlotIdx] = {
+          ...cur,
+          enabled: true,
+          asset_id: assetId,
+          label: slotShortLabel(assetId),
+          position:
+            wasEmpty &&
+            cur.position[0] === 0 &&
+            cur.position[1] === 0 &&
+            cur.position[2] === 0
+              ? [...defaultOffsets[targetSlotIdx]]
+              : cur.position,
+        };
+        return {
+          ...s,
+          active_slot: targetSlotIdx,
+          asset: { ...s.asset, asset_id: syncSlot0ToLegacyAsset(s, slots) },
+          scene_slots: slots,
+        };
+      });
+      if (isTauriRuntime()) {
+        void loadSlotBuiltinAsset(targetSlotIdx, assetId).catch(() => {});
+      }
+    },
+    [commitState]
+  );
+
+  const handleSelectSlot = useCallback(
+    (slotIdx: number) => {
+      const idx = Math.max(0, Math.min(3, slotIdx));
+      commitState((s) => ({ ...s, active_slot: idx }), false);
+    },
+    [commitState]
+  );
+
+  const handleClearSlot = useCallback(
+    (slotIdx: number) => {
+      const idx = Math.max(0, Math.min(3, slotIdx));
+      commitState((s) => {
+        const slots = materializeSceneSlots(s);
+        const activeCount = slots.filter((sl) => sl.enabled).length;
+        if (activeCount <= 1 && slots[idx]?.enabled) {
+          return s;
+        }
+        slots[idx] = createEmptySceneSlot(idx);
+        const fallbackActive =
+          s.active_slot === idx
+            ? slots.find((sl) => sl.enabled)?.slot_index ?? 0
+            : s.active_slot;
+        return {
+          ...s,
+          active_slot: fallbackActive,
+          asset: { ...s.asset, asset_id: syncSlot0ToLegacyAsset(s, slots) },
+          scene_slots: slots,
+        };
+      });
+      if (isTauriRuntime()) {
+        void clearSlotNative(idx).catch(() => {});
+      }
+    },
+    [commitState]
+  );
+
+  const handleUpdateSlotTransform = useCallback(
+    (
+      patch: Partial<Pick<SceneSlotState, "position" | "rotation_deg" | "scale">>,
+      pushUndo = true
+    ) => {
+      commitState((s) => {
+        const idx = Math.max(0, Math.min(3, s.active_slot ?? 0));
+        const slots = materializeSceneSlots(s);
+        const cur = slots[idx];
+        if (!cur || !cur.enabled) return s;
+        slots[idx] = { ...cur, ...patch };
+        return {
+          ...s,
+          asset: { ...s.asset, asset_id: syncSlot0ToLegacyAsset(s, slots) },
+          scene_slots: slots,
+        };
+      }, pushUndo);
+    },
+    [commitState]
+  );
+
+  const handleResetSlotTransform = useCallback(() => {
+    commitState((s) => {
+      const idx = Math.max(0, Math.min(3, s.active_slot ?? 0));
+      const slots = materializeSceneSlots(s);
+      const cur = slots[idx];
+      if (!cur || !cur.enabled) return s;
+      slots[idx] = {
+        ...cur,
+        position: [0, 0, 0],
+        rotation_deg: [0, 0, 0],
+        scale: 1,
+      };
+      return {
+        ...s,
+        asset: { ...s.asset, asset_id: syncSlot0ToLegacyAsset(s, slots) },
+        scene_slots: slots,
+      };
+    });
+    showToast("Reset slot transform");
+  }, [commitState, showToast]);
+
+  const handleSetSlotSocket = useCallback(
+    (socket: HandSocketKind) => {
+      commitState((s) => {
+        const idx = Math.max(0, Math.min(3, s.active_slot ?? 0));
+        const slots = materializeSceneSlots(s);
+        const cur = slots[idx];
+        if (!cur || !cur.enabled) return s;
+        const handSlotIdx = findHandHostSlot(s);
+        slots[idx] = {
+          ...cur,
+          attach_socket: socket,
+          socket_host_slot: socket !== "none" ? handSlotIdx : null,
+          position: socket !== "none" ? [0, 0, 0] : cur.position,
+        };
+        return {
+          ...s,
+          asset: { ...s.asset, asset_id: syncSlot0ToLegacyAsset(s, slots) },
+          scene_slots: slots,
+        };
+      });
+    },
+    [commitState]
+  );
+
+  const handleSelectHoldingProp = useCallback(
+    (propId: HoldingPropOption) => {
+      const propMeta = PROP_MODELS.find((p) => p.id === propId) ?? null;
+      let loadedSlotIdx: number | null = null;
+      let clearedSlotIdx: number | null = null;
+      commitState((s) => {
+        const slots = materializeSceneSlots(s);
+        const handSlotIdx = findHandHostSlot(s);
+        const existingProp = slots.find((sl) => sl.enabled && isPropAsset(sl.asset_id ?? ""));
+        if (propId === "none") {
+          if (existingProp) {
+            clearedSlotIdx = existingProp.slot_index;
+            slots[existingProp.slot_index] = createEmptySceneSlot(existingProp.slot_index);
+          }
+          return {
+            ...s,
+            asset: { ...s.asset, asset_id: syncSlot0ToLegacyAsset(s, slots) },
+            scene_slots: slots,
+            active_slot:
+              s.active_slot === clearedSlotIdx && handSlotIdx !== null
+                ? handSlotIdx
+                : s.active_slot,
+          };
+        }
+        const target =
+          existingProp ??
+          slots.find((sl) => !sl.enabled) ??
+          slots.find((sl) => sl.slot_index !== handSlotIdx) ??
+          slots[1];
+        const targetIdx = target.slot_index;
+        loadedSlotIdx = targetIdx;
+        const socket: HandSocketKind =
+          propMeta?.defaultSocket ?? (propId === "prop_pen" ? "pinch" : "palm");
+        slots[targetIdx] = {
+          ...target,
+          enabled: true,
+          asset_id: propId,
+          label: slotShortLabel(propId),
+          attach_socket: handSlotIdx !== null ? socket : "none",
+          socket_host_slot: handSlotIdx,
+          position: handSlotIdx !== null ? [0, 0, 0] : [0.45, 0, 0],
+          rotation_deg: [0, 0, 0],
+          scale: 1,
+        };
+        const nextPose = propMeta
+          ? applyHandPresetLocal(s.asset.hand_pose, propMeta.recommendedPreset)
+          : s.asset.hand_pose;
+        return {
+          ...s,
+          asset: {
+            ...s.asset,
+            asset_id: syncSlot0ToLegacyAsset(s, slots),
+            hand_pose: nextPose,
+          },
+          scene_slots: slots,
+        };
+      });
+      if (isTauriRuntime()) {
+        if (clearedSlotIdx !== null) {
+          void clearSlotNative(clearedSlotIdx).catch(() => {});
+        } else if (loadedSlotIdx !== null && propId !== "none") {
+          void loadSlotBuiltinAsset(loadedSlotIdx, propId).catch(() => {});
+        }
+      }
+      if (propMeta) {
+        showToast(`Holding ${propMeta.label} (${propMeta.defaultSocket})`);
+      } else {
+        showToast("Cleared held prop");
+      }
+    },
+    [commitState, showToast]
+  );
+
+  const handleSaveCustomHandPose = useCallback(
+    (name: string) => {
+      void saveCustomHandPose(name, stateRef.current.asset.hand_pose)
+        .then((saved) => {
+          setCustomHandPoses((prev) =>
+            [...prev.filter((p) => p.id !== saved.id), saved].sort((a, b) =>
+              a.name.localeCompare(b.name)
+            )
+          );
+          showToast(`Saved pose "${saved.name}"`);
+        })
+        .catch((err: unknown) => {
+          showToast(err instanceof Error ? err.message : "Failed to save hand pose");
+        });
+    },
+    [showToast]
+  );
+
+  const handleApplyCustomHandPose = useCallback(
+    (pose: HandPoseState, name: string) => {
       commitState((s) => ({
         ...s,
-        asset: { ...s.asset, asset_id: assetId },
+        asset: { ...s.asset, hand_pose: pose },
       }));
+      showToast(`Applied pose "${name}"`);
+    },
+    [commitState, showToast]
+  );
+
+  const handleDeleteCustomHandPose = useCallback(
+    (poseId: string) => {
+      void deleteCustomHandPose(poseId)
+        .then(() => {
+          setCustomHandPoses((prev) => prev.filter((p) => p.id !== poseId));
+          showToast("Deleted custom pose");
+        })
+        .catch((err: unknown) => {
+          showToast(err instanceof Error ? err.message : "Failed to delete pose");
+        });
+    },
+    [showToast]
+  );
+
+  const handleToggleAtelierBridge = useCallback(
+    (enabled: boolean) => {
+      commitState(
+        (s) => ({
+          ...s,
+          sync_meta: { ...s.sync_meta, live_sync_enabled: enabled },
+        }),
+        false
+      );
+      const nextSettings: AppSettings = {
+        ...settingsRef.current,
+        liveSyncEnabled: enabled,
+      };
+      setSettings(nextSettings);
+      scheduleSaveSettings(nextSettings);
+      showToast(enabled ? "Atelier Bridge enabled" : "Atelier Bridge paused");
+    },
+    [commitState, scheduleSaveSettings, showToast]
+  );
+
+  const handleSetTransformMode = useCallback(
+    (mode: TransformToolMode) => {
+      commitState((s) => ({ ...s, transform_mode: mode }), false);
     },
     [commitState]
   );
 
   const handleImportMeshFile = (file: File) => {
     const curSettings = settingsRef.current;
+    const targetSlotIdx =
+      stateRef.current.ui.mode === "advanced"
+        ? Math.max(0, Math.min(3, stateRef.current.active_slot ?? 0))
+        : 0;
     setImportingMesh(true);
-    void importMeshBytes(file, curSettings.autoOptimizeModels, curSettings.maxModelTris)
+    void importMeshBytes(
+      file,
+      curSettings.autoOptimizeModels,
+      curSettings.maxModelTris,
+      targetSlotIdx
+    )
       .then((res) => {
         setLastMeshReport(res.optimizationReport ?? null);
-        commitState((s) => ({
-          ...s,
-          asset: { ...s.asset, asset_id: res.assetId },
-        }));
+        commitState((s) => {
+          const slots = materializeSceneSlots(s);
+          const cur = slots[targetSlotIdx];
+          slots[targetSlotIdx] = {
+            ...cur,
+            enabled: true,
+            asset_id: res.assetId,
+            label: slotShortLabel(res.assetId, file.name),
+          };
+          return {
+            ...s,
+            active_slot: targetSlotIdx,
+            asset: { ...s.asset, asset_id: syncSlot0ToLegacyAsset(s, slots) },
+            scene_slots: slots,
+          };
+        });
         refreshUserModels();
         if (res.optimizationReport?.was_decimated) {
           const r = res.optimizationReport;
@@ -3317,6 +3958,9 @@ export const App: React.FC = () => {
         onViewportPointerDown={handleViewportPointerDown}
         onViewportPointerUp={handleViewportPointerUp}
         onFingerDragMove={handleFingerDragMove}
+        onTransformDragMove={handleTransformDragMove}
+        onViewportClick={handleViewportClick}
+        onSetTransformMode={handleSetTransformMode}
         onViewportWheel={handleViewportWheel}
         onOrbitCamera={handleOrbitCamera}
         onPanCamera={handlePanCamera}
@@ -3478,6 +4122,7 @@ export const App: React.FC = () => {
           customHdriName={customHdriName}
           selectedHandPart={selectedHandPart}
           handRigSubTab={handRigSubTab}
+          customHandPoses={customHandPoses}
           onTabChange={setActiveTab}
           onHandRigSubTabChange={setHandRigSubTab}
           onSelectHandPart={setSelectedHandPart}
@@ -3486,6 +4131,16 @@ export const App: React.FC = () => {
           onResetHandPose={handleResetHandPose}
           onHandGestureStart={beginPoseGesture}
           onHandGestureEnd={endPoseGesture}
+          onSelectHoldingProp={handleSelectHoldingProp}
+          onSaveCustomHandPose={handleSaveCustomHandPose}
+          onApplyCustomHandPose={handleApplyCustomHandPose}
+          onDeleteCustomHandPose={handleDeleteCustomHandPose}
+          onSelectSlot={handleSelectSlot}
+          onClearSlot={handleClearSlot}
+          onUpdateSlotTransform={handleUpdateSlotTransform}
+          onResetSlotTransform={handleResetSlotTransform}
+          onSetSlotSocket={handleSetSlotSocket}
+          onToggleAtelierBridge={handleToggleAtelierBridge}
           onSelectLight={setSelectedLightId}
           onApplyClassic={handleApplyClassic}
           onUpdateLight={handleUpdateLight}

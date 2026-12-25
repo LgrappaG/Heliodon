@@ -19,6 +19,7 @@ import {
   type ProjectionMode,
   type RefViewMode,
   type ReferencePhotoState,
+  type TransformToolMode,
   type UiMode,
   type UserModelInfo,
   type ValueMode,
@@ -58,6 +59,7 @@ import {
 import {
   BUILTIN_HAND_MODELS,
   BUILTIN_HEAD_MODELS,
+  BUILTIN_PROP_MODELS,
   CLASSIC_PRESETS,
   PRIMITIVE_MODELS,
 } from "./InspectorPanel";
@@ -96,7 +98,7 @@ export interface FingerDragVisual {
 export type CameraAnglePreset = "front" | "three_quarter" | "left" | "right" | "top" | "low";
 
 export type ViewportPointerDownResult = {
-  mode: "gizmo" | "finger" | "camera" | "pan" | "zoom" | "ref_pan" | "locked";
+  mode: "gizmo" | "finger" | "transform" | "camera" | "pan" | "zoom" | "ref_pan" | "locked";
   lightIdx?: number;
 };
 
@@ -158,6 +160,15 @@ interface ViewportCanvasProps {
     viewH: number,
     shiftHeld: boolean
   ) => void;
+  onTransformDragMove: (
+    xLogical: number,
+    yLogical: number,
+    viewW: number,
+    viewH: number,
+    shiftHeld: boolean
+  ) => void;
+  onViewportClick: (xLogical: number, yLogical: number, viewW: number, viewH: number) => void;
+  onSetTransformMode: (mode: TransformToolMode) => void;
   onViewportWheel: (
     deltaY: number,
     xLogical: number,
@@ -263,7 +274,15 @@ const KIND_LABELS: Readonly<Record<number, string>> = {
   4: "Point",
 };
 
-type DragMode = "camera" | "pan" | "zoom" | "gizmo" | "finger" | "ref_pan" | null;
+type DragMode =
+  | "camera"
+  | "pan"
+  | "zoom"
+  | "gizmo"
+  | "finger"
+  | "transform"
+  | "ref_pan"
+  | null;
 
 const PERSPECTIVE_MODES: ReadonlyArray<{ id: PerspectiveGridMode; label: string }> = [
   { id: "off", label: "Off" },
@@ -295,6 +314,8 @@ function resolveAssetDisplayName(assetId: string, userModels: UserModelInfo[]): 
   if (hand) return hand.label;
   const prim = PRIMITIVE_MODELS.find((m) => m.id === assetId);
   if (prim) return prim.label;
+  const prop = BUILTIN_PROP_MODELS.find((m) => m.id === assetId);
+  if (prop) return prop.label;
   const user = userModels.find((m) => m.assetId === assetId);
   if (user) return user.filename;
   return assetId;
@@ -339,6 +360,9 @@ const ViewportCanvasInner: React.FC<ViewportCanvasProps> = ({
   onViewportPointerDown,
   onViewportPointerUp,
   onFingerDragMove,
+  onTransformDragMove,
+  onViewportClick,
+  onSetTransformMode,
   onViewportWheel,
   onOrbitCamera,
   onPanCamera,
@@ -419,6 +443,8 @@ const ViewportCanvasInner: React.FC<ViewportCanvasProps> = ({
   const dragModeRef = useRef<DragMode>(null);
   const spaceHeldRef = useRef(false);
   const lastPosRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+  const downClientRef = useRef<{ x: number; y: number; button: number } | null>(null);
+  const movedMaxPxRef = useRef<number>(0);
   const canvasRectRef = useRef<{ left: number; top: number; width: number; height: number } | null>(
     null
   );
@@ -523,6 +549,7 @@ const ViewportCanvasInner: React.FC<ViewportCanvasProps> = ({
     BUILTIN_HEAD_MODELS.length +
     BUILTIN_HAND_MODELS.length +
     PRIMITIVE_MODELS.length +
+    BUILTIN_PROP_MODELS.length +
     userModels.length;
   const searchNeedle = modelSearch.trim().toLowerCase();
   const filterModel = (label: string) =>
@@ -698,6 +725,8 @@ const ViewportCanvasInner: React.FC<ViewportCanvasProps> = ({
 
     e.currentTarget.setPointerCapture(e.pointerId);
     lastPosRef.current = { x: e.clientX, y: e.clientY };
+    downClientRef.current = { x: e.clientX, y: e.clientY, button: e.button };
+    movedMaxPxRef.current = 0;
 
     const res = onViewportPointerDown(
       x,
@@ -715,6 +744,15 @@ const ViewportCanvasInner: React.FC<ViewportCanvasProps> = ({
 
   const handleCanvasPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const { x, y, w, h } = getLocalCoords(e);
+    if (downClientRef.current) {
+      const dist = Math.hypot(
+        e.clientX - downClientRef.current.x,
+        e.clientY - downClientRef.current.y
+      );
+      if (dist > movedMaxPxRef.current) {
+        movedMaxPxRef.current = dist;
+      }
+    }
     if (eyedropperActive && e.buttons === 0) {
       onPickPixelAt(x, y, w, h);
       return;
@@ -728,6 +766,11 @@ const ViewportCanvasInner: React.FC<ViewportCanvasProps> = ({
         ? w * Math.max(0.2, Math.min(0.8, state.reference.split_pos))
         : w;
       onPanRefPhoto(dx, dy, Math.max(1, panelW), Math.max(1, h));
+      return;
+    }
+    if (mode === "transform") {
+      lastPosRef.current = { x: e.clientX, y: e.clientY };
+      onTransformDragMove(x, y, w, h, e.shiftKey);
       return;
     }
     if (mode === "finger") {
@@ -764,12 +807,25 @@ const ViewportCanvasInner: React.FC<ViewportCanvasProps> = ({
   };
 
   const handleCanvasPointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const down = downClientRef.current;
+    const wasCleanClick =
+      down !== null && down.button === 0 && e.button === 0 && movedMaxPxRef.current < 4;
+    const wasMode = dragModeRef.current;
+    downClientRef.current = null;
+    movedMaxPxRef.current = 0;
     if (dragModeRef.current !== null) {
       onViewportPointerUp();
     }
     dragModeRef.current = null;
     if (e.currentTarget.hasPointerCapture(e.pointerId)) {
       e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+    if (wasCleanClick && wasMode !== "transform" && wasMode !== "gizmo" && wasMode !== "finger") {
+      const { x, y, w, h } = getLocalCoords(e);
+      const splitX = isDiptych ? w * Math.max(0.2, Math.min(0.8, state.reference.split_pos)) : 0;
+      if ((!isDiptych || x >= splitX) && !eyedropperActive && !pinModeActive) {
+        onViewportClick(x, y, w, h);
+      }
     }
   };
 
@@ -1108,6 +1164,26 @@ const ViewportCanvasInner: React.FC<ViewportCanvasProps> = ({
                     ))}
                   </div>
 
+                  <div className="popover-divider" />
+                  <div className="popover-heading">Props</div>
+                  <div className="popover-grid">
+                    {BUILTIN_PROP_MODELS.filter((m) => filterModel(m.label)).map((m) => (
+                      <button
+                        key={m.id}
+                        type="button"
+                        role="option"
+                        aria-selected={state.asset.asset_id === m.id}
+                        className={`popover-item ${state.asset.asset_id === m.id ? "is-active" : ""}`}
+                        onClick={() => {
+                          onSelectAsset(m.id);
+                          setModelMenuOpen(false);
+                        }}
+                      >
+                        {m.label}
+                      </button>
+                    ))}
+                  </div>
+
                   {userModels.length > 0 && (
                     <>
                       <div className="popover-divider" />
@@ -1190,6 +1266,30 @@ const ViewportCanvasInner: React.FC<ViewportCanvasProps> = ({
           </div>
 
           <div className="topbar-group topbar-group-right">
+            {!isSimple && (
+              <div className="transform-seg" role="group" aria-label="Transform Gizmo Mode">
+                {(
+                  [
+                    { id: "none", label: "Off", keyHint: "Esc" },
+                    { id: "move", label: "Move", keyHint: shortcuts.transformMove ?? "W" },
+                    { id: "rotate", label: "Rot", keyHint: shortcuts.transformRotate ?? "E" },
+                    { id: "scale", label: "Scale", keyHint: shortcuts.transformScale ?? "X" },
+                  ] as ReadonlyArray<{ id: TransformToolMode; label: string; keyHint: string }>
+                ).map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    className={`transform-seg-btn ${state.transform_mode === item.id ? "is-active" : ""}`}
+                    aria-pressed={state.transform_mode === item.id}
+                    title={`${item.label === "Rot" ? "Rotate" : item.label} (${item.keyHint})`}
+                    onClick={() => onSetTransformMode(item.id)}
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </div>
+            )}
+
             <div className="guides-picker" ref={guidesPickerRef}>
               <button
                 type="button"
